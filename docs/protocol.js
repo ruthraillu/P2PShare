@@ -173,6 +173,27 @@ export function sanitizeSdp(sdp) {
   return out.join(eol);
 }
 
+export function detectImageMime(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return "image/gif";
+  }
+  return "image/jpeg";
+}
+
 export function parseControlMessage(data) {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (!bytes.length) return null;
@@ -180,7 +201,7 @@ export function parseControlMessage(data) {
   const body = bytes.subarray(1);
   switch (tag) {
     case 2:
-      return body.length ? { type: "preview", jpeg: body } : null;
+      return body.length ? { type: "preview", jpeg: bytes.slice(1) } : null;
     case 3: {
       if (body.length > 511) return null;
       const info = JSON.parse(textDecoder.decode(body));
@@ -198,7 +219,7 @@ export function parseControlMessage(data) {
       return { type: "avatarHash", hash: hash.toLowerCase() };
     }
     case 8:
-      return body.length ? { type: "avatarData", bytes: body } : null;
+      return body.length ? { type: "avatarData", bytes: bytes.slice(1) } : null;
     default:
       return null;
   }

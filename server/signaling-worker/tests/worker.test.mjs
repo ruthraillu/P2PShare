@@ -4,8 +4,8 @@ import {createHash, generateKeyPairSync, randomBytes, sign} from "node:crypto";
 import {fileURLToPath} from "node:url";
 import {Miniflare} from "miniflare";
 import {proofMessage, namedProofMessage, canonicalRoom} from "../src/index.js";
-import {publicKeyFromSeed, sign as signEd25519} from "../../../docs/ed25519.js";
-import {buildSignedRoomUrl, filterIceCandidate, parseInvite, sanitizeSdp} from "../../../docs/protocol.js";
+import {publicKeyFromSeed, sha256Hex, sign as signEd25519} from "../../../docs/ed25519.js";
+import {buildSignedRoomUrl, detectImageMime, filterIceCandidate, parseControlMessage, parseInvite, sanitizeSdp} from "../../../docs/protocol.js";
 const mf = new Miniflare({modules: true, modulesRules: [{type: "ESModule", include: ["**/*.js"]}], scriptPath: fileURLToPath(new URL("../src/index.js", import.meta.url)), compatibilityDate: "2026-08-01", durableObjects: {ROOMS: {className: "Room", useSQLite: true}}, durableObjectsPersist: fileURLToPath(new URL("../../../.build/worker-tests/state", import.meta.url))});
 after(async () => mf.dispose());
 function identity() {
@@ -207,4 +207,22 @@ test("browser ICE/SDP sanitizers and invite parser enforce P2PShare rules", () =
 
   const payload = Buffer.from(JSON.stringify({version: 7, server: "wss://example.workers.dev", room: "My Room"})).toString("base64url");
   assert.deepEqual(parseInvite(`p2pshare://room/${payload}`), {server: "wss://example.workers.dev", room: "my room"});
+});
+
+test("browser avatar control decoding and MIME detection", async () => {
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.equal(detectImageMime(jpegBytes), "image/jpeg");
+  assert.equal(detectImageMime(pngBytes), "image/png");
+
+  const expectedHash = await sha256Hex(jpegBytes);
+  const hashMsg = new Uint8Array([6, ...Buffer.from(expectedHash.toUpperCase())]);
+  assert.deepEqual(parseControlMessage(hashMsg), {type: "avatarHash", hash: expectedHash});
+  assert.deepEqual(parseControlMessage(new Uint8Array([6])), {type: "avatarHash", hash: ""});
+
+  const dataMsg = new Uint8Array([8, ...jpegBytes]);
+  const decoded = parseControlMessage(dataMsg);
+  assert.equal(decoded.type, "avatarData");
+  assert.equal(decoded.bytes.byteOffset, 0);
+  assert.equal(await sha256Hex(decoded.bytes), expectedHash);
 });

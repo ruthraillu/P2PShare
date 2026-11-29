@@ -286,6 +286,8 @@ export class RoomClient {
       pendingLocalCandidates: [],
       sentCandidates: 0,
       announcedAvatarHash: "",
+      avatarRetries: 0,
+      avatarRetryTimer: null,
       retryTimer: null,
       disconnectTimer: null,
     };
@@ -306,6 +308,7 @@ export class RoomClient {
     }
     clearTimeout(peer.retryTimer);
     clearTimeout(peer.disconnectTimer);
+    clearTimeout(peer.avatarRetryTimer);
 
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     peer.pc = pc;
@@ -361,26 +364,65 @@ export class RoomClient {
   #attachDataChannel(peer, channel) {
     peer.channel = channel;
     channel.binaryType = "arraybuffer";
-    channel.onopen = () => {
-      if (peer.channel !== channel) return;
+    let opened = false;
+    const handleOpen = () => {
+      if (opened || peer.channel !== channel) return;
+      opened = true;
       try {
         channel.send(new Uint8Array([1, peer.watching ? 1 : 0]));
         channel.send(new Uint8Array([6]));
+        if (peer.announcedAvatarHash && !this.avatarCache.has(peer.announcedAvatarHash)) {
+          this.#requestAvatar(peer, peer.announcedAvatarHash);
+        }
       } catch {
         // Ignore transient close.
       }
     };
+    channel.onopen = handleOpen;
+    if (channel.readyState === "open") {
+      handleOpen();
+    }
     channel.onmessage = async ev => {
-      if (peer.channel !== channel || !(ev.data instanceof ArrayBuffer)) return;
+      if (peer.channel !== channel) return;
+      let raw = ev.data;
+      if (typeof Blob !== "undefined" && raw instanceof Blob) {
+        raw = await raw.arrayBuffer();
+      }
+      if (peer.channel !== channel || !(raw instanceof ArrayBuffer)) return;
       let parsed;
       try {
-        parsed = parseControlMessage(new Uint8Array(ev.data));
+        parsed = parseControlMessage(new Uint8Array(raw));
       } catch {
         return;
       }
       if (!parsed) return;
       await this.#handleControl(peer, parsed);
     };
+  }
+
+  #requestAvatar(peer, hash) {
+    clearTimeout(peer.avatarRetryTimer);
+    peer.avatarRetryTimer = null;
+    if (!hash || peer.announcedAvatarHash !== hash || this.avatarCache.has(hash)) return;
+    if (peer.channel?.readyState === "open") {
+      try {
+        const req = textEncoder.encode(hash);
+        const pkt = new Uint8Array(1 + req.length);
+        pkt[0] = 7;
+        pkt.set(req, 1);
+        peer.channel.send(pkt);
+      } catch {
+        // Ignore transient channel write errors; timer below will retry.
+      }
+    }
+    if (peer.avatarRetries < 4) {
+      peer.avatarRetries++;
+      peer.avatarRetryTimer = setTimeout(() => {
+        if (!this.disposed && this.peers.get(peer.id) === peer) {
+          this.#requestAvatar(peer, hash);
+        }
+      }, 2000);
+    }
   }
 
   async #handleControl(peer, msg) {
@@ -395,25 +437,33 @@ export class RoomClient {
         this.cb.onViewers?.(peer.id, msg.viewers);
         break;
       case "avatarHash":
+        peer.avatarRetries = 0;
+        clearTimeout(peer.avatarRetryTimer);
+        peer.avatarRetryTimer = null;
         peer.announcedAvatarHash = msg.hash;
         if (!msg.hash) {
           this.cb.onAvatar?.(peer.id, null);
         } else if (this.avatarCache.has(msg.hash)) {
           this.cb.onAvatar?.(peer.id, this.avatarCache.get(msg.hash));
-        } else if (peer.channel?.readyState === "open") {
-          const req = textEncoder.encode(msg.hash);
-          const pkt = new Uint8Array(1 + req.length);
-          pkt[0] = 7;
-          pkt.set(req, 1);
-          peer.channel.send(pkt);
+        } else {
+          this.#requestAvatar(peer, msg.hash);
         }
         break;
       case "avatarData": {
         const digest = await sha256Hex(msg.bytes);
         if (peer.announcedAvatarHash && digest === peer.announcedAvatarHash) {
+          clearTimeout(peer.avatarRetryTimer);
+          peer.avatarRetryTimer = null;
           const copy = new Uint8Array(msg.bytes);
           this.avatarCache.set(digest, copy);
           this.cb.onAvatar?.(peer.id, copy);
+          for (const other of this.peers.values()) {
+            if (other !== peer && other.announcedAvatarHash === digest) {
+              clearTimeout(other.avatarRetryTimer);
+              other.avatarRetryTimer = null;
+              this.cb.onAvatar?.(other.id, copy);
+            }
+          }
         }
         break;
       }
@@ -578,6 +628,7 @@ export class RoomClient {
   #destroyPeer(peerId, peer) {
     clearTimeout(peer.retryTimer);
     clearTimeout(peer.disconnectTimer);
+    clearTimeout(peer.avatarRetryTimer);
     try {
       peer.channel?.close();
     } catch {

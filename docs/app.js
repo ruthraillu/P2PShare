@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes } from "./ed25519.js";
-import { canonicalRoom, parseInvite, validateServer } from "./protocol.js";
+import { canonicalRoom, detectImageMime, parseInvite, validateServer } from "./protocol.js";
 import { RoomClient } from "./rtc.js";
 
 const STORAGE_KEY = "p2pshare.web.v1";
@@ -31,6 +31,11 @@ const els = {
   videoWaiting: document.getElementById("video-waiting"),
   videoWaitingText: document.getElementById("video-waiting-text"),
   unmuteOverlayBtn: document.getElementById("unmute-overlay-btn"),
+  fsHud: document.getElementById("fs-hud"),
+  fsTitle: document.getElementById("fs-title"),
+  fsMuteBtn: document.getElementById("fs-mute-btn"),
+  fsRotateBtn: document.getElementById("fs-rotate-btn"),
+  fsExitBtn: document.getElementById("fs-exit-btn"),
   watchingAvatar: document.getElementById("watching-avatar"),
   watchingName: document.getElementById("watching-name"),
   watchingStats: document.getElementById("watching-stats"),
@@ -99,6 +104,10 @@ const state = {
   members: [],
   watchingPeerId: null,
   streamMuted: false,
+  pseudoFullscreen: false,
+  rotatedLandscape: false,
+  hudVisible: false,
+  hudTimer: null,
   previews: new Map(),
   avatars: new Map(),
   streamInfo: new Map(),
@@ -138,7 +147,7 @@ const client = new RoomClient({
     if (!bytes) {
       state.avatars.delete(peerId);
     } else {
-      const url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+      const url = URL.createObjectURL(new Blob([bytes], { type: detectImageMime(bytes) }));
       state.avatars.set(peerId, url);
     }
     render();
@@ -282,6 +291,7 @@ function renderStage() {
     : null;
 
   if (active) {
+    document.body.classList.add("is-watching");
     els.emptyView.classList.add("hidden");
     els.gridView.classList.add("hidden");
     els.playerView.classList.remove("hidden");
@@ -298,14 +308,19 @@ function renderStage() {
     }
     els.watchingName.textContent = active.name || "Streamer";
     els.watchingStats.textContent = formatStats(active);
+    els.fsTitle.textContent = active.name || "Streamer";
     const effectivelyMuted = state.settings.mutedAll || state.streamMuted;
-    els.muteStreamBtn.textContent = effectivelyMuted ? "Unmute" : "Mute";
+    const muteLabel = effectivelyMuted ? "Unmute" : "Mute";
+    els.muteStreamBtn.textContent = muteLabel;
+    els.fsMuteBtn.textContent = muteLabel;
     els.player.muted = effectivelyMuted;
     els.player.volume = state.settings.volume / 100;
+    syncFullscreenUi();
     renderPlayerOverlay();
     return;
   }
 
+  document.body.classList.remove("is-watching");
   els.playerView.classList.add("hidden");
   if (!sharers.length) {
     els.gridView.classList.add("hidden");
@@ -367,6 +382,18 @@ function renderStage() {
 
     const body = document.createElement("div");
     body.className = "stream-card-body";
+    const cardAvatar = document.createElement("div");
+    cardAvatar.className = "avatar";
+    const cardAvatarUrl = state.avatars.get(m.id);
+    if (cardAvatarUrl) {
+      const img = document.createElement("img");
+      img.src = cardAvatarUrl;
+      img.alt = "";
+      cardAvatar.appendChild(img);
+    } else {
+      cardAvatar.textContent = initialOf(m.name);
+    }
+
     const info = document.createElement("div");
     info.className = "stream-card-info";
     const nameEl = document.createElement("div");
@@ -383,7 +410,7 @@ function renderStage() {
     watchBtn.textContent = "Watch";
     watchBtn.addEventListener("click", () => startWatching(m.id));
 
-    body.append(info, watchBtn);
+    body.append(cardAvatar, info, watchBtn);
     card.append(thumb, body);
     els.streamGrid.appendChild(card);
   }
@@ -431,10 +458,88 @@ function startWatching(peerId) {
   attachMediaStream(client.getStream(peerId));
 }
 
+function isIOSDevice() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isTouchPortrait() {
+  return window.innerHeight > window.innerWidth && (isIOSDevice() || window.matchMedia("(pointer: coarse)").matches);
+}
+
+function isAnyFullscreen() {
+  return Boolean(document.fullscreenElement) || state.pseudoFullscreen;
+}
+
+function setHudVisible(visible) {
+  state.hudVisible = visible;
+  clearTimeout(state.hudTimer);
+  els.videoStage.classList.toggle("hud-visible", visible);
+  if (visible) {
+    state.hudTimer = setTimeout(() => {
+      state.hudVisible = false;
+      els.videoStage.classList.remove("hud-visible");
+    }, 3000);
+  }
+}
+
+function syncFullscreenUi() {
+  els.videoStage.classList.toggle("pseudo-fullscreen", state.pseudoFullscreen);
+  els.videoStage.classList.toggle("rotated-landscape", state.pseudoFullscreen && state.rotatedLandscape);
+  els.fullscreenBtn.textContent = isAnyFullscreen() ? "Exit fullscreen" : "Fullscreen";
+}
+
+async function enterFullscreen() {
+  if (!isIOSDevice() && typeof els.videoStage.requestFullscreen === "function") {
+    try {
+      await els.videoStage.requestFullscreen();
+      if (isTouchPortrait() && typeof screen.orientation?.lock === "function") {
+        screen.orientation.lock("landscape").catch(() => {});
+      }
+      setHudVisible(true);
+      syncFullscreenUi();
+      return;
+    } catch {
+      // Fall back to immersive pseudo-fullscreen below.
+    }
+  }
+  state.pseudoFullscreen = true;
+  state.rotatedLandscape = isTouchPortrait();
+  setHudVisible(true);
+  syncFullscreenUi();
+}
+
+function exitFullscreen() {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  }
+  try {
+    screen.orientation?.unlock?.();
+  } catch {
+    // Ignore on browsers that do not support unlock.
+  }
+  state.pseudoFullscreen = false;
+  state.rotatedLandscape = false;
+  setHudVisible(false);
+  syncFullscreenUi();
+}
+
+function toggleStreamMute() {
+  if (state.settings.mutedAll) {
+    state.settings.mutedAll = false;
+    state.streamMuted = false;
+  } else {
+    state.streamMuted = !state.streamMuted;
+  }
+  saveSettings();
+  render();
+}
+
 function stopWatching(notifyClient = true) {
   if (notifyClient && state.watchingPeerId) {
     client.watch(state.watchingPeerId, false);
   }
+  exitFullscreen();
   state.watchingPeerId = null;
   els.player.pause();
   els.player.srcObject = null;
@@ -504,15 +609,11 @@ els.muteAllBtn.addEventListener("click", () => {
   renderStage();
 });
 
-els.muteStreamBtn.addEventListener("click", () => {
-  if (state.settings.mutedAll) {
-    state.settings.mutedAll = false;
-    state.streamMuted = false;
-  } else {
-    state.streamMuted = !state.streamMuted;
-  }
-  saveSettings();
-  render();
+els.muteStreamBtn.addEventListener("click", toggleStreamMute);
+els.fsMuteBtn.addEventListener("click", ev => {
+  ev.stopPropagation();
+  toggleStreamMute();
+  setHudVisible(true);
 });
 
 els.volumeSlider.addEventListener("input", () => {
@@ -521,7 +622,8 @@ els.volumeSlider.addEventListener("input", () => {
   els.player.volume = state.settings.volume / 100;
 });
 
-els.unmuteOverlayBtn.addEventListener("click", () => {
+els.unmuteOverlayBtn.addEventListener("click", ev => {
+  ev.stopPropagation();
   state.settings.mutedAll = false;
   state.streamMuted = false;
   els.player.muted = false;
@@ -532,14 +634,59 @@ els.unmuteOverlayBtn.addEventListener("click", () => {
 });
 
 els.fullscreenBtn.addEventListener("click", () => {
-  if (typeof els.player.webkitEnterFullscreen === "function") {
-    els.player.webkitEnterFullscreen();
-  } else if (document.fullscreenElement) {
-    document.exitFullscreen().catch(() => {});
-  } else if (typeof els.videoStage.requestFullscreen === "function") {
-    els.videoStage.requestFullscreen().catch(() => {});
+  if (isAnyFullscreen()) {
+    exitFullscreen();
+  } else {
+    enterFullscreen();
   }
 });
+
+els.fsRotateBtn.addEventListener("click", ev => {
+  ev.stopPropagation();
+  state.pseudoFullscreen = true;
+  state.rotatedLandscape = !state.rotatedLandscape;
+  syncFullscreenUi();
+  setHudVisible(true);
+});
+
+els.fsExitBtn.addEventListener("click", ev => {
+  ev.stopPropagation();
+  if (isAnyFullscreen()) {
+    exitFullscreen();
+  } else {
+    stopWatching(true);
+  }
+});
+
+els.videoStage.addEventListener("click", ev => {
+  if (ev.target.closest("button")) return;
+  const isLandscapeMobile = window.innerWidth > window.innerHeight && window.innerHeight <= 540;
+  if (isAnyFullscreen() || (state.watchingPeerId && isLandscapeMobile)) {
+    setHudVisible(!state.hudVisible);
+  }
+});
+
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement) {
+    try {
+      screen.orientation?.unlock?.();
+    } catch {
+      // Ignore.
+    }
+  }
+  syncFullscreenUi();
+});
+
+function handleViewportChange() {
+  // Never double-rotate once the physical phone rotates into true landscape.
+  if (window.innerWidth > window.innerHeight && state.rotatedLandscape) {
+    state.rotatedLandscape = false;
+    syncFullscreenUi();
+  }
+}
+
+window.addEventListener("resize", handleViewportChange);
+window.addEventListener("orientationchange", handleViewportChange);
 
 els.leaveBtn.addEventListener("click", () => {
   stopWatching(false);
