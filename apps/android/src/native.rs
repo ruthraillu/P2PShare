@@ -902,6 +902,11 @@ impl eframe::App for AndroidUi {
         if let Some(error)=CAPTURE_ERROR.get_or_init(||Mutex::new(None)).lock().unwrap().take(){self.room.status=format!("Screen sharing failed: {error}");}
         let state = self.session.snapshot();
         self.room.apply_snapshot(&room_state(&state));
+        for m in &state.members {
+            if m.sharing && m.id != state.local_id && self.session.is_watching(&m.id) {
+                self.room.watching.insert(p2pshare_room_ui::peer_ui_id(&m.id));
+            }
+        }
         self.profiles.sync(&mut self.room,&self.session,ui.ctx(),&state);
         let desired: Vec<_> = if FOREGROUND.load(Ordering::Acquire) {
             state

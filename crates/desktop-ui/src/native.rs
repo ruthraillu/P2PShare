@@ -423,7 +423,9 @@ struct ActiveGroup {
 }
 
 const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(750);
-const GROUP_MISSING_GRACE: Duration = Duration::from_secs(12);
+const GROUP_WAITING_FAST_POLL: Duration = Duration::from_millis(400);
+const GROUP_WAITING_IDLE_POLL: Duration = Duration::from_secs(1);
+const GROUP_WAITING_FAST_WINDOW: Duration = Duration::from_secs(20);
 
 struct View {
     target: Option<ID3D11RenderTargetView>,
@@ -910,10 +912,10 @@ impl View {
                 audio.set_source(None);
             }
         }
-        let poll_interval = if active.missing_since.is_some() {
-            Duration::from_millis(400)
-        } else {
-            GROUP_POLL_INTERVAL
+        let poll_interval = match active.missing_since {
+            Some(since) if since.elapsed() < GROUP_WAITING_FAST_WINDOW => GROUP_WAITING_FAST_POLL,
+            Some(_) => GROUP_WAITING_IDLE_POLL,
+            None => GROUP_POLL_INTERVAL,
         };
         if !just_closed && active.last_check.elapsed() < poll_interval {
             return;
@@ -962,16 +964,11 @@ impl View {
                     audio.set_source(None);
                 }
             }
-            let since = *self
-                .active_group
-                .as_mut()
-                .unwrap()
-                .missing_since
-                .get_or_insert_with(Instant::now);
-            if since.elapsed() >= GROUP_MISSING_GRACE {
-                tracing::info!(group = %group.name, "share_group_ended_after_grace");
-                self.clear_capture();
-                self.ui.status = "The shared window closed. Choose another screen.".into();
+            let missing = &mut self.active_group.as_mut().unwrap().missing_since;
+            if missing.is_none() {
+                *missing = Some(Instant::now());
+                tracing::info!(group = %group.name, "share_group_waiting_for_window");
+                self.ui.status = format!("Waiting for {}…", group.name);
             }
         }
     }

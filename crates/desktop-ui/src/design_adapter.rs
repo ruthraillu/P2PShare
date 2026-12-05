@@ -327,6 +327,10 @@ impl View {
             } else {
                 self.active_group = None;
                 self.publisher.set_group_mode(false);
+                if self.active_source.is_none() {
+                    self.clear_capture();
+                    self.ui.status = "Screen sharing stopped".into();
+                }
             }
         }
         self.ui.name = c.username.clone();

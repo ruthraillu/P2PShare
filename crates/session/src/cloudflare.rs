@@ -16,6 +16,7 @@ const MAX_VIEWER_LIST_BYTES: usize = 49153;
 const MAX_NAMED_ROOM_PEERS: usize = 64;
 const OFFER_RATE_WINDOW: Duration = Duration::from_secs(2);
 const MAX_OFFERS_PER_WINDOW: usize = 3;
+const WATCH_RECONNECT_GRACE: Duration = Duration::from_secs(5);
 const ROOM_FULL_STATUS: &str = "Room is full. Waiting for a spot…";
 
 #[derive(Serialize, Deserialize)]
@@ -345,6 +346,7 @@ pub(super) struct CloudflareActor {
     reconnect: Option<Instant>,
     failures: u32,
     recovery: HashMap<String, recovery::Recovery>,
+    watch_grace: HashMap<String, Instant>,
     datagrams: mpsc::Sender<Internal>,
     isolated: bool,
     gather_task: Option<GatherTask>,
@@ -451,6 +453,7 @@ impl CloudflareActor {
             reconnect: None,
             failures: 0,
             recovery: HashMap::new(),
+            watch_grace: HashMap::new(),
             datagrams,
             isolated,
             gather_task: None,
@@ -510,7 +513,7 @@ impl CloudflareActor {
             s.status = "Connecting to Cloudflare signaling…".into();
         }
     }
-    fn reset_media(&mut self) {
+    fn reset_media(&mut self, clear_watching: bool) {
         self.peers.clear();
         self.udp_routes.clear();
         self.offer_times.clear();
@@ -533,7 +536,11 @@ impl CloudflareActor {
         if self.sharing.is_none() {
             i.own_stream_info = None;
         }
-        i.watching.clear();i.stream_viewers.clear();
+        if clear_watching {
+            i.watching.clear();
+            self.watch_grace.clear();
+        }
+        i.stream_viewers.clear();
         i.queues.clear();
         i.audio.clear();
         i.bytes.clear();
@@ -541,7 +548,9 @@ impl CloudflareActor {
         i.codecs.clear();
         i.timelines.clear();
         let mut s = self.state.lock().unwrap();
-        s.members.clear();
+        if clear_watching {
+            s.members.clear();
+        }
         s.connected_video.clear();
         self.keyframe.store(true, Ordering::Relaxed);
         self.waiting_video = true;
@@ -557,7 +566,7 @@ impl CloudflareActor {
         self.room = None;
         self.in_room = false;
         self.sharing = None;
-        self.reset_media();
+        self.reset_media(true);
         let mut s = self.state.lock().unwrap();
         s.busy = false;
         s.in_room = false;
@@ -645,6 +654,7 @@ impl CloudflareActor {
                 }
             }
             Command::Watch { peer, enabled } => {
+                self.watch_grace.remove(&peer);
                 self.send_priority_control(&peer, &[1, enabled as u8]).await;
             }
             Command::Avatar(bytes) => {
@@ -694,7 +704,7 @@ impl CloudflareActor {
             self.reconnect = None;
             self.room = None;
             self.in_room = false;
-            self.reset_media();
+            self.reset_media(true);
             let mut s = self.state.lock().unwrap();
             s.in_room = false;
             s.status =
@@ -725,7 +735,7 @@ impl CloudflareActor {
                     std::fs::write(&self.room_file, serde_json::to_vec(invite)?)?;
                     self.state.lock().unwrap().saved_invite = Some(invite.encode()?);
                 }
-                self.reset_media();
+                self.reset_media(false);
                 self.own_session = message["session"]
                     .as_str()
                     .context("Missing signaling session")?
@@ -909,6 +919,7 @@ impl CloudflareActor {
         self.udp_routes.retain(|_, id| self.peers.contains_key(id));
         self.offer_times.retain(|id, _| self.peers.contains_key(id));
         {
+            let now = Instant::now();
             let mut inbox = self.inbox.lock().unwrap();
             let live = |id: &String| {
                 members.iter().any(|m| &m.id == id && m.sharing)
@@ -918,7 +929,36 @@ impl CloudflareActor {
             inbox.avatar_hashes.retain(|id,_|id==&self.local||members.iter().any(|m|&m.id==id));
             inbox.previews.retain(|id, _| live(id));
             inbox.stream_info.retain(|id, _| live(id));
-            inbox.watching.retain(live);
+            inbox.watching.retain(|id| {
+                if let Some(m) = members.iter().find(|m| &m.id == id) {
+                    if m.sharing {
+                        self.watch_grace.remove(id);
+                        true
+                    } else if self.sessions.get(id) != Some(&m.session) {
+                        // Peer's session rotated (or our socket reconnected); keep watching briefly until share:true arrives.
+                        self.watch_grace.entry(id.clone()).or_insert(now);
+                        true
+                    } else if let Some(since) = self.watch_grace.get(id) {
+                        if now.duration_since(*since) < WATCH_RECONNECT_GRACE {
+                            true
+                        } else {
+                            self.watch_grace.remove(id);
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    // Peer may be briefly absent from roster during their 1s signaling reconnect.
+                    let since = *self.watch_grace.entry(id.clone()).or_insert(now);
+                    if now.duration_since(since) < WATCH_RECONNECT_GRACE {
+                        true
+                    } else {
+                        self.watch_grace.remove(id);
+                        false
+                    }
+                }
+            });
             inbox.queues.retain(|id, _| live(id));
             inbox.audio.retain(|id, _| live(id));
             inbox.waiting.retain(|id, _| live(id));
@@ -989,7 +1029,7 @@ impl CloudflareActor {
                     },
                     Some(Event::Closed(g,replaced)) if g==self.generation=>{self.disconnected(replaced);Ok(())},
                     Some(Event::Rejected(g,status)) if g==self.generation=>{
-                        self.socket=None;self.reconnect=None;self.in_room=false;self.room=None;self.reset_media();
+                        self.socket=None;self.reconnect=None;self.in_room=false;self.room=None;self.reset_media(true);
                         let mut state=self.state.lock().unwrap();state.busy=false;state.in_room=false;state.invite=None;
                         state.status=match status {403=>"Room access rejected",404|410=>"Update the signaling Worker to support joining rooms by name",_=>"Room authentication failed; check the device clock"}.into();
                         tracing::warn!(status,"signaling_join_rejected");Ok(())
@@ -1397,6 +1437,18 @@ impl CloudflareActor {
                 && ips != self.observed_interfaces
             {
                 self.refresh_candidates();
+            }
+        }
+        let expired_watch: Vec<String> = self
+            .watch_grace
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= WATCH_RECONNECT_GRACE)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for peer in expired_watch {
+            self.watch_grace.remove(&peer);
+            if self.inbox.lock().unwrap().watching.remove(&peer) {
+                self.send_priority_control(&peer, &[1, 0]).await;
             }
         }
         let expired: Vec<_> = self
@@ -2226,5 +2278,95 @@ mod recovery_tests {
                 .await
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn watch_subscription_survives_signaling_reconnects_until_explicit_stop_or_leave() {
+        let (mut a, mut a_signals) = actor('a').await;
+        let (mut b, mut b_signals) = actor('b').await;
+        let peer = b.local.clone();
+        let sender = a.local.clone();
+        a.roster(roster(&a, &b)).await.unwrap();
+        b.roster(roster(&a, &b)).await.unwrap();
+        b.inbox.lock().unwrap().watching.insert(sender.clone());
+
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            deliver(&a, &mut b, &mut a_signals).await;
+            deliver(&b, &mut a, &mut b_signals).await;
+            a.tick().await.unwrap();
+            b.tick().await.unwrap();
+            packets(&mut a).await;
+            packets(&mut b).await;
+            if a.viewers.contains(&peer) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(a.viewers.contains(&peer));
+
+        // Simulate viewer b reconnecting to the same room and receiving a fresh welcome.
+        b.own_session = URL_SAFE_NO_PAD.encode([2u8; 16]);
+        let members = roster(&a, &b);
+        b.text(
+            json!({
+                "type": "welcome",
+                "protocol": 1,
+                "id": b.local,
+                "session": b.own_session,
+                "members": [
+                    {"id": a.local, "session": a.own_session, "name": "Fixture", "sharing": true, "width": 160, "height": 96, "codec": "h264"},
+                    {"id": b.local, "session": b.own_session, "name": "Fixture", "sharing": true, "width": 160, "height": 96, "codec": "h264"}
+                ]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            b.inbox.lock().unwrap().watching.contains(&sender),
+            "Same-room welcome must preserve active watch subscriptions"
+        );
+
+        // Simulate sharer a rotating session with sharing=false briefly before re-announcing share=true.
+        let mut transient_members = members.clone();
+        a.own_session = URL_SAFE_NO_PAD.encode([3u8; 16]);
+        transient_members[0].session = a.own_session.clone();
+        transient_members[0].sharing = false;
+        b.roster(transient_members).await.unwrap();
+        assert!(
+            b.inbox.lock().unwrap().watching.contains(&sender),
+            "Peer session rotation must grant reconnect grace for sharing:true"
+        );
+        a.roster(roster(&a, &b)).await.unwrap();
+        b.roster(roster(&a, &b)).await.unwrap();
+
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            deliver(&a, &mut b, &mut a_signals).await;
+            deliver(&b, &mut a, &mut b_signals).await;
+            a.tick().await.unwrap();
+            b.tick().await.unwrap();
+            packets(&mut a).await;
+            packets(&mut b).await;
+            if a.viewers.contains(&peer) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            a.viewers.contains(&peer),
+            "Watch must be restored after signaling reconnect without user clicking Watch again"
+        );
+
+        // Explicit unpublish on the same session must clear watching immediately.
+        let mut stopped = roster(&a, &b);
+        stopped[0].sharing = false;
+        b.roster(stopped).await.unwrap();
+        assert!(!b.inbox.lock().unwrap().watching.contains(&sender));
+
+        // Explicit leave must clear watching immediately even if previously active.
+        b.inbox.lock().unwrap().watching.insert(sender.clone());
+        b.leave().await;
+        assert!(!b.inbox.lock().unwrap().watching.contains(&sender));
     }
 }
