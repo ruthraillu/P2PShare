@@ -182,8 +182,33 @@ jobs:
             [[ "$(stat -c '%s' "$asset.sig")" == "64" ]]
           }
           zip=release-out/P2PShare-Windows-x64.zip
+          apk=release-out/P2PShare-android-arm64.apk
           sign "$zip" 'P2PShare Windows x64 ZIP update v2'
-          set -- "$zip" "$zip.sig" release-out/P2PShare-android-arm64.apk
+          read -r zip_hash _ < <(sha256sum "$zip")
+          zip_size="$(stat -c '%s' "$zip")"
+          sig_size="$(stat -c '%s' "$zip.sig")"
+          read -r apk_hash _ < <(sha256sum "$apk")
+          apk_size="$(stat -c '%s' "$apk")"
+          manifest=release-out/latest.json
+          jq -n \
+            --arg tag "$TAG" \
+            --arg zip_digest "sha256:$zip_hash" \
+            --argjson zip_size "$zip_size" \
+            --argjson sig_size "$sig_size" \
+            --arg apk_digest "sha256:$apk_hash" \
+            --argjson apk_size "$apk_size" \
+            '{
+              tag_name: $tag,
+              draft: false,
+              prerelease: false,
+              body: "",
+              assets: [
+                {name: "P2PShare-Windows-x64.zip", size: $zip_size, state: "uploaded", digest: $zip_digest},
+                {name: "P2PShare-Windows-x64.zip.sig", size: $sig_size, state: "uploaded"},
+                {name: "P2PShare-android-arm64.apk", size: $apk_size, state: "uploaded", digest: $apk_digest}
+              ]
+            }' > "$manifest"
+          set -- "$zip" "$zip.sig" "$apk" "$manifest"
           # Bridge for versions that only understand EXE updates.
           if [[ "$TAG" == v0.13.1 ]]; then
             exe=release-out/P2PShare.exe
@@ -191,3 +216,9 @@ jobs:
             set -- "$@" "$exe" "$exe.sig"
           fi
           gh release create "$TAG" "$@" --verify-tag --title "P2PShare $TAG" --generate-notes --latest
+          body="$(gh release view "$TAG" --json body --jq .body || true)"
+          if [[ -n "$body" ]]; then
+            jq --arg body "$body" '.body = $body' "$manifest" > "$manifest.tmp"
+            mv "$manifest.tmp" "$manifest"
+            gh release upload "$TAG" "$manifest" --clobber
+          fi

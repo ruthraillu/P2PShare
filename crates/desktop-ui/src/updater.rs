@@ -20,6 +20,8 @@ use std::{
 };
 
 const API: &str = "https://api.github.com/repos/ruthraillu/P2PShare/releases/latest";
+const LATEST_MANIFEST: &str =
+    "https://github.com/ruthraillu/P2PShare/releases/latest/download/latest.json";
 const RELEASES: &str = "https://github.com/ruthraillu/P2PShare/releases/download";
 const ZIP: &str = "P2PShare-Windows-x64.zip";
 const SIG: &str = "P2PShare-Windows-x64.zip.sig";
@@ -200,11 +202,42 @@ async fn bounded_body(mut response: reqwest::Response, limit: u64) -> Result<Vec
     Ok(bytes)
 }
 
-async fn check() -> Result<Option<Release>> {
-    let response = client()?
-        .get(API)
+fn is_allowed_github_redirect(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            host == "github.com" || host.ends_with(".githubusercontent.com")
+        })
+}
+
+fn manifest_client() -> Result<Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.stop()
+        } else if is_allowed_github_redirect(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    Ok(Client::builder()
+        .https_only(true)
+        .redirect(policy)
+        .user_agent(concat!("P2PShare/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+async fn fetch_release_from(
+    client: &Client,
+    url: &str,
+    accept: &str,
+) -> Result<Option<Release>> {
+    let response = client
+        .get(url)
         .timeout(Duration::from_secs(30))
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", accept)
         .send()
         .await?;
     if response.status() == StatusCode::NOT_FOUND {
@@ -212,6 +245,17 @@ async fn check() -> Result<Option<Release>> {
     }
     let metadata = bounded_body(response.error_for_status()?, MAX_METADATA).await?;
     serde_json::from_slice::<GithubRelease>(&metadata)?.newer_than(&current_version())
+}
+
+async fn check() -> Result<Option<Release>> {
+    let cdn = manifest_client()?;
+    match fetch_release_from(&cdn, LATEST_MANIFEST, "application/json").await {
+        Ok(Some(release)) => return Ok(Some(release)),
+        Ok(None) => tracing::debug!("update_manifest_missing_or_not_newer"),
+        Err(error) => tracing::debug!(%error, "update_manifest_check_failed_falling_back"),
+    }
+    let api = client()?;
+    fetch_release_from(&api, API, "application/vnd.github+json").await
 }
 
 async fn write_download(
@@ -788,6 +832,50 @@ mod tests {
                 .verify_signature(&signature, &signing.verifying_key())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn manifest_json_matches_github_release_parser() {
+        let digest = sample().sha256;
+        let json = serde_json::json!({
+            "tag_name": "v9.1.0",
+            "draft": false,
+            "prerelease": false,
+            "body": "Release notes",
+            "assets": [
+                {"name": ZIP, "size": 3, "state": "uploaded", "digest": format!("sha256:{digest}")},
+                {"name": SIG, "size": 64, "state": "uploaded"},
+                {"name": "P2PShare-android-arm64.apk", "size": 123, "state": "uploaded", "digest": format!("sha256:{digest}")}
+            ]
+        });
+        let release = serde_json::from_value::<GithubRelease>(json)
+            .unwrap()
+            .newer_than(&Version::new(9, 0, 0))
+            .unwrap()
+            .expect("manifest should be accepted as valid release");
+        assert_eq!(release.payload.version, "9.1.0");
+        assert_eq!(release.payload.size, 3);
+        assert_eq!(release.payload.sha256, digest);
+        assert_eq!(release.notes, "Release notes");
+    }
+
+    #[test]
+    fn github_redirect_host_allowlist() {
+        for ok in [
+            "https://github.com/ruthraillu/P2PShare/releases/latest",
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "https://release-assets.githubusercontent.com/abc",
+        ] {
+            assert!(is_allowed_github_redirect(&reqwest::Url::parse(ok).unwrap()));
+        }
+        for bad in [
+            "http://github.com/ruthraillu/P2PShare",
+            "https://evil.example/latest.json",
+            "https://github.com.evil.example/latest.json",
+            "https://mygithubusercontent.com/latest.json",
+        ] {
+            assert!(!is_allowed_github_redirect(&reqwest::Url::parse(bad).unwrap()));
+        }
     }
 
     #[test]
