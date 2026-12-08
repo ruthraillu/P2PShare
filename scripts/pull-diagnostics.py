@@ -309,7 +309,8 @@ def start_cloudflared(exe: str, port: int) -> tuple[subprocess.Popen[str], str]:
     health_url = f"{url}/health"
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(health_url, timeout=4) as resp:
+            health_req = urllib.request.Request(health_url, headers={"User-Agent": "P2PShare-Admin/1.0"})
+            with urllib.request.urlopen(health_req, timeout=4) as resp:
                 if resp.status == 200:
                     return proc, url
         except (urllib.error.URLError, TimeoutError, OSError):
@@ -428,6 +429,7 @@ def main() -> int:
             headers={
                 "Authorization": f"Bearer {secret}",
                 "Content-Type": "application/json",
+                "User-Agent": "P2PShare-Admin/1.0",
             },
         )
         try:
