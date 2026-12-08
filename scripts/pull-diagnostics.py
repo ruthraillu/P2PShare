@@ -257,8 +257,24 @@ def make_handler(state: ReceiverState):
     return Handler
 
 
+def resolve_cloudflared(exe: str) -> str:
+    found = shutil.which(exe)
+    if found:
+        return found
+    if exe == "cloudflared":
+        script_dir = pathlib.Path(__file__).resolve().parent
+        for candidate in (script_dir / "cloudflared.exe", pathlib.Path.cwd() / "cloudflared.exe"):
+            if candidate.is_file():
+                return str(candidate)
+    if pathlib.Path(exe).is_file():
+        return exe
+    raise FileNotFoundError(
+        f"Could not find '{exe}'. Put cloudflared.exe next to pull-diagnostics.py or pass --cloudflared PATH."
+    )
+
+
 def start_cloudflared(exe: str, port: int) -> tuple[subprocess.Popen[str], str]:
-    resolved = shutil.which(exe) or exe
+    resolved = resolve_cloudflared(exe)
     proc = subprocess.Popen(
         [resolved, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
         stdout=subprocess.PIPE,
@@ -354,6 +370,7 @@ def main() -> int:
     parser.add_argument("--peer", action="append", default=[], help="Optional peer name substring or ID (repeatable).")
     parser.add_argument("--server", help="Signaling server URL (wss://... or https://...). Defaults to P2PSHARE_SIGNALING_URL or config.toml.")
     parser.add_argument("--secret", help="Worker DIAGNOSTICS_ADMIN_SECRET. Defaults to P2PSHARE_ADMIN_SECRET or prompt.")
+    parser.add_argument("--secret-file", help="Path to UTF-8 text file containing DIAGNOSTICS_ADMIN_SECRET.")
     parser.add_argument("--out", help="Output folder for received .jsonl logs.")
     parser.add_argument("--cloudflared", default="cloudflared", help="Path to cloudflared executable (default: cloudflared).")
     parser.add_argument("--timeout", type=int, default=60, help="Seconds to wait for uploads (default: 60).")
@@ -373,7 +390,11 @@ def main() -> int:
         parser.error("Missing --server (and no P2PSHARE_SIGNALING_URL / config.toml found)")
     admin_url = worker_admin_url(signaling)
 
-    secret = args.secret or os.environ.get("P2PSHARE_ADMIN_SECRET") or getpass.getpass("Admin secret: ")
+    secret = args.secret
+    if not secret and args.secret_file:
+        secret = pathlib.Path(args.secret_file).read_text(encoding="utf-8-sig").strip()
+    if not secret:
+        secret = os.environ.get("P2PSHARE_ADMIN_SECRET") or getpass.getpass("Admin secret: ")
     if not secret:
         parser.error("Admin secret cannot be empty")
 
