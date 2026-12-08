@@ -11,6 +11,7 @@ use std::path::Path;
 pub struct AppConfig {
     pub language:Option<p2pshare_media::i18n::Language>,
     pub logging_enabled: bool,
+    pub allow_remote_diagnostics: bool,
     pub username: String,
     pub avatar:Option<String>,
     pub volume_step_percent: u8,
@@ -30,6 +31,7 @@ impl Default for AppConfig {
         Self {
             language:None,
             logging_enabled: true,
+            allow_remote_diagnostics: true,
             username: String::new(),
             avatar:None,
             volume_step_percent: 2,
@@ -226,8 +228,9 @@ impl AppConfig {
             document.push('\n');
         }
         document.push_str(&format!(
-            "# Write diagnostics to P2PShare.log. Set false to disable logging; restart required.\nlogging_enabled = {}\n\n# Display name sent to other room members (1..32 characters).\nusername = {}\n\n# WebSocket signaling server. Both devices must use the same server for named rooms.\n# Use wss:// for public servers; ws:// is permitted only on loopback for tests.\nsignaling_url = {}\n\n# Default room name: 3..64 ASCII letters, numbers, spaces, hyphens or underscores.\n# Names are case-insensitive and repeated spaces are collapsed.\nroom_name = {}\n\n# Whether the first-start display-name prompt has been completed.\nprofile_setup_complete = {}\n\n# Playback volume change per mouse-wheel tick, in percentage points (1..100).\nvolume_step_percent = {}\n\n# Windows process priority: \"above_normal\" (recommended, helps avoid audio pops) or \"normal\".\nprocess_priority = {}\n\n{}[stream]\n# Video codec: avc (default), hevc, or auto.\n# Auto prefers hardware HEVC, then hardware AVC, then software AVC.\n# Android is viewer-only and ignores the stream settings below.\ncodec = {}\n\n# Encoder backend: auto, nvenc (NVIDIA), amf (AMD), qsv (Intel), software.\nencoder = {}\n\n# Windows software encoding threads per stream: 1..8 or \"auto\" (codec chooses).\nsoftware_encode_threads = {}\n\n# Windows software decoding threads per watched stream: 1..8 or \"auto\".\n# Affects CPU decoding and hardware-decoder fallback; Android uses system codecs.\nsoftware_decode_threads = {}\n\n# Encoder bitrate in kilobits per second (100..50000).\nbitrate_kbps = {}\n\n# Target frame rate (1..120); actual throughput depends on capture and hardware.\nfps = {}\n\n# Maximum even output width (64..3840); aspect ratio is preserved.\nwidth = {}\n\n# Maximum even output height (64..3840); width * height must fit 3840 * 2160.\nheight = {}\n\n# Include the Windows mouse pointer in the shared video and previews.\n# Can also be changed live in the desktop stream settings.\nshow_cursor = {}\n\n# Include per-frame timing details in the log; increases log volume.\nlog_per_frame = {}\n\n# JPEG room preview refresh interval in seconds (10..60); maximum edge is 512 pixels.\npreview_interval_secs = {}\n\n[audio]\n# Capture selected app audio for window shares, or desktop sound for display shares.\nenabled = {}\n\n# Stereo Opus bitrate in kilobits per second (64..512), constant bitrate.\nbitrate_kbps = {}\n\n# Receive jitter buffer in milliseconds (10..100); lower values risk more underruns.\n# Used by Windows and Android playback; packets are 10 ms at 48 kHz stereo.\nplayback_buffer_ms = {}\n\n[playback]\n# Additional synchronized audio/video delay (0..1000 ms). Zero preserves immediate playback.\n# Applied by this viewer only; compressed packets are buffered with bounded memory.\nbuffer_ms = {}\n",
+            "# Write diagnostics to P2PShare.log. Set false to disable logging; restart required.\nlogging_enabled = {}\n\n# Allow room admins/signaling server to trigger automatic diagnostic log uploads.\nallow_remote_diagnostics = {}\n\n# Display name sent to other room members (1..32 characters).\nusername = {}\n\n# WebSocket signaling server. Both devices must use the same server for named rooms.\n# Use wss:// for public servers; ws:// is permitted only on loopback for tests.\nsignaling_url = {}\n\n# Default room name: 3..64 ASCII letters, numbers, spaces, hyphens or underscores.\n# Names are case-insensitive and repeated spaces are collapsed.\nroom_name = {}\n\n# Whether the first-start display-name prompt has been completed.\nprofile_setup_complete = {}\n\n# Playback volume change per mouse-wheel tick, in percentage points (1..100).\nvolume_step_percent = {}\n\n# Windows process priority: \"above_normal\" (recommended, helps avoid audio pops) or \"normal\".\nprocess_priority = {}\n\n{}[stream]\n# Video codec: avc (default), hevc, or auto.\n# Auto prefers hardware HEVC, then hardware AVC, then software AVC.\n# Android is viewer-only and ignores the stream settings below.\ncodec = {}\n\n# Encoder backend: auto, nvenc (NVIDIA), amf (AMD), qsv (Intel), software.\nencoder = {}\n\n# Windows software encoding threads per stream: 1..8 or \"auto\" (codec chooses).\nsoftware_encode_threads = {}\n\n# Windows software decoding threads per watched stream: 1..8 or \"auto\".\n# Affects CPU decoding and hardware-decoder fallback; Android uses system codecs.\nsoftware_decode_threads = {}\n\n# Encoder bitrate in kilobits per second (100..50000).\nbitrate_kbps = {}\n\n# Target frame rate (1..120); actual throughput depends on capture and hardware.\nfps = {}\n\n# Maximum even output width (64..3840); aspect ratio is preserved.\nwidth = {}\n\n# Maximum even output height (64..3840); width * height must fit 3840 * 2160.\nheight = {}\n\n# Include the Windows mouse pointer in the shared video and previews.\n# Can also be changed live in the desktop stream settings.\nshow_cursor = {}\n\n# Include per-frame timing details in the log; increases log volume.\nlog_per_frame = {}\n\n# JPEG room preview refresh interval in seconds (10..60); maximum edge is 512 pixels.\npreview_interval_secs = {}\n\n[audio]\n# Capture selected app audio for window shares, or desktop sound for display shares.\nenabled = {}\n\n# Stereo Opus bitrate in kilobits per second (64..512), constant bitrate.\nbitrate_kbps = {}\n\n# Receive jitter buffer in milliseconds (10..100); lower values risk more underruns.\n# Used by Windows and Android playback; packets are 10 ms at 48 kHz stereo.\nplayback_buffer_ms = {}\n\n[playback]\n# Additional synchronized audio/video delay (0..1000 ms). Zero preserves immediate playback.\n# Applied by this viewer only; compressed packets are buffered with bounded memory.\nbuffer_ms = {}\n",
             self.logging_enabled,
+            self.allow_remote_diagnostics,
             quote(&self.username),
             quote(&self.signaling_url),
             quote(&self.room_name),
@@ -330,6 +333,13 @@ mod tests {
         assert!(document.contains("logging_enabled = false"));
         assert!(!AppConfig::parse(&document).unwrap().logging_enabled);
         assert!(AppConfig::parse("logging_enabled='false'").is_err());
+
+        assert!(AppConfig::parse("username='Test'").unwrap().allow_remote_diagnostics);
+        let remote_off = AppConfig::parse("username='Test'\nallow_remote_diagnostics=false").unwrap();
+        assert!(!remote_off.allow_remote_diagnostics);
+        let doc2 = remote_off.document().unwrap();
+        assert!(doc2.contains("allow_remote_diagnostics = false"));
+        assert!(!AppConfig::parse(&doc2).unwrap().allow_remote_diagnostics);
     }
     #[test]
     fn theme_and_profile_roundtrip_and_validate() {

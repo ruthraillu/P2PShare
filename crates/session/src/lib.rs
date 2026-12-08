@@ -72,6 +72,12 @@ pub struct AudioPacket {
     pub data: Arc<[u8]>,
     pub micros: u64,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticsRequest {
+    pub count: usize,
+    pub upload_url: String,
+    pub upload_token: String,
+}
 pub struct RemoteAudio {
     pub peer: String,
     pub data: Arc<[u8]>,
@@ -163,6 +169,7 @@ struct VideoInbox {
     avatar_hashes:HashMap<String,String>,
     avatar_cache:HashMap<String,Arc<[u8]>>,
     watching: std::collections::HashSet<String>,
+    diagnostics_requests: VecDeque<DiagnosticsRequest>,
 }
 impl VideoInbox {
     fn observe(&mut self, peer: &str, micros: u64, received: Instant) {
@@ -629,6 +636,14 @@ impl Session {
             }
         }
         frames
+    }
+    pub fn take_diagnostics_requests(&self) -> Vec<DiagnosticsRequest> {
+        self.inbox
+            .lock()
+            .unwrap()
+            .diagnostics_requests
+            .drain(..)
+            .collect()
     }
     pub fn take_video(&self) -> Vec<RemoteFrame> {
         let mut inbox = self.inbox.lock().unwrap();

@@ -346,5 +346,10 @@
   "Share group names must be 1..48 printable characters": "O nome do grupo deve ter de 1 a 48 caracteres visíveis",
   "Each share group must contain 1..16 executable filenames": "Cada grupo deve conter de 1 a 16 executáveis",
   "Share group processes must be executable filenames ending in .exe": "Os processos do grupo devem terminar em .exe",
-  "Duplicate executable filename within a share group": "Executável duplicado no mesmo grupo"
+  "Duplicate executable filename within a share group": "Executável duplicado no mesmo grupo",
+  "Allow server-requested diagnostic uploads": "Permitir envio de diagnósticos solicitado pelo servidor",
+  "Save log…": "Salvar log…",
+  "Open folder": "Abrir pasta",
+  "Log saved": "Log salvo",
+  "Log file copied to clipboard": "Arquivo de log copiado"
 }

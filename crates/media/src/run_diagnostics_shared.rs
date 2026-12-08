@@ -334,25 +334,17 @@ pub(super) fn upload_url(signaling: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-pub(super) fn send(data: &Path, signaling: &str, id: &str) -> Result<Receipt> {
-    ensure!(valid_id(id), "Invalid run");
-    let path = directory(data).join(id);
-    let url = upload_url(signaling)?;
-    let report = {
-        let _maintenance = MAINTENANCE.lock().unwrap();
-        #[cfg(windows)]
-        let username = std::env::var("USERNAME")
-            .ok()
-            .filter(|name| !name.is_empty());
-        #[cfg(target_os = "android")]
-        let username: Option<String> = None;
-        report(&path, username.as_deref())?
-    };
+#[cfg(windows)]
+pub(super) fn diagnostics_dir(data: &Path) -> PathBuf {
+    directory(data)
+}
+
+pub(super) fn device_label() -> String {
     #[cfg(windows)]
     let device = std::env::var("COMPUTERNAME").unwrap_or_default();
     #[cfg(target_os = "android")]
     let device = crate::native::diagnostic_device();
-    let device: String = device
+    let label: String = device
         .chars()
         .take(63)
         .map(|c| {
@@ -363,27 +355,190 @@ pub(super) fn send(data: &Path, signaling: &str, id: &str) -> Result<Receipt> {
             }
         })
         .collect();
+    if label.trim_matches('-').is_empty() {
+        "device".into()
+    } else {
+        label
+    }
+}
+
+fn sanitize_peer_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        .take(48)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "Peer".into()
+    } else {
+        cleaned.trim().to_owned()
+    }
+}
+
+pub(super) fn validate_remote_upload_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).context("Invalid remote diagnostics URL")?;
+    let host = url.host_str().context("Missing remote diagnostics host")?;
+    let prefix = host
+        .strip_suffix(".trycloudflare.com")
+        .or_else(|| {
+            host.to_ascii_lowercase()
+                .strip_suffix(".trycloudflare.com")
+                .map(|p| &host[..p.len()])
+        })
+        .context("Remote diagnostics host must be *.trycloudflare.com")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path().len() <= 128
+            && !prefix.is_empty()
+            && prefix.len() <= 63
+            && !prefix.starts_with('-')
+            && !prefix.ends_with('-')
+            && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "Invalid remote diagnostics URL"
+    );
+    Ok(url)
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30));
+    #[cfg(target_os = "android")]
+    let client = {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        client.tls_backend_preconfigured(tls)
+    };
+    Ok(client.build()?)
+}
+
+fn local_windows_username() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("USERNAME")
+            .ok()
+            .filter(|name| !name.is_empty())
+    }
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn export_raw_jsonl(data: &Path, id: &str, destination: &Path) -> Result<()> {
+    ensure!(valid_id(id), "Invalid run");
+    let run = directory(data).join(id);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _maintenance = MAINTENANCE.lock().unwrap();
+    let mut input: Box<dyn Read> = match File::open(run.join("run.jsonl.lz4")) {
+        Ok(file) => Box::new(FrameDecoder::new(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            raw_input(&run)?.context("Diagnostics run is no longer available")?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut out = File::create(destination)?;
+    io::copy(&mut input, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+pub(super) fn send_to_remote(
+    data: &Path,
+    upload_url: &str,
+    upload_token: &str,
+    count: usize,
+    peer_name: &str,
+) -> Result<usize> {
+    let url = validate_remote_upload_url(upload_url)?;
+    ensure!(
+        (16..=128).contains(&upload_token.len())
+            && upload_token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "Invalid remote diagnostics token"
+    );
+    let runs: Vec<_> = recent(data).into_iter().take(count.clamp(1, 10)).collect();
+    if runs.is_empty() {
+        return Ok(0);
+    }
+    let username = local_windows_username();
+    let payloads: Vec<(String, Vec<u8>)> = {
+        let _maintenance = MAINTENANCE.lock().unwrap();
+        runs.into_iter()
+            .filter_map(|run| {
+                let path = directory(data).join(&run.id);
+                report(&path, username.as_deref())
+                    .ok()
+                    .map(|bytes| (run.id, bytes))
+            })
+            .collect()
+    };
+    if payloads.is_empty() {
+        return Ok(0);
+    }
+    let device = device_label();
+    let peer_header = sanitize_peer_name(peer_name);
+    let auth_header = format!("Bearer {upload_token}");
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(30));
-            #[cfg(target_os = "android")]
-            let client = {
-                let roots = rustls::RootCertStore::from_iter(
-                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+            let client = build_http_client()?;
+            let mut uploaded = 0usize;
+            for (run_id, bytes) in payloads {
+                let response = client
+                    .post(url.clone())
+                    .header("Authorization", &auth_header)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-P2P-Device", &device)
+                    .header("X-P2P-Run-Id", &run_id)
+                    .header("X-P2P-Peer-Name", &peer_header)
+                    .body(bytes)
+                    .send()
+                    .await
+                    .map_err(|error| error.without_url())?;
+                ensure!(
+                    response.status().is_success(),
+                    "Remote diagnostics receiver returned HTTP {}",
+                    response.status()
                 );
-                let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-                client.tls_backend_preconfigured(tls)
-            };
-            let client = client.build()?;
+                uploaded += 1;
+            }
+            Ok(uploaded)
+        })
+}
+
+pub(super) fn send(data: &Path, signaling: &str, id: &str) -> Result<Receipt> {
+    ensure!(valid_id(id), "Invalid run");
+    let path = directory(data).join(id);
+    let url = upload_url(signaling)?;
+    let report = {
+        let _maintenance = MAINTENANCE.lock().unwrap();
+        let username = local_windows_username();
+        report(&path, username.as_deref())?
+    };
+    let device = device_label();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let client = build_http_client()?;
             let response = client
                 .post(url)
                 .header("X-P2P-Device", device)
@@ -509,6 +664,10 @@ fn report(run: &Path, windows_username: Option<&str>) -> Result<Vec<u8>> {
             "encoder_",
             "frame_cadence",
             "remote_watch_subscription",
+            "audio_",
+            "wasapi_",
+            "default_audio_endpoint_",
+            "remote_diagnostics_",
             "P2PShare starting",
             "Application failed",
             "android_diagnostics_system",
@@ -556,7 +715,12 @@ fn report(run: &Path, windows_username: Option<&str>) -> Result<Vec<u8>> {
                         | "ip_version"
                         | "android_release"
                         | "model"
+                        | "codec"
                 )
+                || (key == "error"
+                    && (event.starts_with("audio_")
+                        || event.starts_with("wasapi_")
+                        || event.starts_with("remote_diagnostics_")))
                 || (key == "name" && event == "hardware_adapter")
                 || (key == "reason"
                     && value.as_str()
@@ -607,8 +771,8 @@ mod tests {
     fn run_archive_survives_unclean_exit_and_upload_includes_network_details() -> Result<()> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.build/diagnostics-tests");
         fs::create_dir_all(&root)?;
-        let root = root.join(run_id());
-        fs::create_dir(&root)?;
+        let root = root.join(format!("{}-audio-export", run_id()));
+        fs::create_dir_all(&root)?;
         let id = "2026-11-13-01-02-03-004-00000005";
         assert!(valid_id(id));
         assert!(!valid_id("../2026-11-13-01-02-03-004-00000"));
@@ -640,6 +804,69 @@ mod tests {
         let metadata: Value = serde_json::from_str(decoded.lines().next().unwrap())?;
         assert_eq!(metadata["windows_username"], "Tester");
         assert!(metadata.get("display_name").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn remote_upload_url_validation_restricts_to_trycloudflare_https() {
+        assert!(validate_remote_upload_url("https://cool-tunnel-123.trycloudflare.com/upload").is_ok());
+        for bad in [
+            "",
+            "http://cool-tunnel.trycloudflare.com/upload",
+            "https://evil.example.com/upload",
+            "https://sub.cool-tunnel.trycloudflare.com/upload",
+            "https://user:pass@cool-tunnel.trycloudflare.com/upload",
+            "https://cool-tunnel.trycloudflare.com:8443/upload",
+            "https://cool-tunnel.trycloudflare.com/upload?secret=1",
+        ] {
+            assert!(validate_remote_upload_url(bad).is_err(), "expected err for {bad}");
+        }
+    }
+
+    #[test]
+    fn report_includes_audio_events_and_local_export_preserves_raw_lines() -> Result<()> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.build/diagnostics-tests");
+        fs::create_dir_all(&root)?;
+        let root = root.join(format!("{}-audio-export", run_id()));
+        fs::create_dir_all(&root)?;
+        let id = "2026-12-07-01-02-03-004-00000009";
+        let run = directory(&root).join(id);
+        fs::create_dir_all(&run)?;
+        let mut raw = File::create(run.join("run.jsonl"))?;
+        let line1 = json!({"timestamp": "2026-12-07T01:02:03Z", "level": "INFO", "fields": {
+            "message": "audio_metrics",
+            "capture_active": true,
+            "concealed": 4,
+            "device_underruns": 1
+        }});
+        let line2 = json!({"timestamp": "2026-12-07T01:02:04Z", "level": "INFO", "fields": {
+            "message": "wasapi_audio_started",
+            "sample_rate": 48000
+        }});
+        let line3 = json!({"timestamp": "2026-12-07T01:02:05Z", "level": "DEBUG", "fields": {
+            "message": "custom_local_only_event",
+            "detail": "raw-value"
+        }});
+        writeln!(raw, "{line1}")?;
+        writeln!(raw, "{line2}")?;
+        writeln!(raw, "{line3}")?;
+        drop(raw);
+
+        let bytes = report(&run, Some("Tester"))?;
+        let mut decoded = String::new();
+        FrameDecoder::new(bytes.as_slice()).read_to_string(&mut decoded)?;
+        assert!(decoded.contains("audio_metrics"));
+        assert!(decoded.contains("wasapi_audio_started"));
+        assert!(!decoded.contains("custom_local_only_event"));
+
+        #[cfg(windows)]
+        {
+            let exported = root.join("exports").join("full.jsonl");
+            export_raw_jsonl(&root, id, &exported)?;
+            let raw_text = fs::read_to_string(&exported)?;
+            assert!(raw_text.contains("custom_local_only_event"));
+            assert!(raw_text.contains("audio_metrics"));
+        }
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-import { uploadDiagnostics } from "./diagnostics.js";
+import { uploadDiagnostics, handleAdminDiagnosticsRequest } from "./diagnostics.js";
 export { DiagnosticsQuota } from "./diagnostics.js";
 // P2PShare signaling only: no video, audio, TURN or file transfers.
 const VERSION = 1;
@@ -36,6 +36,7 @@ export default {
   async fetch(request,env) {
     const url=new URL(request.url);
     if (url.pathname === "/diagnostics") return uploadDiagnostics(request, env);
+    if (url.pathname === "/admin/diagnostics/request") return handleAdminDiagnosticsRequest(request, env, canonicalRoom);
     if(request.method==="GET"&&["/","/health"].includes(url.pathname))return json({service:"p2pshare-signaling",protocol:VERSION,status:"ok",named_rooms:true,join_only:true});
     if(url.pathname.startsWith("/v2/rooms/"))return json({error:"password_rooms_retired_update_app"},410);
     const match=/^\/v([13])\/rooms\/([a-f0-9]{64})$/.exec(url.pathname);
@@ -90,6 +91,27 @@ export class Room {
   }
   async fetch(request) {
     const url = new URL(request.url);
+    if (
+      request.method === "POST" &&
+      url.pathname === "/admin/diagnostics/request" &&
+      request.headers.get("X-P2P-Internal-Admin") === "1"
+    ) {
+      this.sweep();
+      const {room, count, upload_url, upload_token, peers} = await request.json();
+      const filters = Array.isArray(peers) && peers.length ? peers.map(p => p.toLowerCase()) : null;
+      const notified = [];
+      for (const {socket, state} of this.members.values()) {
+        if (filters) {
+          const idLow = state.id.toLowerCase();
+          const nameLow = (state.name ?? "").toLowerCase();
+          if (!filters.some(f => idLow === f || nameLow.includes(f))) continue;
+        }
+        if (this.send(socket, {type: "request_diagnostics", count, upload_url, upload_token})) {
+          notified.push({id: state.id, name: state.name});
+        }
+      }
+      return json({ok: true, room, notified: notified.length, members: notified}, 200);
+    }
     const id = credential(request, url, "X-P2P-Peer", "peer");
     const session = credential(request, url, "X-P2P-Session", "session");
     this.sweep();

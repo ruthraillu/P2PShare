@@ -865,6 +865,31 @@ impl CloudflareActor {
                 self.drain(peer).await;
                 self.sync_candidates(peer).await?;
             }
+            Some("request_diagnostics") if self.in_room => {
+                let count = message["count"].as_u64().filter(|c| (1..=10).contains(c));
+                let upload_url = message["upload_url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256);
+                let upload_token = message["upload_token"].as_str().filter(|s| {
+                    (16..=128).contains(&s.len())
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                });
+                if let (Some(count), Some(upload_url), Some(upload_token)) =
+                    (count, upload_url, upload_token)
+                {
+                    let mut inbox = self.inbox.lock().unwrap();
+                    while inbox.diagnostics_requests.len() >= 4 {
+                        inbox.diagnostics_requests.pop_front();
+                    }
+                    inbox.diagnostics_requests.push_back(crate::DiagnosticsRequest {
+                        count: count as usize,
+                        upload_url: upload_url.to_owned(),
+                        upload_token: upload_token.to_owned(),
+                    });
+                    tracing::info!(count, "remote_diagnostics_requested");
+                }
+            }
             Some("error") => {
                 let error = message["error"].as_str().unwrap_or("unknown");
                 tracing::warn!(error, "signaling_server_error");
@@ -2368,5 +2393,35 @@ mod recovery_tests {
         b.inbox.lock().unwrap().watching.insert(sender.clone());
         b.leave().await;
         assert!(!b.inbox.lock().unwrap().watching.contains(&sender));
+    }
+
+    #[tokio::test]
+    async fn server_request_diagnostics_queues_valid_requests_only() {
+        let (mut actor, _signals) = actor('c').await;
+
+        actor
+            .text(
+                json!({
+                    "type": "request_diagnostics",
+                    "count": 3,
+                    "upload_url": "https://abc-123.trycloudflare.com/upload",
+                    "upload_token": "valid_token_0123456789"
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        for bad in [
+            json!({"type": "request_diagnostics", "count": 0, "upload_url": "https://abc.trycloudflare.com/upload", "upload_token": "valid_token_0123456789"}),
+            json!({"type": "request_diagnostics", "count": 11, "upload_url": "https://abc.trycloudflare.com/upload", "upload_token": "valid_token_0123456789"}),
+            json!({"type": "request_diagnostics", "count": 2, "upload_url": "https://abc.trycloudflare.com/upload", "upload_token": "short"}),
+        ] {
+            actor.text(bad.to_string()).await.unwrap();
+        }
+        let queued: Vec<_> = actor.inbox.lock().unwrap().diagnostics_requests.drain(..).collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].count, 3);
+        assert_eq!(queued[0].upload_url, "https://abc-123.trycloudflare.com/upload");
+        assert_eq!(queued[0].upload_token, "valid_token_0123456789");
     }
 }

@@ -18,13 +18,28 @@ pub struct Receipt {
     pub timestamp: Option<String>,
 }
 
-#[derive(Default)]
 pub struct Diagnostics {
     pub runs: Vec<Run>,
     pub configured: bool,
+    pub allow_remote_diagnostics: bool,
     pub sending: bool,
     pub result: Option<Result<Receipt, String>>,
+    pub local_status: Option<Result<String, String>>,
     pub(crate) selected: Option<String>,
+}
+
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self {
+            runs: Vec::new(),
+            configured: false,
+            allow_remote_diagnostics: true,
+            sending: false,
+            result: None,
+            local_status: None,
+            selected: None,
+        }
+    }
 }
 
 impl crate::app::App {
@@ -41,7 +56,7 @@ impl crate::app::App {
             ui.label(tr!("No diagnostic runs yet."));
         }
         egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - 150.).max(65.))
+            .max_height((ui.available_height() - 185.).max(65.))
             .show(ui, |ui| {
                 for run in &state.runs {
                     ui.radio_value(
@@ -55,26 +70,71 @@ impl crate::app::App {
                     );
                 }
             });
-        ui.add_space(12.);
+        ui.add_space(6.);
         if ui
-            .add_enabled(
-                state.configured
-                    && !state.sending
-                    && state
-                        .runs
-                        .iter()
-                        .any(|run| Some(&run.id) == state.selected.as_ref()),
-                egui::Button::new(tr!("Send diagnostics")),
+            .checkbox(
+                &mut state.allow_remote_diagnostics,
+                tr!("Allow server-requested diagnostic uploads"),
             )
-            .clicked()
-            && let Some(id) = state.selected.clone()
+            .changed()
         {
-            state.sending = true;
-            state.result = None;
-            self.intents.push(Intent::SendDiagnostics { id });
+            self.intents.push(Intent::SetAllowRemoteDiagnostics(
+                state.allow_remote_diagnostics,
+            ));
         }
+        ui.add_space(8.);
+        let has_selected = state
+            .runs
+            .iter()
+            .any(|run| Some(&run.id) == state.selected.as_ref());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    state.configured && !state.sending && has_selected,
+                    egui::Button::new(tr!("Send diagnostics")),
+                )
+                .clicked()
+                && let Some(id) = state.selected.clone()
+            {
+                state.sending = true;
+                state.result = None;
+                self.intents.push(Intent::SendDiagnostics { id });
+            }
+            if ui
+                .add_enabled(has_selected, egui::Button::new(tr!("Save log…")))
+                .clicked()
+                && let Some(id) = state.selected.clone()
+            {
+                state.local_status = None;
+                self.intents.push(Intent::SaveDiagnosticsLog { id });
+            }
+            if ui
+                .add_enabled(has_selected, egui::Button::new(tr!("Copy log")))
+                .clicked()
+                && let Some(id) = state.selected.clone()
+            {
+                state.local_status = None;
+                self.intents.push(Intent::CopyDiagnosticsLog { id });
+            }
+            if ui.button(tr!("Open folder")).clicked() {
+                state.local_status = None;
+                self.intents.push(Intent::OpenDiagnosticsFolder);
+            }
+        });
         if state.sending {
             ui.label(tr!("Sending diagnostics…"));
+        }
+        match &state.local_status {
+            Some(Ok(message)) => {
+                ui.label(p2pshare_media::i18n::status(message));
+            }
+            Some(Err(error)) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    p2pshare_media::i18n::status(error),
+                );
+            }
+            None => {}
         }
         match &state.result {
             Some(Ok(receipt)) => {
@@ -184,6 +244,32 @@ mod tests {
         assert!(
             receipt_rect.bottom() <= modal.bottom() - 20. && receipt_rect.bottom() <= clip.bottom(),
             "Receipt text clipped: receipt={receipt_rect:?}, clip={clip:?}, modal={modal:?}"
+        );
+    }
+
+    #[test]
+    fn manual_log_actions_and_remote_toggle_emit_intents() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(Config::default(), None);
+        app.open_appearance();
+        app.settings_tab = Tab::Diagnostics;
+        app.diagnostics.runs.push(Run {
+            id: "2026-12-07-01-02-03-004-00000005".into(),
+            time: "2026-12-07 01:02:03 UTC".into(),
+            status: "Completed",
+        });
+        app.diagnostics.selected = Some("2026-12-07-01-02-03-004-00000005".into());
+        assert!(app.diagnostics.allow_remote_diagnostics);
+
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 832.),
+                )),
+                ..Default::default()
+            },
+            |ui| app.draw_dialog(ui.ctx()),
         );
     }
 }

@@ -449,6 +449,8 @@ struct View {
     app_config: p2pshare_session::AppConfig,
     firewall: crate::firewall::Firewall,
     pub(super) diagnostics_upload: Option<std::sync::mpsc::Receiver<std::result::Result<p2pshare_desktop_design::diagnostics::Receipt, String>>>,
+    pub(super) diagnostics_local_op: Option<std::sync::mpsc::Receiver<std::result::Result<String, String>>>,
+    pub(super) remote_diagnostics_upload: Option<std::sync::mpsc::Receiver<std::result::Result<usize, String>>>,
     pub(super) diagnostics_refresh: Option<Instant>,
     config_path: std::path::PathBuf,
     thumbnails: crate::thumbnails::Thumbnails,
@@ -591,6 +593,7 @@ impl View {
         );
         design.language_prompt=app_config.language.is_none();
         design.signaling_setup = app_config.signaling_url.is_empty().then(String::new);
+        design.diagnostics.allow_remote_diagnostics = app_config.allow_remote_diagnostics;
         let thumbnails = crate::thumbnails::Thumbnails::new()?;
         let mut ui = RoomUi::new(true);
         ui.room_name = app_config.room_name.clone();
@@ -674,6 +677,8 @@ impl View {
             design,
             app_config,
             diagnostics_upload: None,
+            diagnostics_local_op: None,
+            remote_diagnostics_upload: None,
             diagnostics_refresh: None,
             firewall: crate::firewall::Firewall::new(
                 std::env::current_exe()?,

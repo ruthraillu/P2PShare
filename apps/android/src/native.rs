@@ -687,6 +687,7 @@ pub fn run(app: winit::platform::android::activity::AndroidApp) {
                     report_data: data,
                     report_refresh: None,
                     report_upload: None,
+                    remote_report_upload: None,
                     available_update: None,
                     resume_epoch: RESUME_EPOCH.load(Ordering::Acquire),
                     preview_textures: HashMap::new(),
@@ -799,6 +800,7 @@ struct AndroidUi {
     report_data: std::path::PathBuf,
     report_refresh: Option<std::time::Instant>,
     report_upload: Option<std::sync::mpsc::Receiver<Result<p2pshare_room_ui::DiagnosticReceipt, String>>>,
+    remote_report_upload: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     available_update: Option<semver::Version>,
     resume_epoch: u64,
     preview_textures: HashMap<String, egui::TextureHandle>,
@@ -830,6 +832,48 @@ impl eframe::App for AndroidUi {
                 diagnostics.receipt = Some(result);
                 diagnostics.sending = false;
                 self.report_upload = None;
+            }
+        }
+        if let Some(upload) = &self.remote_report_upload {
+            let result = match upload.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Remote diagnostics upload stopped".into()))
+                }
+            };
+            if let Some(result) = result {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "remote_diagnostics_upload_failed");
+                }
+                self.remote_report_upload = None;
+            }
+        }
+        let remote_requests = self.session.take_diagnostics_requests();
+        if let Some(req) = remote_requests.into_iter().last()
+            && self.remote_report_upload.is_none()
+        {
+            let allowed = CONFIG_PATH
+                .get()
+                .and_then(|path| read_config_string(path).ok())
+                .and_then(|text| p2pshare_session::AppConfig::parse(&text).ok())
+                .is_none_or(|c| c.allow_remote_diagnostics && c.logging_enabled);
+            if allowed && p2pshare_media::diagnostics::enabled() {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                self.remote_report_upload = Some(receiver);
+                let data = self.report_data.clone();
+                let peer_name = self.room.name.clone();
+                std::thread::spawn(move || {
+                    let result = crate::diagnostics::send_to_remote(
+                        &data,
+                        &req.upload_url,
+                        &req.upload_token,
+                        req.count,
+                        &peer_name,
+                    )
+                    .map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(result);
+                });
             }
         }
         if diagnostics_open {

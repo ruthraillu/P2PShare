@@ -6,6 +6,148 @@ use p2pshare_desktop_design::{
 };
 use p2pshare_media::config::Codec;
 use p2pshare_session::AppConfig;
+fn pick_diagnostics_save_path(default_name: &str) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::UI::Controls::Dialogs::*;
+    use windows::core::{PCWSTR, PWSTR};
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    }
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+    let _apartment = Apartment;
+
+    let filter: Vec<u16> = "Diagnostic Logs (*.jsonl)\0*.jsonl\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let def_ext: Vec<u16> = "jsonl\0".encode_utf16().collect();
+    let mut name = vec![0u16; 32768];
+    for (dst, src) in name.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: windows::Win32::Foundation::HWND::default(),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(name.as_mut_ptr()),
+        nMaxFile: name.len() as u32,
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        let error = unsafe { CommDlgExtendedError() };
+        anyhow::ensure!(error.0 == 0, "Save file dialog error {error:?}");
+        return Ok(None);
+    }
+    let length = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    Ok(Some(std::path::PathBuf::from(String::from_utf16(
+        &name[..length],
+    )?)))
+}
+
+fn copy_file_to_clipboard(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    const CF_HDROP: u32 = 15;
+    const GHND: u32 = 0x0042;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let header_bytes = std::mem::size_of::<DropFiles>();
+    let total_bytes = header_bytes + (wide.len() + 2) * 2;
+    let mem = unsafe { GlobalAlloc(GHND, total_bytes) };
+    anyhow::ensure!(!mem.is_null(), "GlobalAlloc failed for clipboard file");
+
+    let ptr = unsafe { GlobalLock(mem) };
+    if ptr.is_null() {
+        unsafe {
+            GlobalFree(mem);
+        }
+        anyhow::bail!("GlobalLock failed for clipboard file");
+    }
+    unsafe {
+        std::ptr::write(
+            ptr.cast::<DropFiles>(),
+            DropFiles {
+                p_files: header_bytes as u32,
+                pt_x: 0,
+                pt_y: 0,
+                f_nc: 0,
+                f_wide: 1,
+            },
+        );
+        let dst = ptr.cast::<u8>().add(header_bytes).cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        *dst.add(wide.len()) = 0;
+        *dst.add(wide.len() + 1) = 0;
+        GlobalUnlock(mem);
+    }
+
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        unsafe {
+            GlobalFree(mem);
+        }
+        anyhow::bail!("Could not open Windows clipboard");
+    }
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+    let _guard = ClipboardGuard;
+
+    if unsafe { EmptyClipboard() } == 0 {
+        unsafe {
+            GlobalFree(mem);
+        }
+        anyhow::bail!("Could not empty Windows clipboard");
+    }
+    if unsafe { SetClipboardData(CF_HDROP, mem) }.is_null() {
+        unsafe {
+            GlobalFree(mem);
+        }
+        anyhow::bail!("Could not write file list to Windows clipboard");
+    }
+    Ok(())
+}
+
 pub(super) fn ui_config(c: &AppConfig) -> Config {
     Config {
         language:c.language,
@@ -358,6 +500,60 @@ impl View {
                 self.diagnostics_upload = None;
             }
         }
+        if let Some(receiver) = &self.diagnostics_local_op {
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("Diagnostics export stopped".into())),
+            };
+            if let Some(result) = result {
+                match result {
+                    Ok(ref msg) if msg.is_empty() => {}
+                    other => self.design.diagnostics.local_status = Some(other),
+                }
+                self.diagnostics_local_op = None;
+            }
+        }
+        if let Some(receiver) = &self.remote_diagnostics_upload {
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Remote diagnostics upload stopped".into()))
+                }
+            };
+            if let Some(result) = result {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "remote_diagnostics_upload_failed");
+                }
+                self.remote_diagnostics_upload = None;
+            }
+        }
+        let remote_requests = self.session.take_diagnostics_requests();
+        if let Some(req) = remote_requests.into_iter().last()
+            && self.app_config.allow_remote_diagnostics
+            && self.app_config.logging_enabled
+            && self.remote_diagnostics_upload.is_none()
+        {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.remote_diagnostics_upload = Some(receiver);
+            let peer_name = self.app_config.username.clone();
+            std::thread::spawn(move || {
+                let result = p2pshare_media::portable::data_dir()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|data| {
+                        crate::diagnostics::send_to_remote(
+                            &data,
+                            &req.upload_url,
+                            &req.upload_token,
+                            req.count,
+                            &peer_name,
+                        )
+                    })
+                    .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(result);
+            });
+        }
         if self.design.dialog != p2pshare_desktop_design::app::Dialog::Appearance {
             self.diagnostics_refresh = None;
             return;
@@ -384,6 +580,61 @@ impl View {
             let _ = sender.send(result);
             ctx.request_repaint();
         });
+    }
+
+    fn save_diagnostics_log(&mut self, id: String) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.diagnostics_local_op = Some(receiver);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<String> {
+                let data = p2pshare_media::portable::data_dir()?;
+                let default_name = format!("{}_{}.jsonl", crate::diagnostics::device_label(), id);
+                let Some(path) = pick_diagnostics_save_path(&default_name)? else {
+                    return Ok(String::new());
+                };
+                crate::diagnostics::export_raw_jsonl(&data, &id, &path)?;
+                Ok("Log saved".into())
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn copy_diagnostics_log(&mut self, id: String) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.diagnostics_local_op = Some(receiver);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<String> {
+                let data = p2pshare_media::portable::data_dir()?;
+                let export_path = crate::diagnostics::diagnostics_dir(&data)
+                    .join("exports")
+                    .join(format!("{}_{}.jsonl", crate::diagnostics::device_label(), id));
+                crate::diagnostics::export_raw_jsonl(&data, &id, &export_path)?;
+                copy_file_to_clipboard(&export_path)?;
+                Ok("Log file copied to clipboard".into())
+            })()
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_diagnostics_folder(&mut self) {
+        let result = (|| -> anyhow::Result<()> {
+            let data = p2pshare_media::portable::data_dir()?;
+            let dir = crate::diagnostics::diagnostics_dir(&data);
+            std::fs::create_dir_all(&dir)?;
+            std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .spawn()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.design.diagnostics.local_status = Some(Err(format!("{error:#}")));
+        }
     }
 
     fn window_action(
@@ -458,6 +709,24 @@ impl View {
                     Intent::SendDiagnostics { id } => {
                         self.send_diagnostics(id);
                     },
+                    Intent::SetAllowRemoteDiagnostics(enabled) => {
+                        let mut config = self.app_config.clone();
+                        config.allow_remote_diagnostics = enabled;
+                        let pending = p2pshare_media::portable::config_pending_path()?;
+                        std::fs::write(&pending, config.document()?)?;
+                        std::fs::rename(pending, &self.config_path)?;
+                        self.app_config = config;
+                        self.design.diagnostics.allow_remote_diagnostics = enabled;
+                    }
+                    Intent::SaveDiagnosticsLog { id } => {
+                        self.save_diagnostics_log(id);
+                    }
+                    Intent::CopyDiagnosticsLog { id } => {
+                        self.copy_diagnostics_log(id);
+                    }
+                    Intent::OpenDiagnosticsFolder => {
+                        self.open_diagnostics_folder();
+                    }
                     Intent::Watch { peer, enabled } => {
                         for member in self.session.snapshot().members {
                             if p2pshare_room_ui::peer_ui_id(&member.id) == peer {
