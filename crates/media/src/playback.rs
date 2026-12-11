@@ -19,6 +19,8 @@ pub struct Timeline {
     origin: Instant,
     newest_us: u64,
     last_received: Instant,
+    late_window_start: Instant,
+    min_late: Option<Duration>,
 }
 impl Timeline {
     pub fn new(micros: u64, received: Instant) -> Self {
@@ -27,9 +29,11 @@ impl Timeline {
             origin: received,
             newest_us: micros,
             last_received: received,
+            late_window_start: received,
+            min_late: None,
         }
     }
-    /// Re-anchor after restart/long suspension; gently pull origin earlier when packets beat predictions.
+    /// Re-anchor after restart/long suspension; track clock drift in both directions so buffers stay centered.
     pub fn observe(&mut self, micros: u64, received: Instant) -> bool {
         let reset = micros.saturating_add(2_000_000) < self.newest_us
             || micros > self.newest_us.saturating_add(2_000_000)
@@ -43,14 +47,31 @@ impl Timeline {
             } else {
                 self.origin.checked_sub(delta)
             };
-            if let Some(predicted) = predicted
-                && received < predicted
-            {
-                let early = predicted.saturating_duration_since(received);
-                let slew = (early / 4).min(Duration::from_millis(10));
-                if let Some(adjusted) = self.origin.checked_sub(slew) {
-                    self.origin = adjusted;
+            if let Some(predicted) = predicted {
+                if received < predicted {
+                    self.min_late = Some(Duration::ZERO);
+                    let early = predicted.saturating_duration_since(received);
+                    let slew = (early / 4).min(Duration::from_millis(10));
+                    if let Some(adjusted) = self.origin.checked_sub(slew) {
+                        self.origin = adjusted;
+                    }
+                } else {
+                    let late = received.saturating_duration_since(predicted);
+                    self.min_late = Some(self.min_late.map_or(late, |m| m.min(late)));
                 }
+            }
+            if received.saturating_duration_since(self.late_window_start) >= Duration::from_secs(2)
+            {
+                if let Some(min_late) = self.min_late
+                    && min_late > Duration::from_millis(2)
+                {
+                    let slew = (min_late / 4).min(Duration::from_millis(10));
+                    if let Some(adjusted) = self.origin.checked_add(slew) {
+                        self.origin = adjusted;
+                    }
+                }
+                self.late_window_start = received;
+                self.min_late = None;
             }
         }
         self.newest_us = self.newest_us.max(micros);
@@ -91,5 +112,26 @@ mod tests {
         assert!(timeline.observe(0, start + Duration::from_secs(4)));
         assert_eq!(timeline.deadline(0, 1000), start + Duration::from_secs(5));
         assert!(PlaybackConfig { buffer_ms: 1001 }.validate().is_err());
+    }
+
+    #[test]
+    fn timeline_tracks_positive_clock_drift_over_long_sessions() {
+        let start = Instant::now();
+        let mut timeline = Timeline::new(0, start);
+        // Simulate sender running 50 ppm slower than receiver wall clock over 30 minutes (1800 s => 90 ms drift).
+        for step in 1..=900 {
+            let pts_us = step * 2_000_000;
+            let drift_us = step * 100;
+            let received = start + Duration::from_micros(pts_us + drift_us);
+            assert!(!timeline.observe(pts_us, received));
+        }
+        let last_pts = 900 * 2_000_000;
+        let last_received = start + Duration::from_micros(last_pts + 900 * 100);
+        let deadline = timeline.deadline(last_pts, 200);
+        let head = deadline.saturating_duration_since(last_received);
+        assert!(
+            head >= Duration::from_millis(195) && head <= Duration::from_millis(205),
+            "expected buffer to remain centered near 200 ms, got {head:?}"
+        );
     }
 }

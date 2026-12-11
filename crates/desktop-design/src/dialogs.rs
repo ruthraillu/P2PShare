@@ -641,6 +641,8 @@ impl App {
         {
             self.draft.share_groups = p2pshare_media::config::default_share_groups();
             self.share_group_selected = 0;
+            self.share_group_exe_input.clear();
+            self.share_group_audio_exe_input.clear();
             self.share_group_focus_name = false;
             self.notice.clear();
         }
@@ -684,33 +686,57 @@ impl App {
             }
         }
     }
-    fn add_share_group_exe(&mut self, group_idx: usize, raw: &str) {
+    fn add_exe_to_list(
+        list: &mut Vec<String>,
+        raw: &str,
+        invalid_msg: &'static str,
+        limit_msg: &'static str,
+    ) -> Result<(), &'static str> {
         let mut candidate = raw.trim().to_owned();
         if candidate.is_empty() {
-            return;
+            return Ok(());
         }
         if !candidate.contains('.') {
             candidate.push_str(".exe");
         }
         if !p2pshare_media::config::valid_process_exe_name(&candidate) {
-            self.notice = "Share group processes must be executable filenames ending in .exe".into();
-            return;
+            return Err(invalid_msg);
         }
+        if list.len() >= 16 {
+            return Err(limit_msg);
+        }
+        if !list.iter().any(|p| p.eq_ignore_ascii_case(&candidate)) {
+            list.push(candidate);
+        }
+        Ok(())
+    }
+    fn add_share_group_exe(&mut self, group_idx: usize, raw: &str) {
         let Some(group) = self.draft.share_groups.get_mut(group_idx) else {
             return;
         };
-        if group.processes.len() >= 16 {
-            self.notice = "Each share group must contain 1..16 executable filenames".into();
+        match Self::add_exe_to_list(
+            &mut group.processes,
+            raw,
+            "Share group processes must be executable filenames ending in .exe",
+            "Each share group must contain 1..16 executable filenames",
+        ) {
+            Ok(()) => self.notice.clear(),
+            Err(msg) => self.notice = msg.into(),
+        }
+    }
+    fn add_share_group_audio_exe(&mut self, group_idx: usize, raw: &str) {
+        let Some(group) = self.draft.share_groups.get_mut(group_idx) else {
             return;
+        };
+        match Self::add_exe_to_list(
+            &mut group.audio_processes,
+            raw,
+            "Share group audio processes must be executable filenames ending in .exe",
+            "Each share group supports at most 16 extra audio executables",
+        ) {
+            Ok(()) => self.notice.clear(),
+            Err(msg) => self.notice = msg.into(),
         }
-        if !group
-            .processes
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&candidate))
-        {
-            group.processes.push(candidate);
-        }
-        self.notice.clear();
     }
     fn add_empty_share_group(&mut self) {
         let next = self.draft.share_groups.len() + 1;
@@ -718,8 +744,11 @@ impl App {
             name: format!("{} {next}", p2pshare_media::tr!("Group")),
             merge_in_picker: true,
             processes: Vec::new(),
+            audio_processes: Vec::new(),
         });
         self.share_group_selected = self.draft.share_groups.len() - 1;
+        self.share_group_exe_input.clear();
+        self.share_group_audio_exe_input.clear();
         self.share_group_focus_name = true;
         self.notice.clear();
     }
@@ -769,6 +798,8 @@ impl App {
                                 self.hits.insert(format!("share-group-tab-{i}"), btn.rect);
                                 if btn.clicked() {
                                     self.share_group_selected = i;
+                                    self.share_group_exe_input.clear();
+                                    self.share_group_audio_exe_input.clear();
                                     self.share_group_focus_name = false;
                                     self.notice.clear();
                                 }
@@ -895,23 +926,35 @@ impl App {
             let mut delete_group = false;
             let mut swap_pair: Option<(usize, usize)> = None;
             let mut remove_proc: Option<usize> = None;
+            let mut remove_audio_proc: Option<usize> = None;
             let mut selected_running: Option<String> = None;
             let mut submit_manual = false;
+            let mut submit_audio_manual = false;
 
-            let inner_w = (content.width() - 30.).max(200.);
+            let inner_w = (content.width() - 22.).max(200.);
+            let card_scroll_max = (body_max_rect.height() - 22.).max(120.);
             ui.scope_builder(egui::UiBuilder::new().max_rect(body_max_rect), |ui| {
                 egui::Frame::new()
                     .fill(p.bg)
                     .stroke(Stroke::new(1., p.border))
                     .corner_radius(10)
-                    .inner_margin(14)
+                    .inner_margin(10)
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.spacing_mut().item_spacing = vec2(8., 0.);
+                        egui::ScrollArea::vertical()
+                            .id_salt("share-group-card-scroll")
+                            .max_height(card_scroll_max)
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing = vec2(8., 0.);
 
                         // Section A: Group name + Delete button + Merge checkbox.
-                        ui.label(egui::RichText::new(tr!("GROUP NAME")).size(11.).color(p.muted));
-                        ui.add_space(4.);
+                        ui.label(egui::RichText::new(tr!("GROUP NAME")).size(10.5).color(p.muted));
+                        ui.add_space(3.);
                         let (name_row, _) =
                             ui.allocate_exact_size(vec2(inner_w, 32.), egui::Sense::hover());
                         let del_w = 82.;
@@ -981,7 +1024,7 @@ impl App {
                             delete_group = true;
                         }
 
-                        ui.add_space(7.);
+                        ui.add_space(5.);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.;
                             let merge = ui.add(egui::Checkbox::new(
@@ -1001,7 +1044,7 @@ impl App {
                             );
                         });
 
-                        ui.add_space(9.);
+                        ui.add_space(6.);
                         let (sep, _) =
                             ui.allocate_exact_size(vec2(inner_w, 1.), egui::Sense::hover());
                         ui.painter().hline(
@@ -1009,22 +1052,22 @@ impl App {
                             sep.center().y,
                             Stroke::new(1., p.border),
                         );
-                        ui.add_space(9.);
+                        ui.add_space(6.);
 
                         // Section B: Priority order list (compact auto-shrink, scrollable at 4+ apps).
                         let (hdr, _) =
-                            ui.allocate_exact_size(vec2(inner_w, 16.), egui::Sense::hover());
+                            ui.allocate_exact_size(vec2(inner_w, 15.), egui::Sense::hover());
                         ui.painter().text(
                             hdr.left_center(),
                             egui::Align2::LEFT_CENTER,
                             tr!("PRIORITY ORDER"),
-                            egui::FontId::proportional(11.),
+                            egui::FontId::proportional(10.5),
                             p.muted,
                         );
-                        ui.add_space(5.);
+                        ui.add_space(4.);
 
-                        // Reserve height inside the card for Add App (58px) + bottom padding (14px).
-                        let list_max_h = (body_max_rect.bottom() - ui.cursor().top() - 74.).max(72.);
+                        // Priority list rows (bounded scrollable area inside the group card).
+                        let list_max_h = 120.;
                         egui::ScrollArea::vertical()
                             .id_salt("share-group-processes-scroll")
                             .max_height(list_max_h)
@@ -1059,7 +1102,7 @@ impl App {
                                 let count = procs.len();
                                 for (pi, proc_name) in procs.iter().enumerate() {
                                     let (row_rect, _) = ui.allocate_exact_size(
-                                        vec2(row_w, 38.),
+                                        vec2(row_w, 34.),
                                         egui::Sense::hover(),
                                     );
                                     let is_primary = pi == 0;
@@ -1434,19 +1477,19 @@ impl App {
                             });
 
                         // Section C: Add App toolbar (running app ComboBox + manual .exe input + Add).
-                        ui.add_space(9.);
-                        ui.label(egui::RichText::new(tr!("ADD APP")).size(11.).color(p.muted));
-                        ui.add_space(4.);
+                        ui.add_space(6.);
+                        ui.label(egui::RichText::new(tr!("ADD APP")).size(10.5).color(p.muted));
+                        ui.add_space(3.);
                         let (add_row, _) =
-                            ui.allocate_exact_size(vec2(inner_w, 32.), egui::Sense::hover());
+                            ui.allocate_exact_size(vec2(inner_w, 30.), egui::Sense::hover());
                         let add_w = 88.;
                         let rem = (inner_w - add_w - 16.).max(180.);
                         let combo_w = (rem * 0.52).round();
                         let input_w = rem - combo_w;
-                        let combo_rect = rect(add_row.left(), add_row.top(), combo_w, 32.);
+                        let combo_rect = rect(add_row.left(), add_row.top(), combo_w, 30.);
                         let input_rect =
-                            rect(combo_rect.right() + 8., add_row.top(), input_w, 32.);
-                        let add_btn_rect = rect(add_row.right() - add_w, add_row.top(), add_w, 32.);
+                            rect(combo_rect.right() + 8., add_row.top(), input_w, 30.);
+                        let add_btn_rect = rect(add_row.right() - add_w, add_row.top(), add_w, 30.);
 
                         let running = self.running_apps.clone();
                         let existing_procs = self.draft.share_groups[idx].processes.clone();
@@ -1604,12 +1647,137 @@ impl App {
                         if add_btn.clicked() {
                             submit_manual = true;
                         }
+
+                        // Section D: Extra background audio processes (e.g. RiotClientServices.exe for League Voice).
+                        ui.add_space(7.);
+                        let (sep2, _) =
+                            ui.allocate_exact_size(vec2(inner_w, 1.), egui::Sense::hover());
+                        ui.painter().hline(
+                            sep2.left()..=sep2.right(),
+                            sep2.center().y,
+                            Stroke::new(1., p.border),
+                        );
+                        ui.add_space(6.);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tr!("EXTRA AUDIO PROCESSES"))
+                                    .size(10.5)
+                                    .color(p.muted),
+                            )
+                            .sense(egui::Sense::hover()),
+                        )
+                        .on_hover_text(tr!(
+                            "Also capture audio from background processes (e.g. RiotClientServices.exe for League Voice)."
+                        ));
+                        ui.add_space(4.);
+                        let audio_procs = self.draft.share_groups[idx].audio_processes.clone();
+                        if audio_procs.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tr!("No extra audio processes"))
+                                    .size(12.)
+                                    .color(p.muted),
+                            );
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6., 6.);
+                                for (ai, exe) in audio_procs.iter().enumerate() {
+                                    let resp = ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(format!("{exe}  ×"))
+                                                .size(12.)
+                                                .color(p.text),
+                                        )
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1., p.border))
+                                        .corner_radius(6),
+                                    );
+                                    self.hits
+                                        .insert(format!("share-group-audio-del-{ai}"), resp.rect);
+                                    if resp.on_hover_text(tr!("Remove")).clicked() {
+                                        remove_audio_proc = Some(ai);
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(6.);
+                        let (audio_row, _) =
+                            ui.allocate_exact_size(vec2(inner_w, 30.), egui::Sense::hover());
+                        let audio_input_rect = rect(
+                            audio_row.left(),
+                            audio_row.top(),
+                            (inner_w - add_w - 8.).max(120.),
+                            30.,
+                        );
+                        let audio_add_rect =
+                            rect(audio_row.right() - add_w, audio_row.top(), add_w, 30.);
+                        let audio_edit = styled_text_edit(
+                            ui,
+                            audio_input_rect,
+                            "share-group-audio-exe-input",
+                            &mut self.share_group_audio_exe_input,
+                            120,
+                            tr!("or type app.exe"),
+                            p,
+                        );
+                        if audio_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            submit_audio_manual = true;
+                        }
+                        let has_audio_input = !self.share_group_audio_exe_input.trim().is_empty();
+                        let audio_add_hovered = ui.rect_contains_pointer(audio_add_rect);
+                        let audio_add_btn = ui.interact(
+                            audio_add_rect,
+                            Id::new("share-group-audio-add-btn"),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().rect_filled(
+                            audio_add_rect,
+                            6.,
+                            if has_audio_input {
+                                p.accent
+                            } else if audio_add_hovered {
+                                p.hover
+                            } else {
+                                p.surface
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            audio_add_rect,
+                            6.,
+                            Stroke::new(1., if has_audio_input { p.accent } else { p.border }),
+                            StrokeKind::Inside,
+                        );
+                        let audio_add_fg = if has_audio_input {
+                            p.accent_text
+                        } else {
+                            p.muted
+                        };
+                        let audio_add_galley = ui.painter().layout_no_wrap(
+                            tr!("Add").into(),
+                            egui::FontId::proportional(13.),
+                            audio_add_fg,
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                audio_add_rect.center().x - audio_add_galley.size().x / 2.,
+                                audio_add_rect.center().y - audio_add_galley.size().y / 2.,
+                            ),
+                            audio_add_galley,
+                            audio_add_fg,
+                        );
+                        self.hits.insert("share-group-audio-add".into(), audio_add_rect);
+                        if audio_add_btn.clicked() {
+                            submit_audio_manual = true;
+                        }
+                            });
                     });
             });
 
             if delete_group {
                 self.draft.share_groups.remove(idx);
                 self.share_group_selected = idx.saturating_sub(1);
+                self.share_group_exe_input.clear();
+                self.share_group_audio_exe_input.clear();
                 self.share_group_focus_name = false;
                 self.notice.clear();
                 return;
@@ -1620,6 +1788,9 @@ impl App {
             } else if let Some(pi) = remove_proc {
                 self.draft.share_groups[idx].processes.remove(pi);
                 self.notice.clear();
+            } else if let Some(ai) = remove_audio_proc {
+                self.draft.share_groups[idx].audio_processes.remove(ai);
+                self.notice.clear();
             }
             if let Some(exe) = selected_running {
                 self.add_share_group_exe(idx, &exe);
@@ -1628,6 +1799,12 @@ impl App {
                 self.add_share_group_exe(idx, &typed);
                 if self.notice.is_empty() {
                     self.share_group_exe_input.clear();
+                }
+            } else if submit_audio_manual {
+                let typed = self.share_group_audio_exe_input.clone();
+                self.add_share_group_audio_exe(idx, &typed);
+                if self.notice.is_empty() {
+                    self.share_group_audio_exe_input.clear();
                 }
             }
         });
@@ -1978,11 +2155,26 @@ mod share_groups_settings_tests {
             p2pshare_media::config::default_share_groups()
         );
 
+        // League default includes RiotClientServices.exe for League Voice; verify removing/adding extra audio apps.
+        assert_eq!(
+            app.draft.share_groups[0].audio_processes,
+            ["RiotClientServices.exe"]
+        );
+        click(&mut app, "share-group-audio-del-0");
+        assert!(app.draft.share_groups[0].audio_processes.is_empty());
+        app.share_group_audio_exe_input = "RiotClientServices".into();
+        click(&mut app, "share-group-audio-add");
+        assert_eq!(
+            app.draft.share_groups[0].audio_processes,
+            ["RiotClientServices.exe"]
+        );
+
         // Save persists process priority and share groups.
         app.draft.share_groups.push(ShareGroup {
             name: "Valorant".into(),
             merge_in_picker: true,
             processes: vec!["VALORANT-Win64-Shipping.exe".into()],
+            audio_processes: vec!["RiotClientServices.exe".into()],
         });
         app.draft.process_priority = ProcessPriority::Normal;
         click(&mut app, "save-theme");

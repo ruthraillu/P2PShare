@@ -351,5 +351,11 @@
   "Save log…": "Salvar log…",
   "Open folder": "Abrir pasta",
   "Log saved": "Log salvo",
-  "Log file copied to clipboard": "Arquivo de log copiado"
+  "Log file copied to clipboard": "Arquivo de log copiado",
+  "EXTRA AUDIO PROCESSES": "PROCESSOS EXTRAS DE ÁUDIO",
+  "Also capture audio from background processes (e.g. RiotClientServices.exe for League Voice).": "Também captura áudio de processos em segundo plano (ex.: RiotClientServices.exe para o chat de voz do LoL).",
+  "No extra audio processes": "Nenhum processo extra de áudio",
+  "Each share group supports at most 16 extra audio executables": "Cada grupo aceita no máximo 16 executáveis extras de áudio",
+  "Share group audio processes must be executable filenames ending in .exe": "Os processos extras de áudio devem terminar em .exe",
+  "Duplicate executable filename within share group audio processes": "Executável extra de áudio duplicado no mesmo grupo"
 }

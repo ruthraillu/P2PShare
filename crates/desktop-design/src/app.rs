@@ -208,6 +208,7 @@ pub struct App {
     pub running_apps: Vec<RunningApp>,
     pub(crate) share_group_selected: usize,
     pub(crate) share_group_exe_input: String,
+    pub(crate) share_group_audio_exe_input: String,
     pub(crate) share_group_focus_name: bool,
 }
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -303,6 +304,7 @@ impl App {
             running_apps: Vec::new(),
             share_group_selected: 0,
             share_group_exe_input: String::new(),
+            share_group_audio_exe_input: String::new(),
             share_group_focus_name: false,
         }
     }

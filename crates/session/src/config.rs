@@ -136,10 +136,27 @@ impl AppConfig {
     pub fn load_or_create(path: &Path, legacy_username: &str) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                let config = Self::parse(&text)?;
+                let mut config = Self::parse(&text)?;
                 let value: toml::Value = toml::from_str(text.trim_start_matches('\u{feff}'))?;
-                if value.get("audio_exclusions").is_none()
+                let mut upgraded_league_audio = false;
+                if let Some(raw_groups) = value.get("share_groups").and_then(|v| v.as_array()) {
+                    for (group, raw) in config.share_groups.iter_mut().zip(raw_groups.iter()) {
+                        if group.name == "League of Legends"
+                            && group.processes.len() == 2
+                            && group.processes[0].eq_ignore_ascii_case("League of Legends.exe")
+                            && group.processes[1].eq_ignore_ascii_case("LeagueClientUx.exe")
+                            && raw.get("audio_processes").is_none()
+                            && group.audio_processes.is_empty()
+                        {
+                            group.audio_processes = vec!["RiotClientServices.exe".into()];
+                            upgraded_league_audio = true;
+                        }
+                    }
+                }
+                if upgraded_league_audio
+                    || value.get("audio_exclusions").is_none()
                     || value.get("logging_enabled").is_none()
+                    || value.get("allow_remote_diagnostics").is_none()
                     || value.get("volume_step_percent").is_none()
                     || value.get("process_priority").is_none()
                     || value.get("share_groups").is_none()
@@ -268,11 +285,18 @@ impl AppConfig {
                     .map(|p| quote(p))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let audio_procs = group
+                    .audio_processes
+                    .iter()
+                    .map(|p| quote(p))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 document.push_str(&format!(
-                    "[[share_groups]]\nname = {}\nmerge_in_picker = {}\nprocesses = [{}]\n\n",
+                    "[[share_groups]]\nname = {}\nmerge_in_picker = {}\nprocesses = [{}]\naudio_processes = [{}]\n\n",
                     quote(&group.name),
                     group.merge_in_picker,
-                    procs
+                    procs,
+                    audio_procs
                 ));
             }
         }
@@ -597,9 +621,36 @@ mod share_group_and_priority_config_tests {
             loaded.share_groups[0].processes,
             ["League of Legends.exe", "LeagueClientUx.exe"]
         );
+        assert_eq!(
+            loaded.share_groups[0].audio_processes,
+            ["RiotClientServices.exe"]
+        );
         let rewritten = std::fs::read_to_string(&path).unwrap();
         assert!(rewritten.contains("process_priority = \"above_normal\""));
         assert!(rewritten.contains("[[share_groups]]"));
+        assert!(rewritten.contains("audio_processes = [\"RiotClientServices.exe\"]"));
+
+        // Existing League of Legends group without audio_processes upgrades automatically once.
+        let legacy_group_path = root.join("legacy-league.toml");
+        std::fs::write(
+            &legacy_group_path,
+            "username = 'Alex'\nprocess_priority = 'above_normal'\nlogging_enabled = true\nallow_remote_diagnostics = true\nvolume_step_percent = 2\nprofile_setup_complete = true\n[stream]\n[audio]\n[audio_exclusions]\n[playback]\n[theme]\n[[share_groups]]\nname = 'League of Legends'\nmerge_in_picker = true\nprocesses = ['League of Legends.exe', 'LeagueClientUx.exe']\n",
+        )
+        .unwrap();
+        let migrated = AppConfig::load_or_create(&legacy_group_path, "Windows").unwrap();
+        assert_eq!(
+            migrated.share_groups[0].audio_processes,
+            ["RiotClientServices.exe"]
+        );
+
+        // Explicit empty audio_processes = [] is respected and not overwritten.
+        std::fs::write(
+            &legacy_group_path,
+            "username = 'Alex'\n[[share_groups]]\nname = 'League of Legends'\nmerge_in_picker = true\nprocesses = ['League of Legends.exe', 'LeagueClientUx.exe']\naudio_processes = []\n",
+        )
+        .unwrap();
+        let opted_out = AppConfig::load_or_create(&legacy_group_path, "Windows").unwrap();
+        assert!(opted_out.share_groups[0].audio_processes.is_empty());
     }
 
     #[test]
@@ -620,6 +671,7 @@ mod share_group_and_priority_config_tests {
                 "VALORANT-Win64-Shipping.exe".into(),
                 "RiotClientUx.exe".into(),
             ],
+            audio_processes: vec!["RiotClientServices.exe".into()],
         }];
         let custom_doc = cfg.document().unwrap();
         let reparsed = AppConfig::parse(&custom_doc).unwrap();

@@ -312,6 +312,7 @@ mod tests {
             name: "Multi".into(),
             merge_in_picker: true,
             processes: vec!["app.exe".into()],
+            audio_processes: vec![],
         };
         let w1 = win(1, "Window 1", "app.exe", 1280, 720, false);
         let w2 = win(2, "Window 2", "app.exe", 1920, 1080, false);

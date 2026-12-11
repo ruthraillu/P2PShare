@@ -861,15 +861,23 @@ impl View {
         self.flushed_preview_epoch = self.preview_epoch;
         Ok(())
     }
+    pub(super) fn sync_audio_source(&self) {
+        if let Some(audio) = &self.audio {
+            let extras = self
+                .active_group
+                .as_ref()
+                .map(|g| g.group.audio_processes.as_slice())
+                .unwrap_or(&[]);
+            audio.set_source(self.active_source.as_ref(), extras);
+        }
+    }
     fn clear_capture(&mut self) {
         self.active_group = None;
         self.publisher.set_group_mode(false);
         self.active_source = None;
         self.active_source_exe = None;
         self.publisher.set_preview_enabled(false);
-        if let Some(audio) = &self.audio {
-            audio.set_source(None);
-        }
+        self.sync_audio_source();
         self.shared_preview.clear(&mut self.renderer);
         self.local_preview_dirty = false;
         self.ui.clear_local_frame();
@@ -896,27 +904,24 @@ impl View {
         self.publisher.set_preview_enabled(want_preview);
         self.active_source_exe = exe.or_else(|| source.process_id.and_then(process_executable_name));
         self.active_source = Some(source.clone());
-        if let Some(audio) = &self.audio {
-            audio.set_source(Some(&source));
-        }
+        self.sync_audio_source();
         self.ui.capture_running = true;
         self.ui.status = format!("Starting {}…", source.title);
         Ok(())
     }
     fn poll_active_group(&mut self, source_closed: bool) {
-        let Some(active) = self.active_group.as_mut() else {
+        if self.active_group.is_none() {
             return;
-        };
+        }
         let just_closed = source_closed && self.active_source.is_some();
         if just_closed {
             self.active_source = None;
             self.active_source_exe = None;
             self.shared_preview.clear(&mut self.renderer);
             self.ui.clear_local_frame();
-            if let Some(audio) = &self.audio {
-                audio.set_source(None);
-            }
+            self.sync_audio_source();
         }
+        let active = self.active_group.as_mut().unwrap();
         let poll_interval = match active.missing_since {
             Some(since) if since.elapsed() < GROUP_WAITING_FAST_WINDOW => GROUP_WAITING_FAST_POLL,
             Some(_) => GROUP_WAITING_IDLE_POLL,
@@ -926,6 +931,7 @@ impl View {
             return;
         }
         active.last_check = Instant::now();
+        let group = active.group.clone();
         let Ok(raw_sources) = enumerate_sources(Some(self.hwnd)) else {
             return;
         };
@@ -933,9 +939,8 @@ impl View {
         let current_id = self.active_source.as_ref().map(|s| s.id);
         let current_alive = !source_closed
             && current_id.is_some_and(|id| windows.iter().any(|w| w.source.id == id));
-        let group = active.group.clone();
         if let Some(best) = crate::share_groups::pick_best_window(&group, &windows) {
-            active.missing_since = None;
+            self.active_group.as_mut().unwrap().missing_since = None;
             if crate::share_groups::should_switch_group_window(
                 &group,
                 current_id,
@@ -965,9 +970,7 @@ impl View {
                 self.active_source_exe = None;
                 self.shared_preview.clear(&mut self.renderer);
                 self.ui.clear_local_frame();
-                if let Some(audio) = &self.audio {
-                    audio.set_source(None);
-                }
+                self.sync_audio_source();
             }
             let missing = &mut self.active_group.as_mut().unwrap().missing_since;
             if missing.is_none() {
@@ -1124,6 +1127,7 @@ impl View {
                         last_check: Instant::now(),
                         missing_since: None,
                     });
+                    self.sync_audio_source();
                     tracing::info!(
                         group = %group.name,
                         title = %best.source.title,

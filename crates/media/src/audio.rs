@@ -86,6 +86,8 @@ struct Voice {
     start: Instant,
     last: Instant,
     missing: u32,
+    recent_late: u32,
+    recent_window: Instant,
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct AudioStats {
@@ -178,6 +180,8 @@ impl Mixer {
                     start: released.checked_add(self.buffer).unwrap_or(released),
                     last: released,
                     missing: 0,
+                    recent_late: 0,
+                    recent_window: released,
                 },
             );
         }
@@ -191,6 +195,8 @@ impl Mixer {
             voice.next = None;
             voice.start = released.checked_add(self.buffer).unwrap_or(released);
             voice.missing = 0;
+            voice.recent_late = 0;
+            voice.recent_window = released;
             self.stats.resets += 1;
             if micros > u64::MAX - PACKET_US {
                 voice.last = released;
@@ -202,6 +208,22 @@ impl Mixer {
         self.stats.received += 1;
         if voice.next.is_some_and(|n| micros.saturating_add(100) < n) {
             self.stats.late += 1;
+            if released.saturating_duration_since(voice.recent_window) >= Duration::from_secs(1) {
+                voice.recent_window = released;
+                voice.recent_late = 0;
+            }
+            voice.recent_late += 1;
+            if voice.recent_late >= 8 {
+                voice.decoder.reset_state()?;
+                voice.packets.clear();
+                voice.next = None;
+                voice.start = released.checked_add(self.buffer).unwrap_or(released);
+                voice.missing = 0;
+                voice.recent_late = 0;
+                voice.recent_window = released;
+                self.stats.resets += 1;
+                voice.packets.insert(micros, (data, received));
+            }
             return Ok(());
         }
         voice.packets.insert(micros, (data, received));
@@ -236,6 +258,8 @@ impl Mixer {
                 voice.packets.clear();
                 voice.start = now.checked_add(self.buffer).unwrap_or(now);
                 voice.missing = 0;
+                voice.recent_late = 0;
+                voice.recent_window = now;
                 let _ = voice.decoder.reset_state();
                 self.stats.resets += 1;
                 continue;
@@ -288,6 +312,8 @@ impl Mixer {
                 voice.packets.clear();
                 voice.start = now.checked_add(self.buffer).unwrap_or(now);
                 voice.missing = 0;
+                voice.recent_late = 0;
+                voice.recent_window = now;
                 let _ = voice.decoder.reset_state();
             }
         }
@@ -315,6 +341,45 @@ mod tests {
         }
         assert_eq!(mixer.stats.concealed,0);assert_eq!(mixer.stats.late,0);assert_eq!(mixer.stats.overflows,0);
         clock.reset();assert_eq!(clock.packet(5_000_000),4_990_000);Ok(())
+    }
+    #[test]
+    fn non_consecutive_late_packets_from_clock_drift_trigger_rebuffer() -> Result<()> {
+        let mut encoder = encoder(AudioConfig::default())?;
+        let pcm = [0.05f32; SAMPLES];
+        let start = Instant::now();
+        let mut mixer = Mixer::new(30);
+        // Prime initial buffer cleanly.
+        for i in 0..4u64 {
+            let pkt = encoder.encode_vec_float(&pcm, 1275)?;
+            mixer.push("peer", i * PACKET_US, pkt.into(), start)?;
+        }
+        let mut out = [0.0; SAMPLES];
+        for i in 0..4u64 {
+            mixer.render(start + Duration::from_millis(30 + i * 10), &mut out);
+        }
+        // Simulate clock drift at the buffer edge: render ticks just before ~35% of packets arrive
+        // (so `missing` never reaches 10 consecutive, resetting back to 0 every few frames).
+        for k in 4..44u64 {
+            let pts = k * PACKET_US;
+            let now = start + Duration::from_millis(30 + k * 10);
+            let pkt = encoder.encode_vec_float(&pcm, 1275)?;
+            if k % 3 == 0 {
+                // Late packet: render runs first (missing=1, voice.next advances), then packet arrives late.
+                mixer.render(now, &mut out);
+                mixer.push("peer", pts, pkt.into(), now + Duration::from_millis(2))?;
+            } else {
+                mixer.push("peer", pts, pkt.into(), now)?;
+                mixer.render(now, &mut out);
+            }
+            if mixer.stats.resets >= 1 {
+                break;
+            }
+        }
+        assert!(
+            mixer.stats.resets >= 1,
+            "expected sustained non-consecutive late packets to trigger rebuffer"
+        );
+        Ok(())
     }
     #[test]
     fn independent_playback_levels_scale_pcm_and_preserve_mute() -> Result<()> {

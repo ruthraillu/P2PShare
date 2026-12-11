@@ -457,6 +457,7 @@ impl View {
                 }
             }
         }
+        let mut group_audio_changed = false;
         if let Some(active) = &mut self.active_group {
             if let Some((idx, updated)) = c
                 .share_groups
@@ -464,9 +465,11 @@ impl View {
                 .enumerate()
                 .find(|(_, g)| g.name.eq_ignore_ascii_case(&active.group.name))
             {
+                group_audio_changed = active.group.audio_processes != updated.audio_processes;
                 active.index = idx;
                 active.group = updated.clone();
             } else {
+                group_audio_changed = !active.group.audio_processes.is_empty();
                 self.active_group = None;
                 self.publisher.set_group_mode(false);
                 if self.active_source.is_none() {
@@ -477,11 +480,8 @@ impl View {
         }
         self.ui.name = c.username.clone();
         self.app_config = c;
-        if audio_changed
-            && self.ui.capture_running
-            && let Some(audio) = &self.audio
-        {
-            audio.set_source(self.active_source.as_ref());
+        if (audio_changed || group_audio_changed) && self.ui.capture_running {
+            self.sync_audio_source();
         }
         tracing::info!("desktop_settings_saved");
         Ok(())

@@ -129,6 +129,44 @@ fn selected(
         .map(|pid| (*pid, tree[pid].born))
         .collect()
 }
+fn selected_included(
+    tree: &HashMap<u32, Process>,
+    primary_pid: Option<u32>,
+    extra_processes: &[String],
+    own: u32,
+) -> BTreeMap<u32, u64> {
+    let extra_names: BTreeSet<_> = extra_processes.iter().map(|s| s.to_lowercase()).collect();
+    let candidates: BTreeSet<_> = tree
+        .iter()
+        .filter_map(|(&pid, process)| {
+            let matched = primary_pid == Some(pid) || extra_names.contains(&process.name);
+            (matched
+                && pid != own
+                && !ancestor(tree, pid, own)
+                && !ancestor(tree, own, pid))
+            .then_some(pid)
+        })
+        .collect();
+    candidates
+        .iter()
+        .filter(|pid| {
+            !candidates
+                .iter()
+                .any(|other| other != *pid && ancestor(tree, **pid, *other))
+        })
+        .map(|pid| (*pid, tree[pid].born))
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FilterMode {
+    Exclude(Vec<String>),
+    Include {
+        primary_pid: Option<u32>,
+        extra_processes: Vec<String>,
+    },
+}
+
 fn qpc() -> Result<u64> {
     unsafe {
         let (mut count, mut freq) = (0, 0);
@@ -211,7 +249,7 @@ struct Discovery {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Discovery {
-    fn new(names: Vec<String>) -> Result<Self> {
+    fn new(mode: FilterMode) -> Result<Self> {
         use std::sync::{
             Arc, Condvar, Mutex,
             atomic::{AtomicBool, Ordering},
@@ -234,24 +272,32 @@ impl Discovery {
                 let mut warned_inaccessible = BTreeSet::new();
                 while !stopped.load(Ordering::Acquire) {
                     let result = (|| -> Result<_> {
-                        let active = active_audio_pids()?;
                         let tree = process_snapshot()?;
                         let own = std::process::id();
-                        for pid in &active {
-                            if *pid != own
-                                && let Some(process) = tree.get(pid)
-                                && process.born == 0
-                                && warned_inaccessible.insert(*pid)
-                            {
-                                tracing::warn!(
-                                    pid,
-                                    process = %process.name,
-                                    "audio_filtered_process_inaccessible_creation_time"
-                                );
+                        let roots = match &mode {
+                            FilterMode::Exclude(names) => {
+                                let active = active_audio_pids()?;
+                                for pid in &active {
+                                    if *pid != own
+                                        && let Some(process) = tree.get(pid)
+                                        && process.born == 0
+                                        && warned_inaccessible.insert(*pid)
+                                    {
+                                        tracing::warn!(
+                                            pid,
+                                            process = %process.name,
+                                            "audio_filtered_process_inaccessible_creation_time"
+                                        );
+                                    }
+                                }
+                                warned_inaccessible.retain(|pid| active.contains(pid));
+                                selected(&tree, &active, names, own)
                             }
-                        }
-                        warned_inaccessible.retain(|pid| active.contains(pid));
-                        let roots = selected(&tree, &active, &names, own);
+                            FilterMode::Include {
+                                primary_pid,
+                                extra_processes,
+                            } => selected_included(&tree, *primary_pid, extra_processes, own),
+                        };
                         ensure!(roots.len() <= 32, "Too many allowed audio process trees");
                         Ok(roots.keys().map(|pid| (*pid, tree[pid].clone())).collect())
                     })();
@@ -307,8 +353,24 @@ pub(super) struct FilteredCapture {
 impl FilteredCapture {
     pub fn new(config: AudioExclusions, micros: u64) -> Result<Self> {
         config.validate()?;
+        Self::with_mode(FilterMode::Exclude(config.processes), micros)
+    }
+    pub fn new_included(
+        primary_pid: Option<u32>,
+        extra_processes: Vec<String>,
+        micros: u64,
+    ) -> Result<Self> {
+        Self::with_mode(
+            FilterMode::Include {
+                primary_pid,
+                extra_processes,
+            },
+            micros,
+        )
+    }
+    fn with_mode(mode: FilterMode, micros: u64) -> Result<Self> {
         let capture = Self {
-            discovery: Discovery::new(config.processes)?,
+            discovery: Discovery::new(mode)?,
             inputs: BTreeMap::new(),
             planned: BTreeMap::new(),
             #[cfg(test)]
@@ -339,13 +401,13 @@ impl FilteredCapture {
             {
                 continue;
             }
-            if process_born(pid) != Some(born) {
+            if born > 0 && process_born(pid) != Some(born) {
                 tracing::debug!(pid, process = %process.name, "audio_filtered_process_changed_before_open");
                 continue;
             }
             match Device::for_capture(CaptureTarget::Process(pid)) {
                 Ok(device) => {
-                    if process_born(pid) != Some(born) {
+                    if born > 0 && process_born(pid) != Some(born) {
                         tracing::warn!(pid, process = %process.name, "audio_filtered_process_reused_during_open");
                         drop(device);
                         continue;
@@ -505,6 +567,53 @@ mod tests {
             (2, node(1, "player.exe", 1)),
         ]);
         assert!(!ancestor(&tree, 2, 1));
+    }
+    #[test]
+    fn included_group_mixes_siblings_deduplicates_trees_and_survives_standby() {
+        // Sibling trees: game window PID 10 + separate RiotClientServices PID 20 (plus P2PShare own PID 99).
+        let sibling_tree = HashMap::from([
+            (1, node(0, "explorer.exe", 1)),
+            (10, node(1, "league of legends.exe", 2)),
+            (20, node(1, "riotclientservices.exe", 3)),
+            (99, node(1, "p2pshare.exe", 4)),
+        ]);
+        assert_eq!(
+            selected_included(
+                &sibling_tree,
+                Some(10),
+                &["RiotClientServices.exe".into(), "p2pshare.exe".into()],
+                99
+            ),
+            BTreeMap::from([(10, 2), (20, 3)])
+        );
+
+        // Standby (primary window absent): background voice process continues capturing.
+        assert_eq!(
+            selected_included(
+                &sibling_tree,
+                None,
+                &["RiotClientServices.exe".into()],
+                99
+            ),
+            BTreeMap::from([(20, 3)])
+        );
+
+        // Parent-child tree: RiotClientServices.exe (20) spawned LeagueClientUx.exe (30).
+        // Deduplicating keeps only root 20 so process-tree loopback never double-captures.
+        let nested_tree = HashMap::from([
+            (1, node(0, "explorer.exe", 1)),
+            (20, node(1, "riotclientservices.exe", 3)),
+            (30, node(20, "leagueclientux.exe", 4)),
+        ]);
+        assert_eq!(
+            selected_included(
+                &nested_tree,
+                Some(30),
+                &["RiotClientServices.exe".into()],
+                99
+            ),
+            BTreeMap::from([(20, 3)])
+        );
     }
     #[test]
     fn simultaneous_packets_mix_by_sample_time_not_callback_order() {

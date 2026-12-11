@@ -222,6 +222,7 @@ pub struct ShareGroup {
     pub name: String,
     pub merge_in_picker: bool,
     pub processes: Vec<String>,
+    pub audio_processes: Vec<String>,
 }
 impl Default for ShareGroup {
     fn default() -> Self {
@@ -229,6 +230,7 @@ impl Default for ShareGroup {
             name: String::new(),
             merge_in_picker: true,
             processes: Vec::new(),
+            audio_processes: Vec::new(),
         }
     }
 }
@@ -241,6 +243,7 @@ pub fn default_share_groups() -> Vec<ShareGroup> {
             "League of Legends.exe".into(),
             "LeagueClientUx.exe".into(),
         ],
+        audio_processes: vec!["RiotClientServices.exe".into()],
     }]
 }
 
@@ -285,6 +288,23 @@ pub fn validate_share_groups(groups: &[ShareGroup]) -> Result<()> {
                 "Duplicate executable filename within a share group"
             );
             seen.push(lower);
+        }
+        ensure!(
+            group.audio_processes.len() <= 16,
+            "Each share group supports at most 16 extra audio executables"
+        );
+        let mut seen_audio = Vec::<String>::with_capacity(group.audio_processes.len());
+        for exe in &group.audio_processes {
+            ensure!(
+                valid_process_exe_name(exe),
+                "Share group audio processes must be executable filenames ending in .exe"
+            );
+            let lower = exe.to_ascii_lowercase();
+            ensure!(
+                !seen_audio.contains(&lower),
+                "Duplicate executable filename within share group audio processes"
+            );
+            seen_audio.push(lower);
         }
     }
     Ok(())
@@ -570,6 +590,7 @@ mod share_group_and_priority_tests {
             groups[0].processes,
             ["League of Legends.exe", "LeagueClientUx.exe"]
         );
+        assert_eq!(groups[0].audio_processes, ["RiotClientServices.exe"]);
     }
 
     #[test]
@@ -580,6 +601,7 @@ mod share_group_and_priority_tests {
                 name: "   ".into(),
                 merge_in_picker: true,
                 processes: vec!["game.exe".into()],
+                audio_processes: vec![],
             }])
             .is_err()
         );
@@ -588,6 +610,7 @@ mod share_group_and_priority_tests {
                 name: "Empty".into(),
                 merge_in_picker: true,
                 processes: vec![],
+                audio_processes: vec![],
             }])
             .is_err()
         );
@@ -597,9 +620,20 @@ mod share_group_and_priority_tests {
                     name: "Bad".into(),
                     merge_in_picker: true,
                     processes: vec![bad.into()],
+                    audio_processes: vec![],
                 }])
                 .is_err(),
                 "expected {bad:?} to fail"
+            );
+            assert!(
+                validate_share_groups(&[ShareGroup {
+                    name: "BadAudio".into(),
+                    merge_in_picker: true,
+                    processes: vec!["game.exe".into()],
+                    audio_processes: vec![bad.into()],
+                }])
+                .is_err(),
+                "expected audio {bad:?} to fail"
             );
         }
         assert!(
@@ -607,6 +641,26 @@ mod share_group_and_priority_tests {
                 name: "Dup".into(),
                 merge_in_picker: true,
                 processes: vec!["Game.exe".into(), "game.EXE".into()],
+                audio_processes: vec![],
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_share_groups(&[ShareGroup {
+                name: "DupAudio".into(),
+                merge_in_picker: true,
+                processes: vec!["Game.exe".into()],
+                audio_processes: vec!["RiotClientServices.exe".into(), "riotclientservices.EXE".into()],
+            }])
+            .is_err()
+        );
+        let too_many_audio = (0..17).map(|i| format!("app{i}.exe")).collect();
+        assert!(
+            validate_share_groups(&[ShareGroup {
+                name: "TooManyAudio".into(),
+                merge_in_picker: true,
+                processes: vec!["game.exe".into()],
+                audio_processes: too_many_audio,
             }])
             .is_err()
         );
@@ -615,6 +669,7 @@ mod share_group_and_priority_tests {
                 name: format!("Group {i}"),
                 merge_in_picker: true,
                 processes: vec!["game.exe".into()],
+                audio_processes: vec![],
             })
             .collect::<Vec<_>>();
         assert!(validate_share_groups(&too_many).is_err());

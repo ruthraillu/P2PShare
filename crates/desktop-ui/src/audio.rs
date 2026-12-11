@@ -22,10 +22,14 @@ impl Drop for Apartment {
     }
 }
 /// A missing/unresolved window PID must never become a desktop capture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum CaptureTarget {
     System,
     Process(u32),
+    ProcessGroup {
+        primary_pid: Option<u32>,
+        extra_processes: Vec<String>,
+    },
 }
 impl CaptureTarget {
     fn from_source(source: &p2pshare_media::CaptureSource) -> Option<Self> {
@@ -35,6 +39,30 @@ impl CaptureTarget {
                 source.process_id.filter(|pid| *pid != 0).map(Self::Process)
             }
         }
+    }
+    fn from_source_with_extras(
+        source: Option<&p2pshare_media::CaptureSource>,
+        extra_audio_processes: &[String],
+    ) -> Option<Self> {
+        if let Some(s) = source
+            && s.kind == p2pshare_media::SourceKind::Monitor
+        {
+            return Some(Self::System);
+        }
+        let mut extras = Vec::new();
+        for exe in extra_audio_processes {
+            let trimmed = exe.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !extras.contains(&trimmed) {
+                extras.push(trimmed);
+            }
+        }
+        if !extras.is_empty() {
+            return Some(Self::ProcessGroup {
+                primary_pid: source.and_then(|s| s.process_id.filter(|&pid| pid != 0)),
+                extra_processes: extras,
+            });
+        }
+        source.and_then(Self::from_source)
     }
 }
 struct Device {
@@ -62,6 +90,9 @@ impl Device {
             CaptureTarget::System => Self::new(true),
             // Do not fall back to system audio for a window share.
             CaptureTarget::Process(_) => Self::open(true, Some(target)),
+            CaptureTarget::ProcessGroup { .. } => {
+                anyhow::bail!("ProcessGroup must use FilteredCapture")
+            }
         }
     }
     fn open(capture: bool, target: Option<CaptureTarget>) -> Result<Self> {
@@ -69,10 +100,13 @@ impl Device {
         // Shared-mode audio engine converts the default device's native rate/layout.
         // Interfaces remain entirely on this worker's COM apartment.
         unsafe {
-            let client: IAudioClient = if let Some(target) = target {
+            let client: IAudioClient = if let Some(target) = &target {
                 match target {
-                    CaptureTarget::Process(pid) => including_process(pid)?,
+                    CaptureTarget::Process(pid) => including_process(*pid)?,
                     CaptureTarget::System => excluding_own_process()?,
+                    CaptureTarget::ProcessGroup { .. } => {
+                        anyhow::bail!("ProcessGroup must use FilteredCapture")
+                    }
                 }
             } else {
                 let enumerator: IMMDeviceEnumerator =
@@ -261,8 +295,11 @@ mod exclusions;
 enum CaptureInput{Plain(Device),Filtered(exclusions::FilteredCapture)}
 impl CaptureInput{
  fn open(target:CaptureTarget,filter:&p2pshare_media::audio::AudioExclusions,micros:u64)->Result<Self>{
-  if target==CaptureTarget::System&&filter.enabled{return Ok(Self::Filtered(exclusions::FilteredCapture::new(filter.clone(),micros)?))}
-  Ok(Self::Plain(Device::for_capture(target)?))
+  match target {
+   CaptureTarget::ProcessGroup{primary_pid,extra_processes}=>Ok(Self::Filtered(exclusions::FilteredCapture::new_included(primary_pid,extra_processes,micros)?)),
+   CaptureTarget::System if filter.enabled=>Ok(Self::Filtered(exclusions::FilteredCapture::new(filter.clone(),micros)?)),
+   other=>Ok(Self::Plain(Device::for_capture(other)?)),
+  }
  }
  fn capture(&mut self,out:&mut VecDeque<f32>,pts:&mut u64)->Result<()>{match self{Self::Plain(device)=>device.capture(out),Self::Filtered(filter)=>{if let Some(first)=filter.capture(out)?{*pts=first;}Ok(())}}}
  fn excludes_own_playback(&self)->bool{match self{Self::Plain(device)=>device.excludes_own_playback,Self::Filtered(_)=>true}}
@@ -293,8 +330,12 @@ impl AudioRuntime {
     }
 }
 impl AudioRuntime {
-    pub fn set_source(&self, source: Option<&p2pshare_media::CaptureSource>) {
-        let target = source.and_then(CaptureTarget::from_source);
+    pub fn set_source(
+        &self,
+        source: Option<&p2pshare_media::CaptureSource>,
+        extra_audio_processes: &[String],
+    ) {
+        let target = CaptureTarget::from_source_with_extras(source, extra_audio_processes);
         if source.is_some_and(|s| s.kind == p2pshare_media::SourceKind::Window) && target.is_none()
         {
             tracing::error!("window_audio_process_unavailable_audio_disabled");
@@ -351,13 +392,13 @@ fn run(
         "audio_configuration"
     );
     while !stop.load(Ordering::Acquire) {
-        let target = *requested.lock().unwrap();
+        let target = requested.lock().unwrap().clone();
         if target != capture_target {
             input = None;
             captured.clear();
             capture_retry = Instant::now();
             capture_target = target;
-            tracing::info!(?target, "audio_capture_target_changed");
+            tracing::info!(?capture_target, "audio_capture_target_changed");
         }
         if endpoint_check.elapsed() >= Duration::from_secs(1) {
             endpoint_check = Instant::now();
@@ -414,9 +455,9 @@ fn run(
         if desired_capture
             && input.is_none()
             && Instant::now() >= capture_retry
-            && let Some(target) = capture_target
+            && let Some(target) = &capture_target
         {
-            match CaptureInput::open(target,&filter,session.media_micros()) {
+            match CaptureInput::open(target.clone(),&filter,session.media_micros()) {
                 Ok(device) => {
                     input = Some(device);
                     captured.clear();
@@ -582,6 +623,35 @@ mod tests {
         assert_eq!(
             CaptureTarget::from_source(&source),
             Some(CaptureTarget::System)
+        );
+        assert_eq!(
+            CaptureTarget::from_source_with_extras(Some(&source), &["RiotClientServices.exe".into()]),
+            Some(CaptureTarget::System)
+        );
+
+        source.kind = p2pshare_media::SourceKind::Window;
+        source.process_id = Some(4321);
+        assert_eq!(
+            CaptureTarget::from_source_with_extras(Some(&source), &[]),
+            Some(CaptureTarget::Process(4321))
+        );
+        assert_eq!(
+            CaptureTarget::from_source_with_extras(
+                Some(&source),
+                &["RiotClientServices.exe".into(), "riotclientservices.exe".into()]
+            ),
+            Some(CaptureTarget::ProcessGroup {
+                primary_pid: Some(4321),
+                extra_processes: vec!["riotclientservices.exe".into()],
+            })
+        );
+        // Standby with no active window still keeps extra group audio processes running.
+        assert_eq!(
+            CaptureTarget::from_source_with_extras(None, &["RiotClientServices.exe".into()]),
+            Some(CaptureTarget::ProcessGroup {
+                primary_pid: None,
+                extra_processes: vec!["riotclientservices.exe".into()],
+            })
         );
     }
     #[test]
