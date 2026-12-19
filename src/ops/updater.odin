@@ -66,9 +66,12 @@ Update_Phase :: enum {
 	Error,
 }
 
+Updater_Wake_Proc :: #type proc(userdata: rawptr)
+
 Update_Status_Snapshot :: struct {
 	phase:             Update_Phase,
 	available_version: string,
+	available_size:    u64,
 	status_text:       string,
 	last_error:        string,
 }
@@ -91,6 +94,8 @@ Updater :: struct {
 	status_text:       string,
 	last_error:        string,
 	worker_busy:       bool,
+	wake_fn:           Updater_Wake_Proc,
+	wake_userdata:     rawptr,
 }
 
 hex_decode_exact :: proc(hex: string, dst: []u8) -> bool {
@@ -163,6 +168,44 @@ updater_init :: proc(u: ^Updater, data_dir: string, allocator := context.allocat
 	u.status_text = strings.clone("Not checked yet", allocator)
 }
 
+updater_set_wake :: proc(u: ^Updater, fn: Updater_Wake_Proc, userdata: rawptr) {
+	if u == nil { return }
+	sync.mutex_lock(&u.mu)
+	u.wake_fn = fn
+	u.wake_userdata = userdata
+	sync.mutex_unlock(&u.mu)
+}
+
+@(private)
+updater_wake :: proc(u: ^Updater) {
+	if u == nil { return }
+	sync.mutex_lock(&u.mu)
+	fn := u.wake_fn
+	ud := u.wake_userdata
+	sync.mutex_unlock(&u.mu)
+	if fn != nil { fn(ud) }
+}
+
+updater_set_preview_available :: proc(u: ^Updater, version: string, size_bytes: u64 = 18_454_937) {
+	if u == nil || len(version) == 0 { return }
+	sync.mutex_lock(&u.mu)
+	delete(u.payload.version, u.allocator)
+	delete(u.payload.sha256, u.allocator)
+	u.payload = Update_Payload{
+		version = strings.clone(version, u.allocator),
+		size    = size_bytes,
+		sha256  = strings.clone("", u.allocator),
+	}
+	u.has_payload = true
+	u.phase = .Available
+	delete(u.status_text, u.allocator)
+	u.status_text = fmt.aprintf("Update v%s available", version, allocator = u.allocator)
+	delete(u.last_error, u.allocator)
+	u.last_error = ""
+	sync.mutex_unlock(&u.mu)
+	updater_wake(u)
+}
+
 updater_destroy :: proc(u: ^Updater) {
 	if u == nil { return }
 	// Wait briefly if a background HTTP call is winding down.
@@ -191,6 +234,7 @@ updater_snapshot :: proc(u: ^Updater, allocator := context.allocator) -> Update_
 	return Update_Status_Snapshot{
 		phase             = u.phase,
 		available_version = strings.clone(u.payload.version, allocator),
+		available_size    = u.has_payload ? u.payload.size : 0,
 		status_text       = strings.clone(u.status_text, allocator),
 		last_error        = strings.clone(u.last_error, allocator),
 	}
@@ -342,6 +386,7 @@ updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
 		}
 		up.worker_busy = false
 		sync.mutex_unlock(&up.mu)
+		updater_wake(up)
 	})
 	if t != nil { thread.destroy(t) }
 }
@@ -389,6 +434,7 @@ updater_download_async :: proc(u: ^Updater) {
 			up.status_text = strings.clone("Signature verification failed", up.allocator)
 			up.worker_busy = false
 			sync.mutex_unlock(&up.mu)
+			updater_wake(up)
 			return
 		}
 
@@ -403,6 +449,7 @@ updater_download_async :: proc(u: ^Updater) {
 			up.status_text = strings.clone("Update checksum mismatch", up.allocator)
 			up.worker_busy = false
 			sync.mutex_unlock(&up.mu)
+			updater_wake(up)
 			return
 		}
 
@@ -430,6 +477,7 @@ updater_download_async :: proc(u: ^Updater) {
 		}
 		up.worker_busy = false
 		sync.mutex_unlock(&up.mu)
+		updater_wake(up)
 	})
 	if t != nil { thread.destroy(t) }
 }

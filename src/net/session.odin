@@ -196,6 +196,18 @@ Signal_Ice_Payload :: struct {
 Session_Log_Proc :: #type proc(userdata: rawptr, event, detail: string)
 Session_Wake_Proc :: #type proc(userdata: rawptr)
 
+@(private)
+Rtc_Ws_Client :: struct {
+	mu:         sync.Mutex,
+	cond:       sync.Cond,
+	allocator:  runtime.Allocator,
+	ws:         c.int,
+	opened:     bool,
+	closed:     bool,
+	error_text: string,
+	messages:   [dynamic]string,
+}
+
 Session :: struct {
 	mu:           sync.Mutex,
 	allocator:    runtime.Allocator,
@@ -247,8 +259,9 @@ Session :: struct {
 	audio_queue:        [dynamic]Encoded_Audio_Packet,
 	diag_requests:      [dynamic]Diagnostics_Request,
 
-	ws:           ^Ws_Client,
-	ws_cancel:    Ws_Cancel,
+	ws_mu:        sync.Mutex,
+	ws_gen:       u64,
+	rtc_ws:       ^Rtc_Ws_Client,
 	worker:       ^thread.Thread,
 }
 
@@ -473,7 +486,6 @@ session_join_named :: proc(s: ^Session, room_name, username, server_url: string)
 	session_leave(s)
 
 	sync.mutex_lock(&s.mu)
-	ws_cancel_reset(&s.ws_cancel)
 	delete(s.username, s.allocator)
 	s.username = clean_username(username, s.allocator)
 	delete(s.signaling_url, s.allocator)
@@ -496,9 +508,7 @@ session_leave :: proc(s: ^Session) {
 
 	sync.mutex_lock(&s.mu)
 	s.generation += 1
-	ws := s.ws
 	was_in_room := s.in_room
-	s.ws = nil
 	w := s.worker
 	s.worker = nil
 	s.has_invite = false
@@ -525,18 +535,17 @@ session_leave :: proc(s: ^Session) {
 	set_status_locked(s, "Left room")
 	sync.mutex_unlock(&s.mu)
 
-	// Abort any in-flight ws_connect handshake immediately so thread.join never stalls.
-	ws_cancel_trigger(&s.ws_cancel)
-	if ws != nil {
-		if was_in_room { _ = ws_send_text(ws, `{"type":"leave"}`) }
-		ws_close(ws)
+	sync.mutex_lock(&s.ws_mu)
+	if s.rtc_ws != nil {
+		if was_in_room { _ = rtc_ws_send_text(s.rtc_ws, `{"type":"leave"}`) }
+		rtc_ws_close(s.rtc_ws)
+		s.rtc_ws = nil
 	}
+	sync.mutex_unlock(&s.ws_mu)
+
 	if w != nil {
 		thread.join(w)
 		thread.destroy(w)
-	}
-	if ws != nil {
-		ws_destroy(ws)
 	}
 	close_all_peers(s)
 }
@@ -673,15 +682,93 @@ destroy_session_snapshot :: proc(snap: ^Session_Snapshot, allocator := context.a
 }
 
 @(private)
+on_rtc_ws_open :: proc "c" (id: c.int, ptr: rawptr) {
+	context = runtime.default_context()
+	_ = id
+	c_ws := (^Rtc_Ws_Client)(ptr)
+	if c_ws == nil { return }
+	sync.mutex_lock(&c_ws.mu)
+	c_ws.opened = true
+	sync.cond_broadcast(&c_ws.cond)
+	sync.mutex_unlock(&c_ws.mu)
+}
+
+@(private)
+on_rtc_ws_closed :: proc "c" (id: c.int, ptr: rawptr) {
+	context = runtime.default_context()
+	_ = id
+	c_ws := (^Rtc_Ws_Client)(ptr)
+	if c_ws == nil { return }
+	sync.mutex_lock(&c_ws.mu)
+	c_ws.closed = true
+	sync.cond_broadcast(&c_ws.cond)
+	sync.mutex_unlock(&c_ws.mu)
+}
+
+@(private)
+on_rtc_ws_error :: proc "c" (id: c.int, error: cstring, ptr: rawptr) {
+	context = runtime.default_context()
+	_ = id
+	c_ws := (^Rtc_Ws_Client)(ptr)
+	if c_ws == nil { return }
+	sync.mutex_lock(&c_ws.mu)
+	if error != nil && len(c_ws.error_text) == 0 {
+		c_ws.error_text = strings.clone(string(error), c_ws.allocator)
+	}
+	c_ws.closed = true
+	sync.cond_broadcast(&c_ws.cond)
+	sync.mutex_unlock(&c_ws.mu)
+}
+
+@(private)
+on_rtc_ws_message :: proc "c" (id: c.int, data: rawptr, size: c.int, ptr: rawptr) {
+	context = runtime.default_context()
+	_ = id
+	c_ws := (^Rtc_Ws_Client)(ptr)
+	if c_ws == nil || data == nil || size >= 0 { return }
+	txt := string(cstring(data))
+	if len(txt) == 0 || len(txt) > 65536 { return }
+	sync.mutex_lock(&c_ws.mu)
+	if !c_ws.closed && len(c_ws.messages) < 512 {
+		append(&c_ws.messages, strings.clone(txt, c_ws.allocator))
+		sync.cond_signal(&c_ws.cond)
+	}
+	sync.mutex_unlock(&c_ws.mu)
+}
+
+@(private)
+rtc_ws_send_text :: proc(c_ws: ^Rtc_Ws_Client, text: string) -> bool {
+	if c_ws == nil || len(text) == 0 { return false }
+	sync.mutex_lock(&c_ws.mu)
+	ws := (c_ws.opened && !c_ws.closed) ? c_ws.ws : c.int(0)
+	sync.mutex_unlock(&c_ws.mu)
+	if ws <= 0 { return false }
+	cstr := strings.clone_to_cstring(text, context.temp_allocator)
+	return rtcSendMessage(ws, rawptr(cstr), -1) >= 0
+}
+
+@(private)
+rtc_ws_close :: proc(c_ws: ^Rtc_Ws_Client) {
+	if c_ws == nil { return }
+	sync.mutex_lock(&c_ws.mu)
+	c_ws.closed = true
+	ws := c_ws.ws
+	sync.cond_broadcast(&c_ws.cond)
+	sync.mutex_unlock(&c_ws.mu)
+	if ws > 0 {
+		_ = rtcClose(ws)
+	}
+}
+
+@(private)
 ws_send_json :: proc(s: ^Session, gen: u64, v: any) -> bool {
 	raw, err := json.marshal(v, {}, context.temp_allocator)
 	if err != nil { return false }
 
-	sync.mutex_lock(&s.mu)
-	ws := s.generation == gen ? s.ws : nil
-	sync.mutex_unlock(&s.mu)
-	if ws == nil { return false }
-	return ws_send_text(ws, string(raw))
+	sync.mutex_lock(&s.ws_mu)
+	defer sync.mutex_unlock(&s.ws_mu)
+	if s.ws_gen != gen || s.rtc_ws == nil { return false }
+	return rtc_ws_send_text(s.rtc_ws, string(raw))
 }
 
 @(private)
@@ -2521,18 +2608,97 @@ signaling_thread_proc :: proc(s: ^Session) {
 		crypto.rand_bytes(sess_bytes[:])
 		now_secs := time.to_unix_seconds(time.now())
 
-		url, hdrs, bok := build_signaling_connect(inv, &s.priv_key, s.local_id, sess_bytes, now_secs, s.allocator, app_ver)
+		ws_url, bok := build_signaling_ws_url(inv, &s.priv_key, s.local_id, sess_bytes, now_secs, context.temp_allocator, app_ver)
 		if !bok { break }
-		ws, status_code, wok := ws_connect(url, hdrs, 8000, &s.ws_cancel)
-		delete(url, s.allocator)
-		destroy_http_headers(hdrs, s.allocator)
 
-		if !wok {
-			if status_code == 401 || status_code == 403 || status_code == 404 || status_code == 410 {
+		c_ws := new(Rtc_Ws_Client, s.allocator)
+		c_ws.allocator = s.allocator
+		c_ws.messages = make([dynamic]string, s.allocator)
+
+		ws_cfg := Rtc_Ws_Configuration{
+			tcpConnectionTimeoutMs = 8000,
+			connectionTimeoutMs    = 8000,
+			pingIntervalMs         = -1,
+			maxMessageSize         = 65536,
+		}
+		url_c := strings.clone_to_cstring(ws_url, context.temp_allocator)
+		ws := rtcCreateWebSocketEx(url_c, &ws_cfg)
+		if ws <= 0 {
+			delete(c_ws.messages)
+			free(c_ws, s.allocator)
+			if !sleep_interruptible(s, gen, backoff_ms) { break }
+			backoff_ms = min(backoff_ms * 2, 8000)
+			continue
+		}
+		c_ws.ws = ws
+		rtcSetUserPointer(ws, c_ws)
+		_ = rtcSetOpenCallback(ws, on_rtc_ws_open)
+		_ = rtcSetClosedCallback(ws, on_rtc_ws_closed)
+		_ = rtcSetErrorCallback(ws, on_rtc_ws_error)
+		_ = rtcSetMessageCallback(ws, on_rtc_ws_message)
+
+		sync.mutex_lock(&s.mu)
+		still_gen := s.running && s.generation == gen && s.has_invite
+		sync.mutex_unlock(&s.mu)
+		if !still_gen {
+			_ = rtcClose(ws)
+			_ = rtcDeleteWebSocket(ws)
+			for m in c_ws.messages { delete(m, s.allocator) }
+			delete(c_ws.messages)
+			delete(c_ws.error_text, s.allocator)
+			free(c_ws, s.allocator)
+			break
+		}
+
+		sync.mutex_lock(&s.ws_mu)
+		s.ws_gen = gen
+		s.rtc_ws = c_ws
+		sync.mutex_unlock(&s.ws_mu)
+
+		// Wait for async TLS + WebSocket upgrade to open or fail.
+		connect_start := time.tick_now()
+		opened := false
+		for {
+			sync.mutex_lock(&c_ws.mu)
+			if !c_ws.opened && !c_ws.closed {
+				_ = sync.cond_wait_with_timeout(&c_ws.cond, &c_ws.mu, 50 * time.Millisecond)
+			}
+			opened = c_ws.opened
+			closed := c_ws.closed
+			sync.mutex_unlock(&c_ws.mu)
+			if opened || closed { break }
+			if time.tick_diff(connect_start, time.tick_now()) >= 9 * time.Second {
+				rtc_ws_close(c_ws)
+				break
+			}
+			sync.mutex_lock(&s.mu)
+			keep := s.running && s.generation == gen && s.has_invite
+			sync.mutex_unlock(&s.mu)
+			if !keep {
+				rtc_ws_close(c_ws)
+				break
+			}
+		}
+
+		if !opened {
+			sync.mutex_lock(&s.ws_mu)
+			if s.rtc_ws == c_ws { s.rtc_ws = nil }
+			sync.mutex_unlock(&s.ws_mu)
+			_ = rtcClose(ws)
+			_ = rtcDeleteWebSocket(ws)
+			err_copy := strings.clone(c_ws.error_text, context.temp_allocator)
+			for m in c_ws.messages { delete(m, s.allocator) }
+			delete(c_ws.messages)
+			delete(c_ws.error_text, s.allocator)
+			free(c_ws, s.allocator)
+
+			rejected := strings.contains(err_copy, "401") || strings.contains(err_copy, "403") ||
+				strings.contains(err_copy, "404") || strings.contains(err_copy, "410")
+			if rejected {
 				sync.mutex_lock(&s.mu)
 				if s.generation == gen {
 					s.busy = false
-					set_status_locked(s, fmt.tprintf("Signaling rejected (%d)", status_code))
+					set_status_locked(s, fmt.tprintf("Signaling rejected (%s)", err_copy))
 				}
 				sync.mutex_unlock(&s.mu)
 				session_wake(s)
@@ -2544,98 +2710,72 @@ signaling_thread_proc :: proc(s: ^Session) {
 		}
 
 		backoff_ms = 500
-		sync.mutex_lock(&s.mu)
-		if s.generation != gen {
-			sync.mutex_unlock(&s.mu)
-			ws_destroy(ws)
-			break
-		}
-		s.ws = ws
-		sync.mutex_unlock(&s.mu)
+		last_rx := time.tick_now()
+		last_ping := last_rx
+		hb_timeout := false
+		ping_failed := false
+		batch := make([dynamic]string, context.temp_allocator)
 
-		Ws_Heartbeat_State :: struct {
-			ws:          ^Ws_Client,
-			stop:        bool,
-			hb_timeout:  bool,
-			ping_failed: bool,
-			last_rx_ns:  i64,
-		}
-		hb := new(Ws_Heartbeat_State)
-		hb.ws = ws
-		hb.last_rx_ns = time.tick_now()._nsec
-		hb_thread := thread.create_and_start_with_data(hb, proc(data: rawptr) {
-			defer free_all(context.temp_allocator)
-			h := (^Ws_Heartbeat_State)(data)
-			last_ping := time.tick_now()
-			for !sync.atomic_load(&h.stop) {
-				time.sleep(50 * time.Millisecond)
-				if sync.atomic_load(&h.stop) { break }
-				now := time.tick_now()
-				last_rx := sync.atomic_load(&h.last_rx_ns)
-				if now._nsec - last_rx > i64(25 * time.Second) {
-					sync.atomic_store(&h.hb_timeout, true)
-					ws_close(h.ws)
-					break
-				}
-				if time.tick_diff(last_ping, now) >= 10 * time.Second {
-					last_ping = now
-					if !ws_send_text(h.ws, "ping") {
-						sync.atomic_store(&h.ping_failed, true)
-						ws_close(h.ws)
-						break
-					}
-				}
-			}
-		})
-
-		disc_remote_closed := false
-		disc_close_code := u16(0)
-		disc_win_err := u32(0)
 		for {
 			defer free_all(context.temp_allocator)
-			text, remote_closed, close_code, win_err, rok := ws_recv_text(ws, 65536, context.temp_allocator)
-			if !rok {
-				disc_remote_closed = remote_closed
-				disc_close_code = close_code
-				disc_win_err = win_err
+			clear(&batch)
+
+			sync.mutex_lock(&c_ws.mu)
+			if len(c_ws.messages) == 0 && !c_ws.closed {
+				_ = sync.cond_wait_with_timeout(&c_ws.cond, &c_ws.mu, 100 * time.Millisecond)
+			}
+			for m in c_ws.messages {
+				append(&batch, m)
+			}
+			clear(&c_ws.messages)
+			closed := c_ws.closed
+			sync.mutex_unlock(&c_ws.mu)
+
+			now := time.tick_now()
+			for text in batch {
+				last_rx = now
+				if text != "pong" {
+					handle_signaling_text(s, gen, text)
+				}
+				delete(text, s.allocator)
+			}
+			if closed { break }
+
+			if time.tick_diff(last_rx, now) > 25 * time.Second {
+				hb_timeout = true
+				rtc_ws_close(c_ws)
 				break
 			}
-			sync.atomic_store(&hb.last_rx_ns, time.tick_now()._nsec)
-			if text == "pong" {
-				continue
+			if time.tick_diff(last_ping, now) >= 10 * time.Second {
+				last_ping = now
+				if !rtc_ws_send_text(c_ws, "ping") {
+					ping_failed = true
+					rtc_ws_close(c_ws)
+					break
+				}
 			}
-			handle_signaling_text(s, gen, text)
 		}
 
-		sync.atomic_store(&hb.stop, true)
-		if hb_thread != nil {
-			thread.join(hb_thread)
-			thread.destroy(hb_thread)
-		}
-		hb_timeout := sync.atomic_load(&hb.hb_timeout)
-		ping_failed := sync.atomic_load(&hb.ping_failed)
-		free(hb)
+		sync.mutex_lock(&s.ws_mu)
+		if s.rtc_ws == c_ws { s.rtc_ws = nil }
+		sync.mutex_unlock(&s.ws_mu)
+		_ = rtcClose(ws)
+		_ = rtcDeleteWebSocket(ws)
 
-		replaced := disc_remote_closed && disc_close_code == 4001
+		err_copy := strings.clone(c_ws.error_text, context.temp_allocator)
+		for m in c_ws.messages { delete(m, s.allocator) }
+		delete(c_ws.messages)
+		delete(c_ws.error_text, s.allocator)
+		free(c_ws, s.allocator)
+
 		session_log(s, "signaling_disconnected", fmt.tprintf(
-			"remote_closed=%v code=%d win_err=%d hb_timeout=%v ping_failed=%v",
-			disc_remote_closed, disc_close_code, disc_win_err, hb_timeout, ping_failed,
+			"transport=rtc_ws err=%s hb_timeout=%v ping_failed=%v",
+			err_copy, hb_timeout, ping_failed,
 		))
 
 		sync.mutex_lock(&s.mu)
-		if s.ws == ws {
-			s.ws = nil
-			ws_destroy(ws)
-		}
 		still_active := s.running && s.generation == gen && s.has_invite
-		if replaced && still_active {
-			s.in_room = false
-			s.busy = false
-			s.has_invite = false
-			destroy_invite(&s.invite, s.allocator)
-			set_status_locked(s, "This device connected from another app instance. Rejoin to take over.")
-			still_active = false
-		} else if still_active {
+		if still_active {
 			// Mirror Rust: stay in_room and keep existing P2P streams alive while reconnecting signaling.
 			s.busy = false
 			if s.in_room {
@@ -2647,9 +2787,6 @@ signaling_thread_proc :: proc(s: ^Session) {
 		sync.mutex_unlock(&s.mu)
 		session_wake(s)
 
-		if replaced {
-			close_all_peers(s)
-		}
 		if !still_active { break }
 		if !sleep_interruptible(s, gen, backoff_ms) { break }
 		backoff_ms = min(backoff_ms * 2, 8000)

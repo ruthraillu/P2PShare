@@ -1882,6 +1882,95 @@ render_onboarding_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	}
 }
 
+render_update_prompt_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
+	lang := app_s.cfg.language
+	m := ui.metrics(ctx)
+	p := ui.palette(ctx)
+	open := app_s.active_dialog == .Update_Prompt
+	up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
+
+	if ui.modal_dialog(ctx, "##update_prompt_modal", config.tr(lang, .Update_Available_Title), &open, 460) {
+		clay.TextDynamic(config.tr(lang, .Update_Prompt_Subtitle), clay.TextElementConfig{
+			textColor = p.text_secondary,
+			fontSize  = m.font_size_sm,
+		})
+
+		if ui.card(ctx) {
+			if ui.settings_row(ctx, config.tr(lang, .Update_Current_Label)) {
+				clay.TextDynamic(ui.frame_fmt(ctx, "v%s", ops.APP_VERSION), clay.TextElementConfig{
+					textColor = p.text_secondary,
+					fontSize  = m.font_size_md,
+					fontId    = ui.FONT_ID_MONO,
+				})
+			}
+			ui.hairline(ctx, 0)
+			if ui.settings_row(ctx, config.tr(lang, .Update_New_Label)) {
+				ver_txt := len(up.available_version) > 0 ? ui.frame_fmt(ctx, "v%s", up.available_version) : "—"
+				ui.badge(ctx, ver_txt, .Success)
+			}
+			if up.available_size > 0 {
+				ui.hairline(ctx, 0)
+				if ui.settings_row(ctx, config.tr(lang, .Update_Size_Label)) {
+					size_mb := f64(up.available_size) / (1024.0 * 1024.0)
+					clay.TextDynamic(ui.frame_fmt(ctx, "%.1f MB", size_mb), clay.TextElementConfig{
+						textColor = p.text_secondary,
+						fontSize  = m.font_size_md,
+						fontId    = ui.FONT_ID_MONO,
+					})
+				}
+			}
+		}
+
+		if up.phase == .Downloading || up.phase == .Checking {
+			if clay.UI()({
+				layout = {
+					sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+					childGap        = 8,
+					childAlignment  = {y = .Center},
+					layoutDirection = .LeftToRight,
+				},
+			}) {
+				ui.spinner(ctx, 16)
+				clay.TextDynamic(config.tr_updater_status(lang, up.status_text), clay.TextElementConfig{
+					textColor = p.text_secondary,
+					fontSize  = m.font_size_sm,
+				})
+			}
+		} else if up.phase == .Ready_To_Install {
+			clay.TextDynamic(config.tr_updater_status(lang, up.status_text), clay.TextElementConfig{
+				textColor = p.success,
+				fontSize  = m.font_size_sm,
+			})
+		} else if up.phase == .Error && len(up.status_text) > 0 {
+			ui.alert(ctx, config.tr_updater_status(lang, up.status_text), "", .Danger)
+		}
+
+		ui.hairline(ctx, 0)
+		if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, layoutDirection = .LeftToRight}}) {
+			if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##upd_prompt_later", config.tr(lang, .Later)), .Ghost)) {
+				app_s.active_dialog = .None
+			}
+			if up.phase == .Available {
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##upd_prompt_go", config.tr(lang, .Update_Now)), .Primary, ui.ICON_DOWNLOAD)) && !app_s.smoke_test {
+					ops.updater_download_async(&app_s.updater)
+				}
+			} else if up.phase == .Ready_To_Install {
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##upd_prompt_inst", config.tr(lang, .Install_Restart)), .Primary, ui.ICON_DOWNLOAD)) && !app_s.smoke_test {
+					if ops.updater_launch_staged_install(&app_s.updater) {
+						app_s.running = false
+					}
+				}
+			} else if up.phase == .Error {
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##upd_prompt_retry", config.tr(lang, .Check_Updates)), .Primary)) && !app_s.smoke_test {
+					ops.updater_check_async(&app_s.updater, false)
+				}
+			}
+		}
+	}
+	if !open && app_s.active_dialog == .Update_Prompt { app_s.active_dialog = .None }
+}
+
 render_firewall_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	lang := app_s.cfg.language
 	m := ui.metrics(ctx)

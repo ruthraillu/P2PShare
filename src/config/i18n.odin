@@ -81,8 +81,15 @@ Tr_Key :: enum {
 	Firewall_Unknown,
 	Check_Updates,
 	Updates,
+	Update_Available_Title,
+	Update_Prompt_Subtitle,
+	Update_Current_Label,
+	Update_New_Label,
+	Update_Size_Label,
+	Update_Now,
 	Download_Update,
 	Install_Restart,
+	Later,
 	Avatar_Crop_Title,
 	Avatar_Path_Label,
 	Load_Avatar,
@@ -322,8 +329,15 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Firewall_Unknown:        return pt ? "Não verificado" : "Not checked"
 	case .Check_Updates:           return pt ? "Verificar atualizações" : "Check for updates"
 	case .Updates:                 return pt ? "Atualizações" : "Updates"
+	case .Update_Available_Title:  return pt ? "Atualização disponível" : "Update available"
+	case .Update_Prompt_Subtitle:  return pt ? "Uma nova versão do P2PShare está pronta para instalar." : "A new version of P2PShare is ready to install."
+	case .Update_Current_Label:    return pt ? "Versão atual" : "Current version"
+	case .Update_New_Label:        return pt ? "Nova versão" : "New version"
+	case .Update_Size_Label:       return pt ? "Tamanho do download" : "Download size"
+	case .Update_Now:              return pt ? "Atualizar agora" : "Update now"
 	case .Download_Update:         return pt ? "Baixar atualização" : "Download update"
 	case .Install_Restart:         return pt ? "Instalar e reiniciar" : "Install & restart"
+	case .Later:                   return pt ? "Depois" : "Later"
 	case .Avatar_Crop_Title:       return pt ? "Ajustar avatar" : "Adjust avatar"
 	case .Avatar_Path_Label:       return pt ? "Arquivo de imagem (.ppm P6)" : "Image file (.ppm P6)"
 	case .Load_Avatar:             return pt ? "Carregar" : "Load"

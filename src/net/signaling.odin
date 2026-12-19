@@ -219,6 +219,65 @@ build_signaling_connect :: proc(
 	return url, hdrs[:], true
 }
 
+@(private)
+write_query_encoded :: proc(b: ^strings.Builder, s: string) {
+	hex := "0123456789ABCDEF"
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		unreserved := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+		if unreserved {
+			strings.write_byte(b, ch)
+		} else {
+			strings.write_byte(b, '%')
+			strings.write_byte(b, hex[ch >> 4])
+			strings.write_byte(b, hex[ch & 0x0F])
+		}
+	}
+}
+
+// Builds a wss:// URL with query-param auth for libdatachannel's rtcCreateWebSocketEx
+// (which does not accept custom HTTP upgrade headers; the Cloudflare Worker supports both).
+build_signaling_ws_url :: proc(
+	inv: Cloudflare_Invite,
+	priv_key: ^ed25519.Private_Key,
+	peer_id: string,
+	session_bytes: [16]u8,
+	unix_secs: i64,
+	allocator := context.allocator,
+	app_version := "",
+) -> (url: string, ok: bool) {
+	base_url, hdrs, bok := build_signaling_connect(inv, priv_key, peer_id, session_bytes, unix_secs, context.temp_allocator, app_version)
+	if !bok { return "", false }
+	defer destroy_http_headers(hdrs, context.temp_allocator)
+
+	b := strings.builder_make(0, len(base_url) + 256, allocator)
+	strings.write_string(&b, base_url)
+	sep := '?'
+	for h in hdrs {
+		key: string
+		switch h.name {
+		case "x-p2p-peer":      key = "peer"
+		case "x-p2p-session":   key = "session"
+		case "x-p2p-timestamp": key = "ts"
+		case "x-p2p-signature": key = "sig"
+		case "x-p2p-version":   key = "ver"
+		case "x-p2p-room":      key = "room"
+		case "authorization":
+			key = "token"
+		case:
+			continue
+		}
+		val := h.name == "authorization" && strings.has_prefix(h.value, "Bearer ") ? h.value[len("Bearer "):] : h.value
+		strings.write_byte(&b, byte(sep))
+		sep = '&'
+		strings.write_string(&b, key)
+		strings.write_byte(&b, '=')
+		write_query_encoded(&b, val)
+	}
+	return strings.to_string(b), true
+}
+
 destroy_http_headers :: proc(hdrs: []Http_Header, allocator := context.allocator) {
 	for h in hdrs {
 		delete(h.name, allocator)

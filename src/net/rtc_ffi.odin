@@ -159,6 +159,18 @@ Rtc_Packetizer_Init :: struct {
 	colorMatrix:       c.uint8_t,
 }
 
+Rtc_Ws_Configuration :: struct {
+	disableTlsVerification: bool,
+	proxyServer:            cstring,
+	protocols:              ^cstring,
+	protocolsCount:         c.int,
+	tcpConnectionTimeoutMs: c.int,
+	connectionTimeoutMs:    c.int,
+	pingIntervalMs:         c.int,
+	maxOutstandingPings:    c.int,
+	maxMessageSize:         c.int,
+}
+
 Rtc_Log_Callback             :: #type proc "c" (level: Rtc_Log_Level, message: cstring)
 Rtc_Description_Callback     :: #type proc "c" (pc: c.int, sdp: cstring, type: cstring, ptr: rawptr)
 Rtc_Candidate_Callback       :: #type proc "c" (pc: c.int, cand: cstring, mid: cstring, ptr: rawptr)
@@ -237,6 +249,9 @@ foreign libdatachannel {
 	rtcTransformSecondsToTimestamp   :: proc(id: c.int, seconds: c.double, timestamp: ^c.uint32_t) -> c.int ---
 	rtcSetTrackRtpTimestamp          :: proc(id: c.int, timestamp: c.uint32_t) -> c.int ---
 	rtcGetTrackPayloadTypesForCodec  :: proc(tr: c.int, ccodec: cstring, buffer: [^]c.int, size: c.int) -> c.int ---
+
+	rtcCreateWebSocketEx             :: proc(url: cstring, config: ^Rtc_Ws_Configuration) -> c.int ---
+	rtcDeleteWebSocket               :: proc(ws: c.int) -> c.int ---
 
 	rtcPreload                       :: proc() -> bool ---
 	rtcCleanup                       :: proc() ---

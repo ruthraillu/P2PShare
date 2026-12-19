@@ -32,6 +32,7 @@ Active_Dialog :: enum {
 	Crop,
 	Profile_Viewer,
 	Update,
+	Update_Prompt,
 }
 
 Peer_Audio_Pref :: struct {
@@ -100,6 +101,7 @@ App_State :: struct {
 	fw_auto_prompt:    bool,
 	fw_has_result:     bool,
 	fw_pending_result: ops.Firewall_Status,
+	update_auto_prompted: bool,
 
 	// Inputs & lists
 	room_input:          ui.Line_Edit_State,
@@ -380,6 +382,14 @@ poll_app_state :: proc(app_s: ^App_State) {
 		}
 	}
 
+	if !app_s.smoke_test && !app_s.update_auto_prompted && app_s.active_dialog == .None && !app_s.fw_modal_open {
+		up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
+		if up.phase == .Available {
+			app_s.update_auto_prompted = true
+			app_s.active_dialog = .Update_Prompt
+		}
+	}
+
 	if app_s.smoke_skip_poll { return }
 	net.destroy_session_snapshot(&app_s.snap)
 	app_s.snap = net.session_poll_snapshot(&app_s.session)
@@ -628,6 +638,7 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 	case .Crop:           render_crop_dialog(app_s, ctx)
 	case .Profile_Viewer: render_profile_viewer_dialog(app_s, ctx)
 	case .Update:         render_update_dialog(app_s, ctx)
+	case .Update_Prompt:  render_update_prompt_dialog(app_s, ctx)
 	}
 	if app_s.active_dialog == .None && app_s.fw_modal_open {
 		render_firewall_dialog(app_s, ctx)
@@ -715,6 +726,9 @@ run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
 	app_s.profile_show_all_names = true
 	pump(app_s, ctx, &max_errors, &step)
 	app_s.profile_show_all_names = false
+	ops.updater_set_preview_available(&app_s.updater, "0.15.0")
+	app_s.active_dialog = .Update_Prompt
+	pump(app_s, ctx, &max_errors, &step)
 	app_s.active_dialog = .Update
 	pump(app_s, ctx, &max_errors, &step)
 	app_s.active_dialog = .None
@@ -734,7 +748,7 @@ run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
 	return app_s.rtc_ok && max_errors == 0 && glyphs > 0 && missing == 0
 }
 
-run_app :: proc(smoke: bool) -> bool {
+run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	if !sdl3.Init({.VIDEO, .EVENTS}) {
 		fmt.eprintln("SDL3 Init failed:", sdl3.GetError())
 		return false
@@ -951,6 +965,10 @@ run_app :: proc(smoke: bool) -> bool {
 
 	ops.diag_logger_init(&app_s.diag_logger, app_s.data_dir, app_s.cfg.logging_enabled && !smoke)
 	ops.updater_init(&app_s.updater, app_s.data_dir)
+	ops.updater_set_wake(&app_s.updater, proc(ud: rawptr) {
+		ev := sdl3.Event{type = .USER}
+		_ = sdl3.PushEvent(&ev)
+	}, nil)
 	net.session_init(&app_s.session, &app_s.identity.priv_key, app_s.identity.peer_id, app_s.cfg.username, app_s.cfg.signaling_url)
 	net.session_set_app_version(&app_s.session, fmt.tprintf("v%s-odin", ops.APP_VERSION))
 	net.session_set_wake(&app_s.session, proc(ud: rawptr) {
@@ -1036,7 +1054,11 @@ run_app :: proc(smoke: bool) -> bool {
 	last_cursor_mode := -1
 
 	ops.diag_log_event(&app_s.diag_logger, "app_start", fmt.tprintf("v%s", ops.APP_VERSION))
-	ops.updater_check_async(&app_s.updater, true)
+	if preview_update {
+		ops.updater_set_preview_available(&app_s.updater, "0.15.0")
+	} else {
+		ops.updater_check_async(&app_s.updater, true)
+	}
 
 	freq := f64(sdl3.GetPerformanceFrequency())
 	prev_ticks := sdl3.GetPerformanceCounter()
@@ -1192,11 +1214,14 @@ run_app :: proc(smoke: bool) -> bool {
 main :: proc() {
 	_ = runtime.default_context()
 	smoke := false
+	preview_update := false
 	for arg, idx in os.args {
 		if idx == 0 { continue }
 		switch arg {
 		case "--smoke-test":
 			smoke = true
+		case "--preview-update":
+			preview_update = true
 		case "--firewall-status":
 			if base, ok := config.exe_dir(context.temp_allocator); ok {
 				exe, _ := filepath.join({base, "P2PShare.exe"}, context.temp_allocator)
@@ -1247,7 +1272,7 @@ main :: proc() {
 		}
 	}
 
-	ok = run_app(smoke)
+	ok = run_app(smoke, preview_update)
 	when !ODIN_DEBUG {
 		if !ok {
 			os.exit(1)
