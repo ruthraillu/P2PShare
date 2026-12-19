@@ -1,0 +1,16 @@
+*.exe
+*.pdb
+*.obj
+*.ilk
+vendor/src/
+vendor/build/
+vendor/lib/
+vendor/include/
+codecs/*.dll
+SDL3.dll
+datachannel.dll
+data/
+config.toml
+window-state.toml
+dist/
+*.lnk

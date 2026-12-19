@@ -1,0 +1,145 @@
+name: Build Windows (Odin + C)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: cmd
+    env:
+      CUSTOMUI_REF: main
+      ODIN_VERSION: dev-2026-12-nightly
+
+    steps:
+      - name: Checkout P2PShareOdin
+        uses: actions/checkout@v4
+        with:
+          path: P2PShareOdin
+
+      - name: Checkout CustomUI
+        uses: actions/checkout@v4
+        with:
+          repository: ruthraillu/CustomUI
+          ref: ${{ env.CUSTOMUI_REF }}
+          path: CustomUI
+
+      - name: Cache Odin compiler
+        id: cache-odin
+        uses: actions/cache@v4
+        with:
+          path: odin-bin
+          key: windows-odin-${{ env.ODIN_VERSION }}
+
+      - name: Install Odin
+        if: steps.cache-odin.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path odin-bin | Out-Null
+          $rel = Invoke-RestMethod https://api.github.com/repos/odin-lang/Odin/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -like '*windows-amd64*.zip' } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile odin.zip
+          Expand-Archive -Path odin.zip -DestinationPath odin-extract -Force
+          $exe = Get-ChildItem -Path odin-extract -Filter odin.exe -Recurse | Select-Object -First 1
+          Copy-Item -Path (Join-Path $exe.DirectoryName '*') -Destination odin-bin -Recurse -Force
+
+      - name: Add Odin to PATH
+        shell: pwsh
+        run: echo "$PWD\odin-bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache static vendor libs & includes
+        id: cache-vendor
+        uses: actions/cache@v4
+        with:
+          path: |
+            P2PShareOdin/vendor/lib
+            P2PShareOdin/vendor/include
+            P2PShareOdin/datachannel.dll
+          key: windows-vendor-${{ hashFiles('P2PShareOdin/vendor/vendor-versions.json', 'P2PShareOdin/vendor/build_vendor.bat', 'P2PShareOdin/vendor/shims/**') }}
+
+      - name: Fetch vendor sources & libdatachannel
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        working-directory: P2PShareOdin
+        shell: pwsh
+        run: |
+          $v = Get-Content vendor/vendor-versions.json -Raw | ConvertFrom-Json
+          New-Item -ItemType Directory -Force -Path vendor/src, vendor/lib, vendor/include/rtc | Out-Null
+
+          foreach ($name in @('opus', 'lz4', 'miniz')) {
+            $dst = "vendor/src/$name"
+            if (-not (Test-Path $dst)) {
+              $entry = $v.$name
+              git clone --depth 1 --branch $entry.tag $entry.repo $dst
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
+
+          $dc = $v.libdatachannel
+          $dcUrl = "$($dc.repo)/releases/download/$($dc.tag)/$($dc.asset)"
+          Invoke-WebRequest -Uri $dcUrl -OutFile dc.zip
+          $actual = (Get-FileHash -Algorithm SHA256 dc.zip).Hash.ToLowerInvariant()
+          if ($actual -ne $dc.sha256.ToLowerInvariant()) {
+            throw "libdatachannel SHA-256 mismatch: expected $($dc.sha256), got $actual"
+          }
+          Expand-Archive -Path dc.zip -DestinationPath dc-extract -Force
+          $libFile = Get-ChildItem dc-extract -Filter datachannel.lib -Recurse | Select-Object -First 1
+          $dllFile = Get-ChildItem dc-extract -Filter datachannel.dll -Recurse | Select-Object -First 1
+          $rtcDir  = Get-ChildItem dc-extract -Directory -Filter rtc -Recurse | Select-Object -First 1
+          Copy-Item $libFile.FullName vendor/lib/datachannel.lib -Force
+          Copy-Item $dllFile.FullName datachannel.dll -Force
+          Copy-Item (Join-Path $rtcDir.FullName '*') vendor/include/rtc/ -Recurse -Force
+          Remove-Item dc.zip, dc-extract -Recurse -Force
+
+      - name: Build vendor libs on cache miss
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        working-directory: P2PShareOdin
+        run: call vendor\build_vendor.bat
+
+      - name: Stage SDL3 runtime DLL
+        working-directory: P2PShareOdin
+        shell: pwsh
+        run: |
+          $sdl = Join-Path $PWD "..\odin-bin\vendor\sdl3\SDL3.dll"
+          if (-not (Test-Path "SDL3.dll") -and (Test-Path $sdl)) {
+            Copy-Item $sdl SDL3.dll -Force
+          }
+
+      - name: Run Odin unit test suites
+        working-directory: P2PShareOdin
+        shell: pwsh
+        run: |
+          $cui = (Resolve-Path ..\CustomUI).Path -replace '\\','/'
+          odin test src/config -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          odin test src/net -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          odin test src/media -collection:customui=$cui -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          odin test src/platform -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          odin test src/ops -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build Release & Run Smoke Test
+        working-directory: P2PShareOdin
+        shell: pwsh
+        run: |
+          $env:CUSTOMUI_DIR = (Resolve-Path ..\CustomUI).Path -replace '\\','/'
+          .\build.bat
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\P2PShare.exe --smoke-test | Out-Host
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Package release archive
+        working-directory: P2PShareOdin
+        shell: pwsh
+        env:
+          P2PSHARE_UPDATE_SIGNING_KEY_HEX: ${{ secrets.P2PSHARE_UPDATE_SIGNING_KEY_HEX }}
+        run: python tools/package-windows-release.py --out-dir dist
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: P2PShare-Windows-x64
+          path: P2PShareOdin/dist/*

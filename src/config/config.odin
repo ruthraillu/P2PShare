@@ -1,0 +1,906 @@
+package config
+
+import "core:crypto"
+import "core:crypto/ed25519"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
+import "core:strings"
+import "core:sys/windows"
+
+Codec :: enum {
+	Avc,
+	Hevc,
+	Auto,
+}
+
+Encoder_Backend :: enum {
+	Auto,
+	Nvenc,
+	Amf,
+	Qsv,
+	Software,
+}
+
+Process_Priority :: enum {
+	Above_Normal,
+	Normal,
+}
+
+Language :: enum {
+	Unset,
+	English,
+	Pt_Br,
+}
+
+Stream_Config :: struct {
+	codec:                   Codec,
+	encoder:                 Encoder_Backend,
+	software_encode_threads: int, // 0 = "auto", 1..8
+	software_decode_threads: int, // 0 = "auto", 1..8
+	bitrate_kbps:            u32,
+	fps:                     u32,
+	width:                   u32,
+	height:                  u32,
+	show_cursor:             bool,
+	log_per_frame:           bool,
+	preview_interval_secs:   u32,
+}
+
+Audio_Config :: struct {
+	enabled:            bool,
+	bitrate_kbps:       u32,
+	playback_buffer_ms: u32,
+}
+
+Playback_Config :: struct {
+	buffer_ms: u32,
+}
+
+Audio_Exclusions :: struct {
+	enabled:   bool,
+	processes: [dynamic]string,
+}
+
+Share_Group :: struct {
+	name:            string,
+	processes:       [dynamic]string,
+	audio_processes: [dynamic]string,
+}
+
+Theme_Config :: struct {
+	background:   string,
+	sidebar:      string,
+	surface:      string,
+	hover:        string,
+	border:       string,
+	text:         string,
+	muted:        string,
+	accent:       string,
+	accent_text:  string,
+	success:      string,
+	danger:       string,
+	video:        string,
+	corner_style: string,
+	active_theme:     string,
+	contrast:         f32,
+	color_format:     int,
+	compact:          bool,
+	semantic_outline: bool,
+}
+
+Window_Config :: struct {
+	width:        i32,
+	height:       i32,
+	x:            i32,
+	y:            i32,
+	has_position: bool,
+	maximized:    bool,
+}
+
+App_Config :: struct {
+	language:                 Language,
+	logging_enabled:          bool,
+	allow_remote_diagnostics: bool,
+	hide_local_preview:       bool,
+	username:                 string,
+	avatar:                   string,
+	volume_step_percent:      u8,
+	process_priority:         Process_Priority,
+	profile_setup_complete:   bool,
+	signaling_url:            string,
+	room_name:                string,
+	theme:                    Theme_Config,
+	stream:                   Stream_Config,
+	audio:                    Audio_Config,
+	playback:                 Playback_Config,
+	audio_exclusions:         Audio_Exclusions,
+	share_groups:             [dynamic]Share_Group,
+	window:                   Window_Config,
+}
+
+Identity :: struct {
+	seed:      [32]u8,
+	priv_key:  ed25519.Private_Key,
+	pub_bytes: [32]u8,
+	peer_id:   string,
+}
+
+default_theme :: proc(allocator := context.allocator) -> Theme_Config {
+	return Theme_Config{
+		background   = strings.clone("#0D0D0F", allocator),
+		sidebar      = strings.clone("#111114", allocator),
+		surface      = strings.clone("#18181B", allocator),
+		hover        = strings.clone("#232329", allocator),
+		border       = strings.clone("#27272A", allocator),
+		text         = strings.clone("#F4F4F5", allocator),
+		muted        = strings.clone("#A1A1AA", allocator),
+		accent       = strings.clone("#F4F4F5", allocator),
+		accent_text  = strings.clone("#09090B", allocator),
+		success      = strings.clone("#34D399", allocator),
+		danger       = strings.clone("#F43F5E", allocator),
+		video        = strings.clone("#09090B", allocator),
+		corner_style = strings.clone("round", allocator),
+		active_theme     = strings.clone("", allocator),
+		contrast         = 0.55,
+		color_format     = 0,
+		compact          = false,
+		semantic_outline = false,
+	}
+}
+
+default_share_groups :: proc(allocator := context.allocator) -> [dynamic]Share_Group {
+	groups := make([dynamic]Share_Group, allocator)
+	lol := Share_Group{
+		name            = strings.clone("League of Legends", allocator),
+		processes       = make([dynamic]string, allocator),
+		audio_processes = make([dynamic]string, allocator),
+	}
+	append(&lol.processes, strings.clone("League of Legends.exe", allocator))
+	append(&lol.processes, strings.clone("LeagueClientUx.exe", allocator))
+	append(&lol.audio_processes, strings.clone("RiotClientServices.exe", allocator))
+	append(&groups, lol)
+	return groups
+}
+
+default_config :: proc(allocator := context.allocator) -> App_Config {
+	ex := Audio_Exclusions{
+		enabled   = false,
+		processes = make([dynamic]string, allocator),
+	}
+	append(&ex.processes, strings.clone("discord.exe", allocator))
+	append(&ex.processes, strings.clone("serein.exe", allocator))
+
+	return App_Config{
+		language                 = .Unset,
+		logging_enabled          = true,
+		allow_remote_diagnostics = true,
+		hide_local_preview       = false,
+		username                 = strings.clone("", allocator),
+		avatar                   = strings.clone("", allocator),
+		volume_step_percent      = 2,
+		process_priority         = .Above_Normal,
+		profile_setup_complete   = false,
+		signaling_url            = strings.clone("", allocator),
+		room_name                = strings.clone("", allocator),
+		theme                    = default_theme(allocator),
+		stream = {
+			codec                   = .Avc,
+			encoder                 = .Auto,
+			software_encode_threads = 2,
+			software_decode_threads = 0,
+			bitrate_kbps            = 8000,
+			fps                     = 30,
+			width                   = 1920,
+			height                  = 1080,
+			show_cursor             = true,
+			log_per_frame           = false,
+			preview_interval_secs   = 10,
+		},
+		audio = {
+			enabled            = true,
+			bitrate_kbps       = 192,
+			playback_buffer_ms = 30,
+		},
+		playback = {
+			buffer_ms = 0,
+		},
+		audio_exclusions = ex,
+		share_groups     = default_share_groups(allocator),
+		window = {
+			width        = 1200,
+			height       = 760,
+			x            = 0,
+			y            = 0,
+			has_position = false,
+			maximized    = false,
+		},
+	}
+}
+
+destroy_share_group :: proc(g: ^Share_Group, allocator := context.allocator) {
+	delete(g.name, allocator)
+	for s in g.processes { delete(s, allocator) }
+	delete(g.processes)
+	for s in g.audio_processes { delete(s, allocator) }
+	delete(g.audio_processes)
+}
+
+destroy_theme :: proc(t: ^Theme_Config, allocator := context.allocator) {
+	delete(t.background, allocator)
+	delete(t.sidebar, allocator)
+	delete(t.surface, allocator)
+	delete(t.hover, allocator)
+	delete(t.border, allocator)
+	delete(t.text, allocator)
+	delete(t.muted, allocator)
+	delete(t.accent, allocator)
+	delete(t.accent_text, allocator)
+	delete(t.success, allocator)
+	delete(t.danger, allocator)
+	delete(t.video, allocator)
+	delete(t.corner_style, allocator)
+	delete(t.active_theme, allocator)
+}
+
+destroy_config :: proc(c: ^App_Config, allocator := context.allocator) {
+	if c == nil { return }
+	delete(c.username, allocator)
+	delete(c.avatar, allocator)
+	delete(c.signaling_url, allocator)
+	delete(c.room_name, allocator)
+	destroy_theme(&c.theme, allocator)
+	for s in c.audio_exclusions.processes { delete(s, allocator) }
+	delete(c.audio_exclusions.processes)
+	for &g in c.share_groups { destroy_share_group(&g, allocator) }
+	delete(c.share_groups)
+	c^ = {}
+}
+
+exe_dir :: proc(allocator := context.allocator) -> (string, bool) {
+	buf: [windows.MAX_PATH]u16
+	n := windows.GetModuleFileNameW(nil, &buf[0], u32(len(buf)))
+	if n == 0 || n >= u32(len(buf)) {
+		return "", false
+	}
+	full, err := windows.utf16_to_utf8(buf[:n], context.temp_allocator)
+	if err != nil {
+		return "", false
+	}
+	dir := strings.clone(filepath.dir(full), allocator)
+	return dir, true
+}
+
+data_dir_for_base :: proc(base_dir: string, allocator := context.allocator) -> string {
+	res, _ := filepath.join({base_dir, "data"}, allocator)
+	return res
+}
+
+identity_path_for_base :: proc(base_dir: string, allocator := context.allocator) -> string {
+	data := data_dir_for_base(base_dir, context.temp_allocator)
+	res, _ := filepath.join({data, "identity.key"}, allocator)
+	return res
+}
+
+config_path_for_base :: proc(base_dir: string, allocator := context.allocator) -> string {
+	res, _ := filepath.join({base_dir, "config.toml"}, allocator)
+	return res
+}
+
+room_cache_path_for_base :: proc(base_dir: string, allocator := context.allocator) -> string {
+	data := data_dir_for_base(base_dir, context.temp_allocator)
+	res, _ := filepath.join({data, "identity.cloudflare-room.json"}, allocator)
+	return res
+}
+
+hex_encode :: proc(data: []u8, allocator := context.allocator) -> string {
+	hex_digits := "0123456789abcdef"
+	buf := make([]u8, len(data) * 2, allocator)
+	for b, i in data {
+		buf[i * 2 + 0] = hex_digits[b >> 4]
+		buf[i * 2 + 1] = hex_digits[b & 0x0f]
+	}
+	return string(buf)
+}
+
+load_or_create_identity :: proc(path: string, allocator := context.allocator) -> (id: Identity, ok: bool) {
+	raw, err := os.read_entire_file(path, context.temp_allocator)
+	if err == nil && len(raw) == 32 {
+		copy(id.seed[:], raw)
+	} else if err == nil {
+		return {}, false
+	} else {
+		crypto.rand_bytes(id.seed[:])
+		parent := filepath.dir(path)
+		if len(parent) > 0 && parent != "." {
+			_ = os.make_directory_all(parent)
+		}
+		if werr := os.write_entire_file(path, id.seed[:]); werr != nil {
+			return {}, false
+		}
+	}
+
+	if !ed25519.private_key_set_bytes(&id.priv_key, id.seed[:]) {
+		return {}, false
+	}
+	ed25519.private_key_public_bytes(&id.priv_key, id.pub_bytes[:])
+	id.peer_id = hex_encode(id.pub_bytes[:], allocator)
+	return id, true
+}
+
+identity_destroy :: proc(id: ^Identity, allocator := context.allocator) {
+	if id == nil { return }
+	ed25519.private_key_clear(&id.priv_key)
+	crypto.zero_explicit(&id.seed[0], len(id.seed))
+	delete(id.peer_id, allocator)
+	id^ = {}
+}
+
+@(private)
+strip_toml_comment :: proc(s: string) -> string {
+	in_dq := false
+	in_sq := false
+	escaped := false
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if in_dq {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				in_dq = false
+			}
+		} else if in_sq {
+			if c == '\'' {
+				in_sq = false
+			}
+		} else {
+			if c == '"' {
+				in_dq = true
+			} else if c == '\'' {
+				in_sq = true
+			} else if c == '#' {
+				return strings.trim_space(s[:i])
+			}
+		}
+	}
+	return strings.trim_space(s)
+}
+
+@(private)
+parse_toml_string :: proc(raw: string, allocator := context.allocator) -> (string, bool) {
+	s := strings.trim_space(raw)
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.clone(s[1:len(s)-1], allocator), true
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		inner := s[1:len(s)-1]
+		b := strings.builder_make(0, len(inner), allocator)
+		for i := 0; i < len(inner); i += 1 {
+			c := inner[i]
+			if c == '\\' && i + 1 < len(inner) {
+				i += 1
+				switch inner[i] {
+				case 'n':  strings.write_byte(&b, '\n')
+				case 'r':  strings.write_byte(&b, '\r')
+				case 't':  strings.write_byte(&b, '\t')
+				case '\\': strings.write_byte(&b, '\\')
+				case '"':  strings.write_byte(&b, '"')
+				case:      strings.write_byte(&b, inner[i])
+				}
+			} else {
+				strings.write_byte(&b, c)
+			}
+		}
+		return strings.to_string(b), true
+	}
+	return "", false
+}
+
+@(private)
+parse_toml_string_array :: proc(raw: string, out: ^[dynamic]string, allocator := context.allocator) -> bool {
+	s := strings.trim_space(raw)
+	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
+		return false
+	}
+	for old in out^ { delete(old, allocator) }
+	clear(out)
+
+	inner := strings.trim_space(s[1:len(s)-1])
+	if len(inner) == 0 {
+		return true
+	}
+
+	i := 0
+	for i < len(inner) {
+		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == ',') {
+			i += 1
+		}
+		if i >= len(inner) { break }
+		q := inner[i]
+		if q != '"' && q != '\'' {
+			return false
+		}
+		start := i
+		i += 1
+		escaped := false
+		for i < len(inner) {
+			c := inner[i]
+			if q == '"' && escaped {
+				escaped = false
+			} else if q == '"' && c == '\\' {
+				escaped = true
+			} else if c == q {
+				i += 1
+				break
+			}
+			i += 1
+		}
+		item, ok := parse_toml_string(inner[start:i], allocator)
+		if !ok {
+			return false
+		}
+		append(out, item)
+	}
+	return true
+}
+
+@(private)
+assign_string :: proc(dst: ^string, raw: string, allocator := context.allocator) -> bool {
+	v, ok := parse_toml_string(raw, allocator)
+	if !ok { return false }
+	delete(dst^, allocator)
+	dst^ = v
+	return true
+}
+
+@(private)
+parse_bool :: proc(raw: string) -> (bool, bool) {
+	s := strings.trim_space(raw)
+	if s == "true"  { return true, true }
+	if s == "false" { return false, true }
+	return false, false
+}
+
+@(private)
+parse_thread_count :: proc(raw: string) -> (int, bool) {
+	s := strings.trim_space(raw)
+	if str, ok := parse_toml_string(s, context.temp_allocator); ok {
+		if str == "auto" { return 0, true }
+		return 0, false
+	}
+	if n, ok := strconv.parse_int(s); ok && n >= 1 && n <= 8 {
+		return n, true
+	}
+	return 0, false
+}
+
+parse_toml :: proc(text: string, allocator := context.allocator) -> (cfg: App_Config, upgraded: bool, ok: bool) {
+	cfg = default_config(allocator)
+	if len(text) > 32768 {
+		destroy_config(&cfg, allocator)
+		return {}, false, false
+	}
+
+	body := text
+	if strings.has_prefix(body, "\xef\xbb\xbf") {
+		body = body[3:]
+	}
+
+	Section :: enum {
+		Root,
+		Stream,
+		Audio,
+		Playback,
+		Audio_Exclusions,
+		Theme,
+		Window,
+		Share_Group,
+		Other,
+	}
+
+	section := Section.Root
+	saw_share_groups := false
+	has_win_x := false
+	has_win_y := false
+	has_audio_procs := make([dynamic]bool, context.temp_allocator)
+	lines := strings.split_lines(body, context.temp_allocator)
+
+	// Accumulate multiline [...] arrays if present cleanly.
+	idx := 0
+	for idx < len(lines) {
+		line := strip_toml_comment(lines[idx])
+		idx += 1
+		if len(line) == 0 { continue }
+
+		if strings.has_prefix(line, "[[") && strings.has_suffix(line, "]]") {
+			name := strings.trim_space(line[2:len(line)-2])
+			if name == "share_groups" {
+				if !saw_share_groups {
+					for &g in cfg.share_groups { destroy_share_group(&g, allocator) }
+					clear(&cfg.share_groups)
+					saw_share_groups = true
+				}
+				append(&cfg.share_groups, Share_Group{
+					name            = strings.clone("", allocator),
+					processes       = make([dynamic]string, allocator),
+					audio_processes = make([dynamic]string, allocator),
+				})
+				append(&has_audio_procs, false)
+				section = .Share_Group
+			} else {
+				section = .Other
+			}
+			continue
+		}
+
+		if strings.has_prefix(line, "[") && strings.has_suffix(line, "]") {
+			name := strings.trim_space(line[1:len(line)-1])
+			switch name {
+			case "stream":           section = .Stream
+			case "audio":            section = .Audio
+			case "playback":         section = .Playback
+			case "audio_exclusions": section = .Audio_Exclusions
+			case "theme":            section = .Theme
+			case "window":           section = .Window
+			case:                    section = .Other
+			}
+			continue
+		}
+
+		eq := strings.index_byte(line, '=')
+		if eq < 0 { continue }
+		key := strings.trim_space(line[:eq])
+		val_b := strings.builder_make(0, len(line) - eq, context.temp_allocator)
+		strings.write_string(&val_b, strings.trim_space(line[eq+1:]))
+		val_str := strings.to_string(val_b)
+		if strings.has_prefix(val_str, "[") && !strings.has_suffix(val_str, "]") {
+			for idx < len(lines) {
+				next_line := strip_toml_comment(lines[idx])
+				idx += 1
+				if len(next_line) == 0 { continue }
+				strings.write_byte(&val_b, ' ')
+				strings.write_string(&val_b, next_line)
+				val_str = strings.to_string(val_b)
+				if strings.has_suffix(val_str, "]") { break }
+			}
+		}
+
+		switch section {
+		case .Root:
+			switch key {
+			case "language":
+				if v, vok := parse_toml_string(val_str, context.temp_allocator); vok {
+					if v == "pt-BR" { cfg.language = .Pt_Br } else if v == "en" { cfg.language = .English }
+				}
+			case "logging_enabled":
+				if b, bok := parse_bool(val_str); bok { cfg.logging_enabled = b }
+			case "allow_remote_diagnostics":
+				if b, bok := parse_bool(val_str); bok { cfg.allow_remote_diagnostics = b }
+			case "hide_local_preview":
+				if b, bok := parse_bool(val_str); bok { cfg.hide_local_preview = b }
+			case "username":
+				_ = assign_string(&cfg.username, val_str, allocator)
+			case "avatar":
+				_ = assign_string(&cfg.avatar, val_str, allocator)
+			case "volume_step_percent":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 1 && n <= 100 { cfg.volume_step_percent = u8(n) }
+			case "process_priority":
+				if v, vok := parse_toml_string(val_str, context.temp_allocator); vok {
+					cfg.process_priority = v == "normal" ? .Normal : .Above_Normal
+				}
+			case "profile_setup_complete":
+				if b, bok := parse_bool(val_str); bok { cfg.profile_setup_complete = b }
+			case "signaling_url":
+				_ = assign_string(&cfg.signaling_url, val_str, allocator)
+			case "room_name":
+				_ = assign_string(&cfg.room_name, val_str, allocator)
+			}
+		case .Stream:
+			switch key {
+			case "codec":
+				if v, vok := parse_toml_string(val_str, context.temp_allocator); vok {
+					switch v {
+					case "hevc": cfg.stream.codec = .Hevc
+					case "auto": cfg.stream.codec = .Auto
+					case:        cfg.stream.codec = .Avc
+					}
+				}
+			case "encoder":
+				if v, vok := parse_toml_string(val_str, context.temp_allocator); vok {
+					switch v {
+					case "nvenc":    cfg.stream.encoder = .Nvenc
+					case "amf":      cfg.stream.encoder = .Amf
+					case "qsv":      cfg.stream.encoder = .Qsv
+					case "software": cfg.stream.encoder = .Software
+					case:            cfg.stream.encoder = .Auto
+					}
+				}
+			case "software_encode_threads":
+				if t, tok := parse_thread_count(val_str); tok { cfg.stream.software_encode_threads = t }
+			case "software_decode_threads":
+				if t, tok := parse_thread_count(val_str); tok { cfg.stream.software_decode_threads = t }
+			case "bitrate_kbps":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 100 && n <= 50000 { cfg.stream.bitrate_kbps = u32(n) }
+			case "fps":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 1 && n <= 120 { cfg.stream.fps = u32(n) }
+			case "width":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 64 && n <= 3840 { cfg.stream.width = u32(n) }
+			case "height":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 64 && n <= 3840 { cfg.stream.height = u32(n) }
+			case "show_cursor":
+				if b, bok := parse_bool(val_str); bok { cfg.stream.show_cursor = b }
+			case "log_per_frame":
+				if b, bok := parse_bool(val_str); bok { cfg.stream.log_per_frame = b }
+			case "preview_interval_secs":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 10 && n <= 60 { cfg.stream.preview_interval_secs = u32(n) }
+			}
+		case .Audio:
+			switch key {
+			case "enabled":
+				if b, bok := parse_bool(val_str); bok { cfg.audio.enabled = b }
+			case "bitrate_kbps":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 64 && n <= 512 { cfg.audio.bitrate_kbps = u32(n) }
+			case "playback_buffer_ms":
+				if n, nok := strconv.parse_u64(val_str); nok && n >= 10 && n <= 100 { cfg.audio.playback_buffer_ms = u32(n) }
+			}
+		case .Playback:
+			if key == "buffer_ms" {
+				if n, nok := strconv.parse_u64(val_str); nok && n <= 1000 { cfg.playback.buffer_ms = u32(n) }
+			}
+		case .Audio_Exclusions:
+			if key == "enabled" {
+				if b, bok := parse_bool(val_str); bok { cfg.audio_exclusions.enabled = b }
+			} else if key == "processes" {
+				_ = parse_toml_string_array(val_str, &cfg.audio_exclusions.processes, allocator)
+			}
+		case .Theme:
+			switch key {
+			case "background":  _ = assign_string(&cfg.theme.background, val_str, allocator)
+			case "sidebar":     _ = assign_string(&cfg.theme.sidebar, val_str, allocator)
+			case "surface":     _ = assign_string(&cfg.theme.surface, val_str, allocator)
+			case "hover":       _ = assign_string(&cfg.theme.hover, val_str, allocator)
+			case "border":      _ = assign_string(&cfg.theme.border, val_str, allocator)
+			case "text":        _ = assign_string(&cfg.theme.text, val_str, allocator)
+			case "muted":       _ = assign_string(&cfg.theme.muted, val_str, allocator)
+			case "accent":      _ = assign_string(&cfg.theme.accent, val_str, allocator)
+			case "accent_text": _ = assign_string(&cfg.theme.accent_text, val_str, allocator)
+			case "success":     _ = assign_string(&cfg.theme.success, val_str, allocator)
+			case "danger":       _ = assign_string(&cfg.theme.danger, val_str, allocator)
+			case "video":        _ = assign_string(&cfg.theme.video, val_str, allocator)
+			case "corner_style": _ = assign_string(&cfg.theme.corner_style, val_str, allocator)
+			case "active_theme": _ = assign_string(&cfg.theme.active_theme, val_str, allocator)
+			case "contrast":
+				if f, fok := strconv.parse_f32(val_str); fok { cfg.theme.contrast = clamp(f, 0.30, 1.00) }
+			case "color_format":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.theme.color_format = clamp(int(n), 0, 5) }
+			case "compact":
+				if b, bok := parse_bool(val_str); bok { cfg.theme.compact = b }
+			case "semantic_outline":
+				if b, bok := parse_bool(val_str); bok { cfg.theme.semantic_outline = b }
+			}
+		case .Window:
+			switch key {
+			case "width":
+				if n, nok := strconv.parse_i64(val_str); nok && n >= 840 && n <= 16384 {
+					cfg.window.width = i32(n)
+				}
+			case "height":
+				if n, nok := strconv.parse_i64(val_str); nok && n >= 560 && n <= 16384 {
+					cfg.window.height = i32(n)
+				}
+			case "x":
+				if n, nok := strconv.parse_i64(val_str); nok && n >= -32768 && n <= 32768 {
+					cfg.window.x = i32(n)
+					has_win_x = true
+				}
+			case "y":
+				if n, nok := strconv.parse_i64(val_str); nok && n >= -32768 && n <= 32768 {
+					cfg.window.y = i32(n)
+					has_win_y = true
+				}
+			case "maximized":
+				if b, bok := parse_bool(val_str); bok {
+					cfg.window.maximized = b
+				}
+			}
+		case .Share_Group:
+			gi := len(cfg.share_groups) - 1
+			if gi >= 0 {
+				g := &cfg.share_groups[gi]
+				switch key {
+				case "name":
+					_ = assign_string(&g.name, val_str, allocator)
+				case "processes":
+					_ = parse_toml_string_array(val_str, &g.processes, allocator)
+				case "audio_processes":
+					if parse_toml_string_array(val_str, &g.audio_processes, allocator) {
+						has_audio_procs[gi] = true
+					}
+				}
+			}
+		case .Other:
+		}
+	}
+
+	if has_win_x && has_win_y {
+		cfg.window.has_position = true
+	}
+
+	// Preserve legacy League of Legends upgrade: inject RiotClientServices.exe when audio_processes key was absent.
+	if saw_share_groups {
+		for &g, gi in cfg.share_groups {
+			if g.name == "League of Legends" &&
+				len(g.processes) == 2 &&
+				strings.equal_fold(g.processes[0], "League of Legends.exe") &&
+				strings.equal_fold(g.processes[1], "LeagueClientUx.exe") &&
+				!has_audio_procs[gi] &&
+				len(g.audio_processes) == 0 {
+				append(&g.audio_processes, strings.clone("RiotClientServices.exe", allocator))
+				upgraded = true
+			}
+		}
+	}
+
+	return cfg, upgraded, true
+}
+
+@(private)
+write_toml_quoted :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i := 0; i < len(s); i += 1 {
+		switch s[i] {
+		case '"':  strings.write_string(b, `\"`)
+		case '\\': strings.write_string(b, `\\`)
+		case '\n': strings.write_string(b, `\n`)
+		case '\r': strings.write_string(b, `\r`)
+		case '\t': strings.write_string(b, `\t`)
+		case:      strings.write_byte(b, s[i])
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
+@(private)
+write_toml_array :: proc(b: ^strings.Builder, items: []string) {
+	strings.write_byte(b, '[')
+	for item, idx in items {
+		if idx > 0 { strings.write_string(b, ", ") }
+		write_toml_quoted(b, item)
+	}
+	strings.write_byte(b, ']')
+}
+
+serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string {
+	b := strings.builder_make(0, 2048, allocator)
+	if c.language == .Pt_Br {
+		strings.write_string(&b, "language = \"pt-BR\"\n")
+	} else if c.language == .English {
+		strings.write_string(&b, "language = \"en\"\n")
+	}
+	fmt.sbprintf(&b, "logging_enabled = %v\n", c.logging_enabled)
+	fmt.sbprintf(&b, "allow_remote_diagnostics = %v\n", c.allow_remote_diagnostics)
+	fmt.sbprintf(&b, "hide_local_preview = %v\n", c.hide_local_preview)
+	strings.write_string(&b, "username = ")
+	write_toml_quoted(&b, c.username)
+	strings.write_byte(&b, '\n')
+	if len(c.avatar) > 0 {
+		strings.write_string(&b, "avatar = ")
+		write_toml_quoted(&b, c.avatar)
+		strings.write_byte(&b, '\n')
+	}
+	strings.write_string(&b, "signaling_url = ")
+	write_toml_quoted(&b, c.signaling_url)
+	strings.write_byte(&b, '\n')
+	strings.write_string(&b, "room_name = ")
+	write_toml_quoted(&b, c.room_name)
+	strings.write_byte(&b, '\n')
+	fmt.sbprintf(&b, "profile_setup_complete = %v\n", c.profile_setup_complete)
+	fmt.sbprintf(&b, "volume_step_percent = %d\n", c.volume_step_percent)
+	fmt.sbprintf(&b, "process_priority = \"%s\"\n\n", c.process_priority == .Normal ? "normal" : "above_normal")
+
+	strings.write_string(&b, "[stream]\n")
+	codec_str := "avc"
+	switch c.stream.codec {
+	case .Avc:  codec_str = "avc"
+	case .Hevc: codec_str = "hevc"
+	case .Auto: codec_str = "auto"
+	}
+	enc_str := "auto"
+	switch c.stream.encoder {
+	case .Auto:     enc_str = "auto"
+	case .Nvenc:    enc_str = "nvenc"
+	case .Amf:      enc_str = "amf"
+	case .Qsv:      enc_str = "qsv"
+	case .Software: enc_str = "software"
+	}
+	fmt.sbprintf(&b, "codec = \"%s\"\nencoder = \"%s\"\n", codec_str, enc_str)
+	if c.stream.software_encode_threads == 0 {
+		strings.write_string(&b, "software_encode_threads = \"auto\"\n")
+	} else {
+		fmt.sbprintf(&b, "software_encode_threads = %d\n", c.stream.software_encode_threads)
+	}
+	if c.stream.software_decode_threads == 0 {
+		strings.write_string(&b, "software_decode_threads = \"auto\"\n")
+	} else {
+		fmt.sbprintf(&b, "software_decode_threads = %d\n", c.stream.software_decode_threads)
+	}
+	fmt.sbprintf(&b, "bitrate_kbps = %d\nfps = %d\nwidth = %d\nheight = %d\nshow_cursor = %v\nlog_per_frame = %v\npreview_interval_secs = %d\n\n",
+		c.stream.bitrate_kbps, c.stream.fps, c.stream.width, c.stream.height,
+		c.stream.show_cursor, c.stream.log_per_frame, c.stream.preview_interval_secs)
+
+	strings.write_string(&b, "[audio]\n")
+	fmt.sbprintf(&b, "enabled = %v\nbitrate_kbps = %d\nplayback_buffer_ms = %d\n\n",
+		c.audio.enabled, c.audio.bitrate_kbps, c.audio.playback_buffer_ms)
+
+	strings.write_string(&b, "[playback]\n")
+	fmt.sbprintf(&b, "buffer_ms = %d\n\n", c.playback.buffer_ms)
+
+	strings.write_string(&b, "[audio_exclusions]\n")
+	fmt.sbprintf(&b, "enabled = %v\nprocesses = ", c.audio_exclusions.enabled)
+	write_toml_array(&b, c.audio_exclusions.processes[:])
+	strings.write_string(&b, "\n\n")
+
+	strings.write_string(&b, "[theme]\n")
+	t := &c.theme
+	pairs := [?][2]string{
+		{"background", t.background}, {"sidebar", t.sidebar}, {"surface", t.surface},
+		{"hover", t.hover}, {"border", t.border}, {"text", t.text},
+		{"muted", t.muted}, {"accent", t.accent}, {"accent_text", t.accent_text},
+		{"success", t.success}, {"danger", t.danger}, {"video", t.video},
+		{"corner_style", len(t.corner_style) > 0 ? t.corner_style : "round"},
+		{"active_theme", t.active_theme},
+	}
+	for kv in pairs {
+		strings.write_string(&b, kv[0])
+		strings.write_string(&b, " = ")
+		write_toml_quoted(&b, kv[1])
+		strings.write_byte(&b, '\n')
+	}
+	fmt.sbprintf(&b, "contrast = %.2f\ncolor_format = %d\ncompact = %v\nsemantic_outline = %v\n", clamp(t.contrast, 0.30, 1.00), clamp(t.color_format, 0, 5), t.compact, t.semantic_outline)
+
+	strings.write_string(&b, "\n[window]\n")
+	fmt.sbprintf(&b, "width = %d\nheight = %d\nmaximized = %v\n",
+		c.window.width, c.window.height, c.window.maximized)
+	if c.window.has_position {
+		fmt.sbprintf(&b, "x = %d\ny = %d\n", c.window.x, c.window.y)
+	}
+
+	for &g in c.share_groups {
+		strings.write_string(&b, "\n[[share_groups]]\nname = ")
+		write_toml_quoted(&b, g.name)
+		strings.write_string(&b, "\nprocesses = ")
+		write_toml_array(&b, g.processes[:])
+		strings.write_string(&b, "\naudio_processes = ")
+		write_toml_array(&b, g.audio_processes[:])
+		strings.write_byte(&b, '\n')
+	}
+
+	return strings.to_string(b)
+}
+
+load_or_create_config :: proc(path: string, allocator := context.allocator) -> (cfg: App_Config, ok: bool) {
+	bytes, err := os.read_entire_file(path, context.temp_allocator)
+	if err == nil {
+		parsed, upgraded, pok := parse_toml(string(bytes), allocator)
+		if !pok {
+			return {}, false
+		}
+		if upgraded {
+			doc := serialize_toml(&parsed, context.temp_allocator)
+			_ = os.write_entire_file(path, transmute([]u8)doc)
+		}
+		return parsed, true
+	}
+
+	cfg = default_config(allocator)
+	doc := serialize_toml(&cfg, context.temp_allocator)
+	parent := filepath.dir(path)
+	if len(parent) > 0 && parent != "." {
+		_ = os.make_directory_all(parent)
+	}
+	_ = os.write_entire_file(path, transmute([]u8)doc)
+	return cfg, true
+}

@@ -1,0 +1,1253 @@
+package main
+
+import "base:runtime"
+import "core:c"
+import "core:crypto/ed25519"
+import "core:fmt"
+import "core:math"
+import "core:mem"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:thread"
+import win "core:sys/windows"
+import sdl3 "vendor:sdl3"
+import stbi "vendor:stb/image"
+import ui "customui:ui"
+import "app"
+import "config"
+import "media"
+import "net"
+import "ops"
+import "platform"
+
+Active_Dialog :: enum {
+	None,
+	Onboarding,
+	Room,
+	Share,
+	Settings,
+	Crop,
+	Profile_Viewer,
+	Update,
+}
+
+Peer_Audio_Pref :: struct {
+	volume: f32,
+	muted:  bool,
+}
+
+Peer_Texture :: struct {
+	tex:   ui.Texture_Handle,
+	w:     i32,
+	h:     i32,
+	epoch: u64,
+}
+
+Window_Hit_State :: struct {
+	win_w:      f32,
+	win_h:      f32,
+	maximized:  bool,
+	fullscreen: bool,
+	drag_rect:  ui.Rect,
+}
+
+App_State :: struct {
+	running:        bool,
+	smoke_test:     bool,
+	smoke_skip_poll: bool,
+	idle_frames:    int,
+	rtc_ok:         bool,
+	ffmpeg_ok:      bool,
+	tb_maximized:       bool,
+	fullscreen:         bool,
+	last_fullscreen:    bool,
+	local_preview_hidden: bool,
+	local_preview_tex:    media.Video_Texture,
+	local_preview_seq:    u64,
+	normal_win_x:       i32,
+	normal_win_y:       i32,
+	normal_win_w:       i32,
+	normal_win_h:       i32,
+	has_normal_win_pos: bool,
+
+	window:         ^sdl3.Window,
+	host:           ^platform.D3D11_Host,
+	backend:        ^ui.Renderer_Backend,
+	hit_state:      Window_Hit_State,
+	cfg:            config.App_Config,
+	cfg_path:       string,
+	data_dir:       string,
+	exe_dir_path:   string,
+	identity:       config.Identity,
+	session:        net.Session,
+	snap:           net.Session_Snapshot,
+	audio_rt:       app.Audio_Runtime,
+	publisher:      app.Video_Publisher,
+	receiver:       app.Video_Receiver,
+	thumb_worker:   app.Source_Thumbnails,
+	diag_logger:    ops.Diag_Logger,
+	updater:        ops.Updater,
+	fw_status:      ops.Firewall_Status,
+
+	fw_mu:             sync.Mutex,
+	fw_thread:         ^thread.Thread,
+	fw_busy:           bool,
+	fw_applying:       bool,
+	fw_modal_open:     bool,
+	fw_auto_prompt:    bool,
+	fw_has_result:     bool,
+	fw_pending_result: ops.Firewall_Status,
+
+	// Inputs & lists
+	room_input:          ui.Line_Edit_State,
+	name_input:          ui.Line_Edit_State,
+	server_input:        ui.Line_Edit_State,
+	source_search_input: ui.Line_Edit_State,
+	profile_name_input:  ui.Line_Edit_State,
+	avatar_path_input:   ui.Line_Edit_State,
+	excl_tag_input:      ui.Line_Edit_State,
+	group_name_input:    ui.Line_Edit_State,
+	grp_proc_input:      ui.Line_Edit_State,
+	grp_aud_input:       ui.Line_Edit_State,
+
+	member_scroll:       ui.Scroll_Area_State,
+	picker_scroll:       ui.Scroll_Area_State,
+	share_qual_scroll:   ui.Scroll_Area_State,
+	settings_scroll:     ui.Scroll_Area_State,
+
+	// Dialogs, tabs, stream focus, popovers, toasts
+	active_dialog:       Active_Dialog,
+	share_settings_only: bool,
+	picker_tab:          int,
+	settings_tab:        int,
+	selected_source_idx: int,
+	picker_sources:      [dynamic]platform.Capture_Source,
+	source_thumbs:       map[u64]ui.Texture_Handle,
+	focus_peer:          string,
+	notice:              string,
+	detached:            [dynamic]^Detached_Window,
+
+	profile_view_peer:      string,
+	profile_view_name:      string,
+	profile_view_sharing:   bool,
+	profile_history:        config.Profile_History,
+	profile_history_path:   string,
+	peer_nicknames:         map[string]string,
+	nickname_input:         ui.Line_Edit_State,
+	nickname_save_failed:   bool,
+	profile_show_all_names: bool,
+	profile_scroll:         ui.Scroll_Area_State,
+
+	viewers_popover_open: bool,
+	viewers_popover_peer: string,
+	viewers_anchor_key:   ui.Key,
+	peer_audio:          map[string]Peer_Audio_Pref,
+	peer_avatars:        map[string]Peer_Texture,
+	peer_previews:       map[string]Peer_Texture,
+
+	// Settings cached widget state
+	open_select_key:     ui.Key,
+	signaling_revealed:  bool,
+	lang_idx:            int,
+	codec_idx:           int,
+	enc_idx:             int,
+	res_idx:             int,
+	fps_idx:             int,
+	prio_idx:            int,
+	selected_group_idx:  int,
+	bitrate_f:           f32,
+	audio_bitrate_f:     f32,
+	buffer_ms_f:         f32,
+
+	theme_base_hex:      u32,
+	theme_accent_hex:    u32,
+	theme_contrast:      f32,
+	theme_shape_idx:     int,
+	focus_room_input:    bool,
+	theme_name_input:     ui.Line_Edit_State,
+	theme_seed_cp_open:   [2]bool,
+	theme_override_mask:  bit_set[Palette_Slot],
+	theme_override_hex:   [Palette_Slot]u32,
+	theme_swatch_cp_open: [Palette_Slot]bool,
+	theme_group_auto:     [Palette_Group]bool,
+	theme_group_spread:   [Palette_Group]f32,
+	theme_palette_cache:  ui.UI_Palette,
+	theme_color_format:   int,
+	saved_themes:         [dynamic]Saved_Theme_Entry,
+	saved_themes_open:    bool,
+	theme_group_open:     [Palette_Group]bool,
+	theme_dlg_mu:         sync.Mutex,
+	theme_dlg_kind:       int,
+	theme_dlg_path:       [1024]u8,
+	theme_dlg_len:        int,
+	theme_dlg_err:        bool,
+	cmd_pal:              ui.Command_Palette_State,
+
+	avatar_tex:          ui.Texture_Handle,
+	avatar_crop:         ui.Avatar_Crop_State,
+	avatar_uv:           [4]f32,
+	avatar_src_rgba:     []u8,
+	avatar_src_w:        i32,
+	avatar_src_h:        i32,
+	crop_return_dialog:  Active_Dialog,
+	avatar_pick_mu:      sync.Mutex,
+	avatar_pick_path:    string,
+	avatar_pick_pending: bool,
+	avatar_pick_active:  bool,
+	toasts:              ui.Toast_Stack,
+
+	toast_mu:            sync.Mutex,
+	pending_toasts:      [dynamic]string,
+}
+
+window_hit_test_cb :: proc "c" (win: ^sdl3.Window, area: ^sdl3.Point, data: rawptr) -> sdl3.HitTestResult {
+	_ = win
+	if area == nil || data == nil { return .NORMAL }
+	hs := (^Window_Hit_State)(data)
+	x := f32(area.x)
+	y := f32(area.y)
+
+	if !hs.maximized && !hs.fullscreen && hs.win_w > 20 && hs.win_h > 20 {
+		edge: f32 = 6
+		top_edge: f32 = 3
+		left := x < edge
+		right := x >= hs.win_w - edge
+		top := y < top_edge
+		bottom := y >= hs.win_h - edge
+
+		if top && left { return .RESIZE_TOPLEFT }
+		if top && right { return .RESIZE_TOPRIGHT }
+		if bottom && left { return .RESIZE_BOTTOMLEFT }
+		if bottom && right { return .RESIZE_BOTTOMRIGHT }
+		if top { return .RESIZE_TOP }
+		if bottom { return .RESIZE_BOTTOM }
+		if left { return .RESIZE_LEFT }
+		if right { return .RESIZE_RIGHT }
+	}
+
+	dr := hs.drag_rect
+	if !hs.fullscreen && (dr.x1 - dr.x0) > 4 && (dr.y1 - dr.y0) > 4 {
+		if x >= dr.x0 && x <= dr.x1 && y >= dr.y0 && y <= dr.y1 {
+			return .DRAGGABLE
+		}
+	}
+	return .NORMAL
+}
+
+g_avatar_pick_mu:     sync.Mutex
+g_avatar_pick_target: ^App_State
+
+exe_path_for_app :: proc(app_s: ^App_State, allocator := context.temp_allocator) -> (string, bool) {
+	if len(app_s.exe_dir_path) > 0 {
+		p, _ := filepath.join({app_s.exe_dir_path, "P2PShare.exe"}, allocator)
+		return p, true
+	}
+	if base, ok := config.exe_dir(allocator); ok {
+		p, _ := filepath.join({base, "P2PShare.exe"}, allocator)
+		return p, true
+	}
+	return "", false
+}
+
+Firewall_Job :: struct {
+	app_s:    ^App_State,
+	exe_path: string,
+	apply:    bool,
+	hwnd:     win.HWND,
+}
+
+firewall_worker_proc :: proc(data: rawptr) {
+	defer free_all(context.temp_allocator)
+	j := (^Firewall_Job)(data)
+	st := j.apply ? ops.apply_and_check_firewall(j.exe_path, j.hwnd) : ops.query_firewall_status(j.exe_path, false)
+	sync.mutex_lock(&j.app_s.fw_mu)
+	ops.destroy_firewall_status(&j.app_s.fw_pending_result)
+	j.app_s.fw_pending_result = st
+	j.app_s.fw_has_result = true
+	sync.mutex_unlock(&j.app_s.fw_mu)
+	delete(j.exe_path)
+	free(j)
+}
+
+start_firewall_worker :: proc(app_s: ^App_State, apply: bool, auto_prompt: bool) {
+	if app_s.smoke_test { return }
+	sync.mutex_lock(&app_s.fw_mu)
+	if app_s.fw_busy {
+		sync.mutex_unlock(&app_s.fw_mu)
+		return
+	}
+	old_t := app_s.fw_thread
+	app_s.fw_thread = nil
+	sync.mutex_unlock(&app_s.fw_mu)
+
+	if old_t != nil {
+		thread.join(old_t)
+		thread.destroy(old_t)
+	}
+
+	exe, ok := exe_path_for_app(app_s, context.temp_allocator)
+	if !ok || len(exe) == 0 { return }
+
+	hwnd: win.HWND = nil
+	if app_s.window != nil {
+		hwnd = win.HWND(sdl3.GetPointerProperty(sdl3.GetWindowProperties(app_s.window), sdl3.PROP_WINDOW_WIN32_HWND_POINTER, nil))
+	}
+
+	job := new(Firewall_Job)
+	job^ = Firewall_Job{
+		app_s    = app_s,
+		exe_path = strings.clone(exe),
+		apply    = apply,
+		hwnd     = hwnd,
+	}
+
+	sync.mutex_lock(&app_s.fw_mu)
+	app_s.fw_busy = true
+	app_s.fw_applying = apply
+	if auto_prompt { app_s.fw_auto_prompt = true }
+	sync.mutex_unlock(&app_s.fw_mu)
+
+	app_s.fw_thread = thread.create_and_start_with_data(job, firewall_worker_proc)
+	if app_s.fw_thread == nil {
+		sync.mutex_lock(&app_s.fw_mu)
+		app_s.fw_busy = false
+		app_s.fw_applying = false
+		app_s.fw_auto_prompt = false
+		sync.mutex_unlock(&app_s.fw_mu)
+		delete(job.exe_path)
+		free(job)
+	}
+}
+
+start_firewall_check :: proc(app_s: ^App_State, auto_prompt: bool) {
+	start_firewall_worker(app_s, false, auto_prompt)
+}
+
+start_firewall_apply :: proc(app_s: ^App_State) {
+	start_firewall_worker(app_s, true, false)
+}
+
+poll_app_state :: proc(app_s: ^App_State) {
+	pick_path := ""
+	pick_ready := false
+	sync.mutex_lock(&app_s.avatar_pick_mu)
+	if app_s.avatar_pick_pending {
+		pick_path = app_s.avatar_pick_path
+		app_s.avatar_pick_path = ""
+		app_s.avatar_pick_pending = false
+		pick_ready = true
+	}
+	sync.mutex_unlock(&app_s.avatar_pick_mu)
+	if pick_ready {
+		defer delete(pick_path)
+		if len(pick_path) > 0 {
+			load_avatar_file(app_s, pick_path, true)
+		}
+	}
+
+	fw_done := false
+	fw_res: ops.Firewall_Status
+	was_applying := false
+	was_auto := false
+	sync.mutex_lock(&app_s.fw_mu)
+	if app_s.fw_has_result {
+		fw_res = app_s.fw_pending_result
+		app_s.fw_pending_result = {}
+		app_s.fw_has_result = false
+		app_s.fw_busy = false
+		was_applying = app_s.fw_applying
+		app_s.fw_applying = false
+		was_auto = app_s.fw_auto_prompt
+		app_s.fw_auto_prompt = false
+		fw_done = true
+	}
+	sync.mutex_unlock(&app_s.fw_mu)
+	if fw_done {
+		ops.destroy_firewall_status(&app_s.fw_status)
+		app_s.fw_status = fw_res
+		if was_auto && !app_s.fw_status.configured {
+			if !strings.contains(app_s.fw_status.err, "Access is denied") &&
+			   !strings.contains(app_s.fw_status.err, "Acesso negado") {
+				app_s.fw_modal_open = true
+			}
+		}
+		if was_applying && app_s.fw_status.configured {
+			app_s.fw_modal_open = false
+			ui.toast_push(&app_s.toasts, "Firewall", config.tr(app_s.cfg.language, .Firewall_Ok), .Success)
+		}
+	}
+
+	if app_s.smoke_skip_poll { return }
+	net.destroy_session_snapshot(&app_s.snap)
+	app_s.snap = net.session_poll_snapshot(&app_s.session)
+	if !app_s.smoke_test && app_s.snap.in_room {
+		for member in app_s.snap.members {
+			obs_name := member.name
+			if member.id == app_s.snap.local_id && len(strings.trim_space(app_s.cfg.username)) > 0 {
+				obs_name = app_s.cfg.username
+			}
+			_ = config.profile_history_observe(&app_s.profile_history, member.id, obs_name)
+		}
+		if app_s.profile_history.dirty && len(app_s.profile_history_path) > 0 {
+			_ = config.profile_history_save(&app_s.profile_history, app_s.profile_history_path)
+		}
+	}
+	if app_s.ffmpeg_ok {
+		app.video_receiver_tick(&app_s.receiver, &app_s.session, app_s.host, app_s.backend, &app_s.snap, int(app_s.cfg.stream.software_decode_threads))
+	}
+	app.video_publisher_sync_preview(&app_s.publisher, &app_s.local_preview_tex, &app_s.local_preview_seq, app_s.host, app_s.backend)
+	sync_peer_media_textures(app_s)
+	if app_s.active_dialog == .Share && app_s.backend != nil {
+		for i := 0; i < 4; i += 1 {
+			tr, tok := app.thumbnails_poll(&app_s.thumb_worker, context.temp_allocator)
+			if !tok { break }
+			if old_tex, exists := app_s.source_thumbs[tr.source_id]; exists && old_tex != ui.TEXTURE_INVALID {
+				ui.d3d11_destroy_texture(app_s.backend, old_tex)
+			}
+			app_s.source_thumbs[tr.source_id] = ui.d3d11_create_rgba_texture(app_s.backend, i32(tr.width), i32(tr.height), tr.rgba)
+			app.destroy_thumb_result(&tr, context.temp_allocator)
+		}
+	} else if len(app_s.source_thumbs) > 0 {
+		clear_source_thumbs(app_s)
+	}
+
+	sync.mutex_lock(&app_s.toast_mu)
+	for msg in app_s.pending_toasts {
+		ui.toast_push(&app_s.toasts, config.tr(app_s.cfg.language, .Tab_Diagnostics), msg, .Success)
+		delete(msg)
+	}
+	clear(&app_s.pending_toasts)
+	sync.mutex_unlock(&app_s.toast_mu)
+
+	for {
+		req, ok := net.session_pop_diagnostics_request(&app_s.session, context.temp_allocator)
+		if !ok { break }
+		if !app_s.cfg.allow_remote_diagnostics || app_s.smoke_test {
+			net.destroy_diagnostics_request(&req, context.temp_allocator)
+			continue
+		}
+		Remote_Diag_Job :: struct {
+			data_dir:     string,
+			upload_url:   string,
+			upload_token: string,
+			count:        int,
+			peer_name:    string,
+		}
+		job := new(Remote_Diag_Job)
+		job^ = Remote_Diag_Job{
+			data_dir     = strings.clone(app_s.data_dir),
+			upload_url   = strings.clone(req.upload_url),
+			upload_token = strings.clone(req.upload_token),
+			count        = req.count,
+			peer_name    = strings.clone(app_s.cfg.username),
+		}
+		net.destroy_diagnostics_request(&req, context.temp_allocator)
+
+		t := thread.create_and_start_with_data(job, proc(data: rawptr) {
+			defer free_all(context.temp_allocator)
+			j := (^Remote_Diag_Job)(data)
+			_, _ = ops.upload_remote_diagnostics(j.data_dir, j.upload_url, j.upload_token, j.count, j.peer_name)
+			delete(j.data_dir)
+			delete(j.upload_url)
+			delete(j.upload_token)
+			delete(j.peer_name)
+			free(j)
+		})
+		if t != nil { thread.destroy(t) }
+	}
+}
+
+initials_for :: proc(name: string) -> string {
+	s := strings.trim_space(name)
+	if len(s) == 0 { return "?" }
+	return strings.to_upper(s[:1], context.temp_allocator)
+}
+
+resolve_initial_window_geometry :: proc(wcfg: config.Window_Config) -> (w, h, x, y: i32, has_pos: bool, maximized: bool) {
+	w = max(wcfg.width, 840)
+	h = max(wcfg.height, 560)
+	x = wcfg.x
+	y = wcfg.y
+	has_pos = wcfg.has_position
+	maximized = wcfg.maximized
+
+	if has_pos {
+		disp_count: c.int
+		displays := sdl3.GetDisplays(&disp_count)
+		matched := false
+		if displays != nil {
+			defer sdl3.free(displays)
+			for i in 0..<int(disp_count) {
+				bounds: sdl3.Rect
+				if !sdl3.GetDisplayUsableBounds(displays[i], &bounds) { continue }
+				bw := i32(bounds.w)
+				bh := i32(bounds.h)
+				bx := i32(bounds.x)
+				by := i32(bounds.y)
+				if bw <= 0 || bh <= 0 { continue }
+				ov_w := min(x + w, bx + bw) - max(x, bx)
+				ov_h := min(y + h, by + bh) - max(y, by)
+				if ov_w >= 120 && ov_h >= 80 && y >= by - 8 && y < by + bh - 48 {
+					w = clamp(w, min(i32(840), bw), bw)
+					h = clamp(h, min(i32(560), bh), bh)
+					if bw >= 840 { w = max(w, 840) }
+					if bh >= 560 { h = max(h, 560) }
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			has_pos = false
+		}
+	}
+
+	if !has_pos {
+		prim := sdl3.GetPrimaryDisplay()
+		bounds: sdl3.Rect
+		if prim != 0 && sdl3.GetDisplayUsableBounds(prim, &bounds) && bounds.w > 0 && bounds.h > 0 {
+			bw := i32(bounds.w)
+			bh := i32(bounds.h)
+			w = clamp(w, min(i32(840), bw), bw)
+			h = clamp(h, min(i32(560), bh), bh)
+			if bw >= 840 { w = max(w, 840) }
+			if bh >= 560 { h = max(h, 560) }
+		}
+	}
+	return w, h, x, y, has_pos, maximized
+}
+
+record_normal_window_bounds :: proc(app_s: ^App_State) {
+	if app_s.smoke_test || app_s.window == nil || app_s.fullscreen { return }
+	flags := sdl3.GetWindowFlags(app_s.window)
+	if .MAXIMIZED in flags || .MINIMIZED in flags || .FULLSCREEN in flags { return }
+	wx, wy, ww, wh: c.int
+	if !sdl3.GetWindowPosition(app_s.window, &wx, &wy) { return }
+	if !sdl3.GetWindowSize(app_s.window, &ww, &wh) { return }
+	if ww >= 840 && wh >= 560 {
+		app_s.normal_win_x = i32(wx)
+		app_s.normal_win_y = i32(wy)
+		app_s.normal_win_w = i32(ww)
+		app_s.normal_win_h = i32(wh)
+		app_s.has_normal_win_pos = true
+	}
+}
+
+sync_window_config_from_state :: proc(app_s: ^App_State) {
+	if app_s.smoke_test { return }
+	record_normal_window_bounds(app_s)
+	if app_s.window != nil {
+		flags := sdl3.GetWindowFlags(app_s.window)
+		if !(.MINIMIZED in flags) {
+			app_s.tb_maximized = (.MAXIMIZED in flags)
+		}
+	}
+	app_s.cfg.window.maximized = app_s.tb_maximized
+	if app_s.normal_win_w >= 840 && app_s.normal_win_h >= 560 {
+		app_s.cfg.window.width = app_s.normal_win_w
+		app_s.cfg.window.height = app_s.normal_win_h
+	}
+	if app_s.has_normal_win_pos {
+		app_s.cfg.window.x = app_s.normal_win_x
+		app_s.cfg.window.y = app_s.normal_win_y
+		app_s.cfg.window.has_position = true
+	}
+}
+
+sync_main_fullscreen :: proc(app_s: ^App_State, ctx: ^ui.Context, backend: ^ui.Renderer_Backend, window: ^sdl3.Window) {
+	if app_s.smoke_test || window == nil { return }
+	if app_s.fullscreen != app_s.last_fullscreen {
+		app_s.last_fullscreen = app_s.fullscreen
+		_ = sdl3.SetWindowFullscreen(window, app_s.fullscreen)
+		_ = sdl3.SyncWindow(window)
+		flags := sdl3.GetWindowFlags(window)
+		if !(.MINIMIZED in flags) && !app_s.fullscreen {
+			app_s.tb_maximized = (.MAXIMIZED in flags)
+		}
+		ui.update_window_metrics(ctx, window)
+		pw, ph: i32
+		if sdl3.GetWindowSizeInPixels(window, &pw, &ph) && pw > 0 && ph > 0 {
+			ui.d3d11_resize(backend, pw, ph)
+		}
+	}
+}
+
+handle_title_bar_action :: proc(app_s: ^App_State, act: ui.Title_Bar_Action) {
+	if app_s.window == nil { return }
+	#partial switch act {
+	case .Minimize:
+		_ = sdl3.MinimizeWindow(app_s.window)
+	case .Toggle_Maximize:
+		if app_s.tb_maximized {
+			_ = sdl3.RestoreWindow(app_s.window)
+			app_s.tb_maximized = false
+		} else {
+			record_normal_window_bounds(app_s)
+			_ = sdl3.MaximizeWindow(app_s.window)
+			app_s.tb_maximized = true
+		}
+	case .Close:
+		app_s.running = false
+	}
+}
+
+render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
+	defer free_all(context.temp_allocator)
+
+	if !app_s.smoke_test && app_s.window != nil {
+		ui.update_window_metrics(ctx, app_s.window)
+	}
+	poll_app_state(app_s)
+	process_pending_theme_dialog(app_s, ctx)
+	ui.begin_frame(ctx, ctx.window_w, ctx.window_h, dt, now_s)
+	if app_s.cfg.theme.compact {
+		cm := ui.metrics(ctx)
+		cm.row_h = max(cm.row_h - math.round(6 * cm.scale), math.round(32 * cm.scale))
+		cm.pad_y = max(cm.pad_y - math.round(2 * cm.scale), math.round(4 * cm.scale))
+		ui.push_metrics(ctx, cm)
+	}
+	defer if app_s.cfg.theme.compact { ui.pop_metrics(ctx) }
+
+	if app_s.fullscreen {
+		render_fullscreen_view(app_s, ctx)
+	} else {
+		render_main_shell(app_s, ctx)
+		tb_act := ui.title_bar(ctx, "##p2pshare_title_bar", "P2PShare", ui.TEXTURE_INVALID, app_s.tb_maximized, true, false)
+		handle_title_bar_action(app_s, tb_act)
+	}
+
+	switch app_s.active_dialog {
+	case .None:
+	case .Onboarding:     render_onboarding_dialog(app_s, ctx)
+	case .Room:           render_room_dialog(app_s, ctx)
+	case .Share:          render_share_dialog(app_s, ctx)
+	case .Settings:       render_settings_dialog(app_s, ctx)
+	case .Crop:           render_crop_dialog(app_s, ctx)
+	case .Profile_Viewer: render_profile_viewer_dialog(app_s, ctx)
+	case .Update:         render_update_dialog(app_s, ctx)
+	}
+	if app_s.active_dialog == .None && app_s.fw_modal_open {
+		render_firewall_dialog(app_s, ctx)
+	}
+	render_command_palette(app_s, ctx)
+	ui.toast_stack(ctx, &app_s.toasts)
+
+	app_s.hit_state = Window_Hit_State{
+		win_w      = ctx.window_w,
+		win_h      = ctx.window_h,
+		maximized  = app_s.tb_maximized,
+		fullscreen = app_s.fullscreen,
+		drag_rect  = !app_s.fullscreen ? ui.title_bar_drag_rect(ctx) : ui.Rect{},
+	}
+
+	ui.end_frame_and_render(ctx, !app_s.smoke_test)
+}
+
+run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
+	max_errors := 0
+	step := 0
+	pump :: proc(app_s: ^App_State, ctx: ^ui.Context, max_errors: ^int, step: ^int) {
+		render_frame(app_s, ctx, 0.016, f64(step^) * 0.016)
+		step^ += 1
+		if ctx.clay_error_count != nil && ctx.clay_error_count^ > max_errors^ {
+			max_errors^ = ctx.clay_error_count^
+		}
+	}
+
+	// 1. Offline hero shell
+	pump(app_s, ctx, &max_errors, &step)
+	pump(app_s, ctx, &max_errors, &step)
+
+	// 2. Room dialog
+	app_s.active_dialog = .Room
+	pump(app_s, ctx, &max_errors, &step)
+
+	// 3. Two-column Share/Quality dialog across tabs (Applications, Displays, Share groups)
+	app_s.active_dialog = .Share
+	for tab := 0; tab < 3; tab += 1 {
+		app_s.picker_tab = tab
+		pump(app_s, ctx, &max_errors, &step)
+	}
+
+	// 4. Settings dialog across all 4 vertical sidebar tabs (Profile, Appearance, Share groups, Diagnostics)
+	app_s.active_dialog = .Settings
+	for tab := 0; tab < 4; tab += 1 {
+		app_s.settings_tab = tab
+		pump(app_s, ctx, &max_errors, &step)
+	}
+
+	// 5. Joined room grid -> focus view -> immersive fullscreen
+	app_s.smoke_skip_poll = true
+	app_s.snap.in_room = true
+	append(&app_s.snap.members,
+		net.Member_Snapshot{id = app_s.snap.local_id, name = "You", sharing = false, connected = true},
+		net.Member_Snapshot{id = "peer_a", name = "Gabriel", sharing = true, width = 1920, height = 1080, codec = "avc", connected = true, watching = false},
+		net.Member_Snapshot{id = "peer_b", name = "Chovy", sharing = true, width = 2560, height = 1440, codec = "hevc", connected = true, watching = true},
+	)
+	pump(app_s, ctx, &max_errors, &step) // Grid view (2 streams)
+	app_s.focus_peer = strings.clone("peer_b")
+	pump(app_s, ctx, &max_errors, &step) // Focus view + bottom strip
+	app_s.fullscreen = true
+	pump(app_s, ctx, &max_errors, &step) // Immersive fullscreen
+	app_s.fullscreen = false
+	delete(app_s.focus_peer)
+	app_s.focus_peer = ""
+	clear(&app_s.snap.members)
+	app_s.snap.in_room = false
+	app_s.smoke_skip_poll = false
+
+	// 6. Crop dialog (avatar_upload), Onboarding, Profile Viewer, Firewall & Update dialogs
+	app_s.active_dialog = .Crop
+	pump(app_s, ctx, &max_errors, &step)
+	app_s.active_dialog = .Onboarding
+	pump(app_s, ctx, &max_errors, &step)
+	sample_peer := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	_ = config.profile_history_observe(&app_s.profile_history, sample_peer, "OldNick1")
+	_ = config.profile_history_observe(&app_s.profile_history, sample_peer, "OldNick2")
+	_ = config.profile_history_observe(&app_s.profile_history, sample_peer, "OldNick3")
+	_ = config.profile_history_observe(&app_s.profile_history, sample_peer, "OldNick4")
+	_ = config.profile_history_observe(&app_s.profile_history, sample_peer, "Gabriel")
+	open_profile_viewer(app_s, sample_peer, "Gabriel", true)
+	pump(app_s, ctx, &max_errors, &step)
+	app_s.profile_show_all_names = true
+	pump(app_s, ctx, &max_errors, &step)
+	app_s.profile_show_all_names = false
+	app_s.active_dialog = .Update
+	pump(app_s, ctx, &max_errors, &step)
+	app_s.active_dialog = .None
+	app_s.fw_modal_open = true
+	pump(app_s, ctx, &max_errors, &step)
+	app_s.fw_modal_open = false
+	ui.command_palette_open(&app_s.cmd_pal)
+	pump(app_s, ctx, &max_errors, &step)
+	app_s.cmd_pal.open = false
+
+	glyphs := ctx.font != nil ? ctx.font.glyph_count : 0
+	missing := ctx.font != nil ? ctx.font.missing_glyph_count : 999
+
+	fmt.printf("SMOKE_TEST_OK rtc_ok=%v clay_errors=%d glyphs=%d missing_glyphs=%d widgets=%d\n",
+		app_s.rtc_ok, max_errors, glyphs, missing, ctx.last_cmd_count)
+
+	return app_s.rtc_ok && max_errors == 0 && glyphs > 0 && missing == 0
+}
+
+run_app :: proc(smoke: bool) -> bool {
+	if !sdl3.Init({.VIDEO, .EVENTS}) {
+		fmt.eprintln("SDL3 Init failed:", sdl3.GetError())
+		return false
+	}
+	defer sdl3.Quit()
+
+	base, base_ok := config.exe_dir(context.temp_allocator)
+	init_cfg: config.App_Config
+	init_exe_dir: string
+	init_data_dir: string
+	init_cfg_path: string
+	init_identity: config.Identity
+	pre_owned := true
+	defer if pre_owned {
+		delete(init_exe_dir)
+		delete(init_data_dir)
+		delete(init_cfg_path)
+		config.identity_destroy(&init_identity)
+		config.destroy_config(&init_cfg)
+	}
+
+	if smoke {
+		init_cfg = config.default_config()
+		tmp_d, _ := os.temp_dir(context.temp_allocator)
+		init_data_dir, _ = filepath.join({tmp_d, "p2pshare_smoke_data"})
+		_ = ed25519.private_key_generate(&init_identity.priv_key)
+		ed25519.private_key_public_bytes(&init_identity.priv_key, init_identity.pub_bytes[:])
+		init_identity.peer_id = config.hex_encode(init_identity.pub_bytes[:])
+	} else if base_ok {
+		init_exe_dir = strings.clone(base)
+		init_data_dir = config.data_dir_for_base(base)
+		init_cfg_path = config.config_path_for_base(base)
+		cfg, cok := config.load_or_create_config(init_cfg_path)
+		init_cfg = cok ? cfg : config.default_config()
+		id_path := config.identity_path_for_base(base, context.temp_allocator)
+		id, iok := config.load_or_create_identity(id_path)
+		if iok {
+			init_identity = id
+		} else {
+			_ = ed25519.private_key_generate(&init_identity.priv_key)
+			ed25519.private_key_public_bytes(&init_identity.priv_key, init_identity.pub_bytes[:])
+			init_identity.peer_id = config.hex_encode(init_identity.pub_bytes[:])
+		}
+	} else {
+		init_cfg = config.default_config()
+		init_data_dir = strings.clone("data")
+	}
+
+	init_w, init_h, init_x, init_y: i32 = 1200, 760, 0, 0
+	init_has_pos, init_max := false, false
+	if !smoke {
+		init_w, init_h, init_x, init_y, init_has_pos, init_max = resolve_initial_window_geometry(init_cfg.window)
+	}
+
+	win_flags := sdl3.WINDOW_BORDERLESS | sdl3.WINDOW_RESIZABLE | sdl3.WINDOW_HIGH_PIXEL_DENSITY | sdl3.WINDOW_HIDDEN
+	window := sdl3.CreateWindow("P2PShare", c.int(init_w), c.int(init_h), win_flags)
+	if window == nil {
+		fmt.eprintln("SDL3 CreateWindow failed:", sdl3.GetError())
+		return false
+	}
+	defer sdl3.DestroyWindow(window)
+	sdl3.SetWindowMinimumSize(window, 840, 560)
+	_ = sdl3.StartTextInput(window)
+
+	if !smoke {
+		if init_has_pos {
+			_ = sdl3.SetWindowPosition(window, c.int(init_x), c.int(init_y))
+		}
+		if init_max {
+			_ = sdl3.MaximizeWindow(window)
+		}
+		_ = sdl3.ShowWindow(window)
+		_ = sdl3.SyncWindow(window)
+		if init_max && !(.MAXIMIZED in sdl3.GetWindowFlags(window)) {
+			_ = sdl3.MaximizeWindow(window)
+			_ = sdl3.SyncWindow(window)
+		}
+	}
+
+	host, host_ok := platform.d3d11_host_init(window)
+	if !host_ok {
+		fmt.eprintln("Failed to initialize shared D3D11 device")
+		return false
+	}
+	defer platform.d3d11_host_destroy(&host)
+
+	backend, backend_ok := ui.d3d11_init_with_device(host.device, host.ctx, host.swapchain, host.width, host.height)
+	if !backend_ok {
+		fmt.eprintln("Failed to initialize CustomUI D3D11 backend")
+		return false
+	}
+	defer ui.backend_destroy(&backend)
+
+	ctx, ctx_ok := ui.init(&backend, ui.THEME_CUI_DARK, "assets", 2048)
+	if !ctx_ok {
+		fmt.eprintln("Failed to initialize CustomUI context")
+		return false
+	}
+	defer ui.destroy(&ctx)
+
+	ui.update_window_metrics(&ctx, window)
+
+	ffmpeg_ok := false
+	if base_ok {
+		_, ffmpeg_ok = media.ffmpeg_init_from_base(base)
+	} else {
+		_, ffmpeg_ok = media.ffmpeg_init_from_base(".")
+	}
+
+	rtc_ok := net.rtc_runtime_init()
+	defer if rtc_ok { net.rtc_runtime_shutdown() }
+
+	app_s := App_State{
+		running             = true,
+		smoke_test          = smoke,
+		rtc_ok              = rtc_ok,
+		ffmpeg_ok           = ffmpeg_ok,
+		tb_maximized        = !smoke && (.MAXIMIZED in sdl3.GetWindowFlags(window)),
+		normal_win_x        = init_x,
+		normal_win_y        = init_y,
+		normal_win_w        = init_w,
+		normal_win_h        = init_h,
+		has_normal_win_pos  = init_has_pos,
+		window              = window,
+		host                = &host,
+		backend             = &backend,
+		cfg                 = init_cfg,
+		cfg_path            = init_cfg_path,
+		data_dir            = init_data_dir,
+		exe_dir_path        = init_exe_dir,
+		identity            = init_identity,
+		selected_source_idx = -1,
+		source_thumbs       = make(map[u64]ui.Texture_Handle, 32),
+		avatar_tex          = ui.TEXTURE_INVALID,
+		avatar_crop         = {zoom = 1.0, offset = {0.5, 0.5}},
+		avatar_uv           = {0, 0, 1, 1},
+		theme_base_hex      = ui.THEME_CUI_DARK.base_hex,
+		theme_accent_hex    = ui.THEME_CUI_DARK.accent_hex,
+		theme_contrast      = ui.THEME_CUI_DARK.contrast,
+		peer_audio          = make(map[string]Peer_Audio_Pref, 16),
+		peer_avatars        = make(map[string]Peer_Texture, 16),
+		peer_previews       = make(map[string]Peer_Texture, 16),
+		peer_nicknames      = make(map[string]string, 16),
+	}
+	pre_owned = false
+
+	if !smoke {
+		_ = sdl3.SetWindowHitTest(window, window_hit_test_cb, &app_s.hit_state)
+		if !app_s.tb_maximized {
+			record_normal_window_bounds(&app_s)
+		}
+	}
+
+	defer {
+		sync.mutex_lock(&g_avatar_pick_mu)
+		g_avatar_pick_target = nil
+		sync.mutex_unlock(&g_avatar_pick_mu)
+		sync.mutex_lock(&g_theme_dlg_mu)
+		g_theme_dlg_target = nil
+		sync.mutex_unlock(&g_theme_dlg_mu)
+		if app_s.fw_thread != nil {
+			thread.join(app_s.fw_thread)
+			thread.destroy(app_s.fw_thread)
+			app_s.fw_thread = nil
+		}
+		ops.destroy_firewall_status(&app_s.fw_pending_result)
+		close_all_detached_windows(&app_s)
+		clear_source_thumbs(&app_s)
+		delete(app_s.source_thumbs)
+		app.thumbnails_destroy(&app_s.thumb_worker)
+		app.video_publisher_destroy(&app_s.publisher)
+		app.audio_runtime_destroy(&app_s.audio_rt)
+		app.video_receiver_destroy(&app_s.receiver, &backend)
+		media.video_texture_destroy(&app_s.local_preview_tex, &backend)
+		if app_s.avatar_tex != ui.TEXTURE_INVALID {
+			ui.d3d11_destroy_texture(&backend, app_s.avatar_tex)
+		}
+		delete(app_s.avatar_src_rgba)
+		delete(app_s.avatar_pick_path)
+		delete(app_s.exe_dir_path)
+		ops.updater_destroy(&app_s.updater)
+		ops.diag_logger_destroy(&app_s.diag_logger)
+		ops.destroy_firewall_status(&app_s.fw_status)
+		platform.destroy_sources(&app_s.picker_sources)
+		net.destroy_session_snapshot(&app_s.snap)
+		net.session_destroy(&app_s.session)
+		config.identity_destroy(&app_s.identity)
+		config.destroy_config(&app_s.cfg)
+		delete(app_s.cfg_path)
+		delete(app_s.data_dir)
+		delete(app_s.focus_peer)
+		delete(app_s.notice)
+		delete(app_s.profile_view_peer)
+		delete(app_s.profile_view_name)
+		config.profile_history_destroy(&app_s.profile_history)
+		delete(app_s.profile_history_path)
+		for k, v in app_s.peer_nicknames {
+			delete(k)
+			delete(v)
+		}
+		delete(app_s.peer_nicknames)
+		delete(app_s.viewers_popover_peer)
+		for k, _ in app_s.peer_audio { delete(k) }
+		delete(app_s.peer_audio)
+		destroy_saved_themes(&app_s)
+		delete(app_s.saved_themes)
+		destroy_peer_texture_map(app_s.backend, &app_s.peer_avatars)
+		destroy_peer_texture_map(app_s.backend, &app_s.peer_previews)
+		sync.mutex_lock(&app_s.toast_mu)
+		for m in app_s.pending_toasts { delete(m) }
+		delete(app_s.pending_toasts)
+		sync.mutex_unlock(&app_s.toast_mu)
+	}
+
+	ops.diag_logger_init(&app_s.diag_logger, app_s.data_dir, app_s.cfg.logging_enabled && !smoke)
+	ops.updater_init(&app_s.updater, app_s.data_dir)
+	net.session_init(&app_s.session, &app_s.identity.priv_key, app_s.identity.peer_id, app_s.cfg.username, app_s.cfg.signaling_url)
+	net.session_set_app_version(&app_s.session, fmt.tprintf("v%s-odin", ops.APP_VERSION))
+	net.session_set_wake(&app_s.session, proc(ud: rawptr) {
+		ev := sdl3.Event{type = .USER}
+		_ = sdl3.PushEvent(&ev)
+	}, nil)
+	net.session_set_logger(&app_s.session, proc(ud: rawptr, ev, detail: string) {
+		if ud == nil { return }
+		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)
+	}, &app_s.diag_logger)
+	if !smoke {
+		gpus := media.enumerate_gpus(context.temp_allocator)
+		for g in gpus {
+			ops.diag_log_event(&app_s.diag_logger, "hardware_adapter", fmt.tprintf("adapter=%d vendor=0x%04X device=0x%04X luid=%d driver=%d name=%s", g.index, g.vendor, g.device, g.luid, g.driver, g.name))
+		}
+	}
+	app.audio_runtime_init(&app_s.audio_rt, &app_s.session, app_s.cfg.playback.buffer_ms)
+	app.video_publisher_init(&app_s.publisher, &host, &app_s.session, &app_s.audio_rt)
+	app.video_publisher_set_logger(&app_s.publisher, proc(ud: rawptr, ev, detail: string) {
+		if ud == nil { return }
+		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)
+	}, &app_s.diag_logger)
+	app.video_receiver_init(&app_s.receiver)
+	app_s.local_preview_hidden = app_s.cfg.hide_local_preview
+	app.video_publisher_set_preview_enabled(&app_s.publisher, !app_s.local_preview_hidden)
+	app.thumbnails_init(&app_s.thumb_worker, &host)
+
+	sync_ui_from_config(&app_s)
+	init_themes_on_startup(&app_s, &ctx)
+	ui.set_shape(&ctx, current_shape_preset(&app_s))
+	ui.line_edit_set(&app_s.room_input, app_s.cfg.room_name)
+	ui.line_edit_set(&app_s.name_input, app_s.cfg.username)
+	ui.line_edit_set(&app_s.server_input, app_s.cfg.signaling_url)
+
+	if smoke {
+		return run_smoke_test(&app_s, &ctx)
+	}
+
+	app_s.profile_history_path = config.profile_history_path_for_data(app_s.data_dir)
+	app_s.profile_history = config.profile_history_load(app_s.profile_history_path)
+	config.load_all_nicknames(app_s.data_dir, &app_s.peer_nicknames)
+	if len(strings.trim_space(app_s.cfg.username)) > 0 {
+		if config.profile_history_observe(&app_s.profile_history, app_s.identity.peer_id, app_s.cfg.username) {
+			_ = config.profile_history_save(&app_s.profile_history, app_s.profile_history_path)
+		}
+	}
+
+	sync.mutex_lock(&g_avatar_pick_mu)
+	g_avatar_pick_target = &app_s
+	sync.mutex_unlock(&g_avatar_pick_mu)
+	sync.mutex_lock(&g_theme_dlg_mu)
+	g_theme_dlg_target = &app_s
+	sync.mutex_unlock(&g_theme_dlg_mu)
+
+	if len(strings.trim_space(app_s.cfg.avatar)) > 0 {
+		av_path := strings.trim_space(app_s.cfg.avatar)
+		resolved := av_path
+		if !filepath.is_abs(av_path) && len(app_s.exe_dir_path) > 0 {
+			resolved, _ = filepath.join({app_s.exe_dir_path, av_path}, context.temp_allocator)
+		}
+		load_avatar_file(&app_s, resolved, false)
+	}
+
+	if !app_s.cfg.profile_setup_complete || len(strings.trim_space(app_s.cfg.username)) == 0 || len(strings.trim_space(app_s.cfg.signaling_url)) == 0 {
+		app_s.crop_return_dialog = .Onboarding
+		app_s.active_dialog = .Onboarding
+	}
+
+	start_firewall_check(&app_s, true)
+
+	cur_arrow := sdl3.CreateSystemCursor(.DEFAULT)
+	cur_hand  := sdl3.CreateSystemCursor(.POINTER)
+	cur_ibeam := sdl3.CreateSystemCursor(.TEXT)
+	cur_ew    := sdl3.CreateSystemCursor(.EW_RESIZE)
+	cur_ns    := sdl3.CreateSystemCursor(.NS_RESIZE)
+	defer {
+		if cur_arrow != nil { sdl3.DestroyCursor(cur_arrow) }
+		if cur_hand  != nil { sdl3.DestroyCursor(cur_hand) }
+		if cur_ibeam != nil { sdl3.DestroyCursor(cur_ibeam) }
+		if cur_ew    != nil { sdl3.DestroyCursor(cur_ew) }
+		if cur_ns    != nil { sdl3.DestroyCursor(cur_ns) }
+	}
+	last_cursor_mode := -1
+
+	ops.diag_log_event(&app_s.diag_logger, "app_start", fmt.tprintf("v%s", ops.APP_VERSION))
+	ops.updater_check_async(&app_s.updater, true)
+
+	freq := f64(sdl3.GetPerformanceFrequency())
+	prev_ticks := sdl3.GetPerformanceCounter()
+	main_wid := sdl3.GetWindowID(window)
+
+	sync_borderless_top_hover :: proc(app_s: ^App_State, ctx: ^ui.Context, win: ^sdl3.Window) -> bool {
+		if app_s.fullscreen || win == nil { return false }
+		if .MINIMIZED in sdl3.GetWindowFlags(win) { return false }
+		gx, gy: f32
+		_ = sdl3.GetGlobalMouseState(&gx, &gy)
+		wx, wy: c.int
+		if !sdl3.GetWindowPosition(win, &wx, &wy) { return false }
+		density := ctx.input.pixel_density > 0.1 ? ctx.input.pixel_density : 1.0
+		lx := (gx - f32(wx)) * density
+		ly := (gy - f32(wy)) * density
+		in_top := lx >= 0 && lx <= ctx.window_w && ly >= 0 && ly <= 10 * density
+		outside := lx < 0 || lx > ctx.window_w || ly < 0 || ly > ctx.window_h
+		if in_top || (outside && ctx.input.pointer_pos.y >= 0 && ctx.input.pointer_pos.y <= 48 * density) {
+			if math.abs(lx - ctx.input.pointer_pos.x) > 0.5 || math.abs(ly - ctx.input.pointer_pos.y) > 0.5 {
+				ctx.input.pointer_pos = {lx, ly}
+				return true
+			}
+		}
+		return false
+	}
+
+	for app_s.running {
+		if sync_borderless_top_hover(&app_s, &ctx, window) {
+			app_s.idle_frames = 0
+		}
+		event: sdl3.Event
+		got_event := false
+		if !ctx.is_animating && app_s.idle_frames >= 2 && !app_s.snap.busy && !app_s.snap.in_room && len(app_s.detached) == 0 && len(app_s.snap.members) == 0 && app_s.active_dialog != .Share {
+			got_event = sdl3.WaitEventTimeout(&event, 100)
+			if !got_event {
+				prev_ticks = sdl3.GetPerformanceCounter()
+				if sync_borderless_top_hover(&app_s, &ctx, window) {
+					app_s.idle_frames = 0
+				} else {
+					continue
+				}
+			} else {
+				app_s.idle_frames = 0
+			}
+		} else {
+			got_event = sdl3.PollEvent(&event)
+		}
+
+		for got_event {
+			app_s.idle_frames = 0
+			if detached_handle_sdl_event(&app_s, &event) {
+				got_event = sdl3.PollEvent(&event)
+				continue
+			}
+			#partial switch event.type {
+			case .QUIT:
+				app_s.running = false
+			case .WINDOW_CLOSE_REQUESTED:
+				if event.window.windowID == main_wid {
+					app_s.running = false
+				}
+			case .WINDOW_MOVED:
+				if event.window.windowID == main_wid {
+					record_normal_window_bounds(&app_s)
+				}
+				ui.process_sdl_event(&ctx, &event)
+			case .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_DISPLAY_SCALE_CHANGED, .WINDOW_DISPLAY_CHANGED, .WINDOW_MAXIMIZED, .WINDOW_RESTORED:
+				if event.window.windowID == main_wid {
+					flags := sdl3.GetWindowFlags(window)
+					if !(.MINIMIZED in flags) {
+						app_s.tb_maximized = (.MAXIMIZED in flags)
+					}
+					record_normal_window_bounds(&app_s)
+					ui.update_window_metrics(&ctx, window)
+					pw, ph: i32
+					if sdl3.GetWindowSizeInPixels(window, &pw, &ph) && pw > 0 && ph > 0 {
+						ui.d3d11_resize(&backend, pw, ph)
+					}
+				}
+				ui.process_sdl_event(&ctx, &event)
+			case .KEY_DOWN:
+				ctrl_down := (.LCTRL in event.key.mod) || (.RCTRL in event.key.mod)
+				if event.key.windowID == main_wid && ctrl_down && event.key.key == sdl3.K_K && !event.key.repeat {
+					if app_s.cmd_pal.open {
+						app_s.cmd_pal.open = false
+					} else {
+						refresh_saved_themes(&app_s)
+						ui.command_palette_open(&app_s.cmd_pal)
+					}
+				} else if event.key.windowID == main_wid && event.key.key == sdl3.K_ESCAPE && !app_s.cmd_pal.open && app_s.active_dialog == .None && !app_s.viewers_popover_open {
+					if app_s.fullscreen {
+						app_s.fullscreen = false
+					} else if len(app_s.focus_peer) > 0 {
+						delete(app_s.focus_peer)
+						app_s.focus_peer = ""
+					}
+				} else {
+					ui.process_sdl_event(&ctx, &event)
+				}
+			case:
+				ui.process_sdl_event(&ctx, &event)
+			}
+			got_event = sdl3.PollEvent(&event)
+		}
+		if !app_s.running { break }
+
+		now_ticks := sdl3.GetPerformanceCounter()
+		dt := f32(f64(now_ticks - prev_ticks) / freq)
+		prev_ticks = now_ticks
+		now_s := f64(now_ticks) / freq
+		sync_main_fullscreen(&app_s, &ctx, &backend, window)
+		render_frame(&app_s, &ctx, dt, now_s)
+		sync_main_fullscreen(&app_s, &ctx, &backend, window)
+		render_detached_windows(&app_s, dt, now_s)
+
+		cursor_mode := 0
+		if ctx.want_resize_ew {
+			cursor_mode = 3
+		} else if ctx.want_resize_ns {
+			cursor_mode = 4
+		} else if ctx.want_ibeam {
+			cursor_mode = 2
+		} else if ctx.want_hand {
+			cursor_mode = 1
+		}
+		if cursor_mode != last_cursor_mode {
+			last_cursor_mode = cursor_mode
+			switch cursor_mode {
+			case 0: if cur_arrow != nil { _ = sdl3.SetCursor(cur_arrow) }
+			case 1: if cur_hand  != nil { _ = sdl3.SetCursor(cur_hand) }
+			case 2: if cur_ibeam != nil { _ = sdl3.SetCursor(cur_ibeam) }
+			case 3: if cur_ew    != nil { _ = sdl3.SetCursor(cur_ew) }
+			case 4: if cur_ns    != nil { _ = sdl3.SetCursor(cur_ns) }
+			}
+		}
+
+		if ctx.is_animating {
+			app_s.idle_frames = 0
+		} else {
+			app_s.idle_frames += 1
+		}
+	}
+	if !smoke {
+		persist_config_now(&app_s)
+		free_all(context.temp_allocator)
+	}
+	return true
+}
+
+main :: proc() {
+	_ = runtime.default_context()
+	smoke := false
+	for arg, idx in os.args {
+		if idx == 0 { continue }
+		switch arg {
+		case "--smoke-test":
+			smoke = true
+		case "--firewall-status":
+			if base, ok := config.exe_dir(context.temp_allocator); ok {
+				exe, _ := filepath.join({base, "P2PShare.exe"}, context.temp_allocator)
+				st := ops.query_firewall_status(exe)
+				fmt.printf("configured=%v blocks=%d restricted=%d rule=%s err=%s\n",
+					st.configured, st.app_udp_blocks, st.restricted_profiles, st.rule, st.err)
+				ops.destroy_firewall_status(&st)
+				os.exit(st.configured ? 0 : 2)
+			}
+			os.exit(1)
+		case "--configure-firewall":
+			os.exit(ops.configure_firewall_cli() ? 0 : 1)
+		case "--apply-p2pshare-update":
+			if idx + 2 < len(os.args) {
+				pid, ok := strconv.parse_uint(os.args[idx+1], 10)
+				if ok && ops.apply_staged_update_cli(u32(pid), os.args[idx+2]) {
+					os.exit(0)
+				}
+			}
+			os.exit(1)
+		}
+	}
+
+	ok := false
+	when ODIN_DEBUG {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		context.allocator = mem.tracking_allocator(&track)
+		defer {
+			if len(track.allocation_map) > 0 {
+				fmt.eprintf("MEMORY LEAKS: %d allocations\n", len(track.allocation_map))
+				for _, entry in track.allocation_map {
+					fmt.eprintf("  - %d bytes at %v\n", entry.size, entry.location)
+				}
+				ok = false
+			}
+			if len(track.bad_free_array) > 0 {
+				fmt.eprintf("BAD FREES: %d\n", len(track.bad_free_array))
+				for entry in track.bad_free_array {
+					fmt.eprintf("  - %p at %v\n", entry.memory, entry.location)
+				}
+				ok = false
+			}
+			mem.tracking_allocator_destroy(&track)
+			if !ok {
+				os.exit(1)
+			}
+		}
+	}
+
+	ok = run_app(smoke)
+	when !ODIN_DEBUG {
+		if !ok {
+			os.exit(1)
+		}
+	}
+}

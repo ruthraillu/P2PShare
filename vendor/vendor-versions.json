@@ -1,0 +1,20 @@
+{
+  "libdatachannel": {
+    "tag": "v0.25.0",
+    "repo": "https://github.com/paullouisageneau/libdatachannel",
+    "asset": "libdatachannel-v0.25.0-windows-x64.zip",
+    "sha256": "9b7b0bc1446af329290adccde2bc17034991b09ec23321e64115ac8fd9330e52"
+  },
+  "opus": {
+    "tag": "v1.5.2",
+    "repo": "https://github.com/xiph/opus.git"
+  },
+  "lz4": {
+    "tag": "v1.10.0",
+    "repo": "https://github.com/lz4/lz4.git"
+  },
+  "miniz": {
+    "tag": "3.0.2",
+    "repo": "https://github.com/richgel999/miniz.git"
+  }
+}

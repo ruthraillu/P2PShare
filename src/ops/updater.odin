@@ -1,0 +1,509 @@
+package ops
+
+import "base:runtime"
+import "core:crypto/ed25519"
+import "core:crypto/sha2"
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:thread"
+import win "core:sys/windows"
+import "core:time"
+import "../config"
+import "../net"
+
+APP_VERSION             :: "0.14.1"
+LATEST_MANIFEST_URL     :: "https://github.com/ruthraillu/P2PShare/releases/latest/download/latest.json"
+GITHUB_API_LATEST_URL   :: "https://api.github.com/repos/ruthraillu/P2PShare/releases/latest"
+RELEASES_BASE_URL       :: "https://github.com/ruthraillu/P2PShare/releases/download"
+UPDATE_ZIP_NAME         :: "P2PShare-Windows-x64.zip"
+UPDATE_SIG_NAME         :: "P2PShare-Windows-x64.zip.sig"
+UPDATE_PUBLIC_KEY_HEX   :: "bb9ccfd7a732935c5a237a1e261d79e5b236b8d09ab9f740e0576985fcf75833"
+MAX_UPDATE_ZIP_BYTES    :: u64(256 * 1024 * 1024)
+CHECK_INTERVAL_SECONDS  :: i64(6 * 60 * 60)
+
+Semver :: struct {
+	major: u32,
+	minor: u32,
+	patch: u32,
+}
+
+parse_stable_version :: proc(raw: string) -> (v: Semver, ok: bool) {
+	s := strings.trim_space(raw)
+	if len(s) == 0 || strings.contains_any(s, "-+") { return {}, false }
+	parts := strings.split(s, ".", context.temp_allocator)
+	if len(parts) != 3 { return {}, false }
+	maj, ok1 := strconv.parse_uint(parts[0], 10)
+	min_v, ok2 := strconv.parse_uint(parts[1], 10)
+	pat, ok3 := strconv.parse_uint(parts[2], 10)
+	if !ok1 || !ok2 || !ok3 { return {}, false }
+	return Semver{u32(maj), u32(min_v), u32(pat)}, true
+}
+
+semver_gt :: proc(a, b: Semver) -> bool {
+	if a.major != b.major { return a.major > b.major }
+	if a.minor != b.minor { return a.minor > b.minor }
+	return a.patch > b.patch
+}
+
+Update_Payload :: struct {
+	version: string `json:"version"`,
+	size:    u64    `json:"size"`,
+	sha256:  string `json:"sha256"`,
+}
+
+Update_Phase :: enum {
+	Idle,
+	Checking,
+	Up_To_Date,
+	Available,
+	Downloading,
+	Ready_To_Install,
+	Error,
+}
+
+Update_Status_Snapshot :: struct {
+	phase:             Update_Phase,
+	available_version: string,
+	status_text:       string,
+	last_error:        string,
+}
+
+destroy_update_status_snapshot :: proc(st: ^Update_Status_Snapshot, allocator := context.allocator) {
+	delete(st.available_version, allocator)
+	delete(st.status_text, allocator)
+	delete(st.last_error, allocator)
+	st^ = {}
+}
+
+Updater :: struct {
+	mu:                sync.Mutex,
+	allocator:         runtime.Allocator,
+	data_dir:          string,
+	phase:             Update_Phase,
+	has_payload:       bool,
+	payload:           Update_Payload,
+	staged_dir:        string,
+	status_text:       string,
+	last_error:        string,
+	worker_busy:       bool,
+}
+
+hex_decode_exact :: proc(hex: string, dst: []u8) -> bool {
+	if len(hex) != len(dst) * 2 { return false }
+	hex_val :: proc(b: u8) -> (u8, bool) {
+		switch b {
+		case '0'..='9': return b - '0', true
+		case 'a'..='f': return b - 'a' + 10, true
+		case 'A'..='F': return b - 'A' + 10, true
+		}
+		return 0, false
+	}
+	for i := 0; i < len(dst); i += 1 {
+		hi, ok1 := hex_val(hex[i * 2])
+		lo, ok2 := hex_val(hex[i * 2 + 1])
+		if !ok1 || !ok2 { return false }
+		dst[i] = (hi << 4) | lo
+	}
+	return true
+}
+
+is_lowercase_hex_64 :: proc(s: string) -> bool {
+	if len(s) != 64 { return false }
+	for i := 0; i < len(s); i += 1 {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+	}
+	return true
+}
+
+signed_update_message :: proc(p: Update_Payload, allocator := context.allocator) -> string {
+	return fmt.aprintf("P2PShare Windows x64 ZIP update v2\n%s\n%s\n%d\n", p.version, p.sha256, p.size, allocator = allocator)
+}
+
+verify_update_payload_signature :: proc(p: Update_Payload, sig_bytes: []u8, pub_key_hex: string = UPDATE_PUBLIC_KEY_HEX) -> bool {
+	if _, ok := parse_stable_version(p.version); !ok { return false }
+	if p.size == 0 || p.size > MAX_UPDATE_ZIP_BYTES { return false }
+	if !is_lowercase_hex_64(p.sha256) || len(sig_bytes) != ed25519.SIGNATURE_SIZE {
+		return false
+	}
+
+	pub_raw: [ed25519.PUBLIC_KEY_SIZE]u8
+	if !hex_decode_exact(pub_key_hex, pub_raw[:]) { return false }
+	pk: ed25519.Public_Key
+	if !ed25519.public_key_set_bytes(&pk, pub_raw[:]) { return false }
+	defer ed25519.public_key_clear(&pk)
+
+	msg := signed_update_message(p, context.temp_allocator)
+	return ed25519.verify(&pk, transmute([]u8)msg, sig_bytes)
+}
+
+verify_zip_checksum :: proc(zip_bytes: []u8, expected_sha256_hex: string, expected_size: u64) -> bool {
+	if u64(len(zip_bytes)) != expected_size { return false }
+	expected: [32]u8
+	if !hex_decode_exact(expected_sha256_hex, expected[:]) { return false }
+
+	ctx: sha2.Context_256
+	digest: [32]u8
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, zip_bytes)
+	sha2.final(&ctx, digest[:])
+	return string(digest[:]) == string(expected[:])
+}
+
+updater_init :: proc(u: ^Updater, data_dir: string, allocator := context.allocator) {
+	u^ = {}
+	u.allocator = allocator
+	u.data_dir = strings.clone(data_dir, allocator)
+	u.phase = .Idle
+	u.status_text = strings.clone("Not checked yet", allocator)
+}
+
+updater_destroy :: proc(u: ^Updater) {
+	if u == nil { return }
+	// Wait briefly if a background HTTP call is winding down.
+	for i := 0; i < 50; i += 1 {
+		sync.mutex_lock(&u.mu)
+		busy := u.worker_busy
+		sync.mutex_unlock(&u.mu)
+		if !busy { break }
+		time.sleep(20 * time.Millisecond)
+	}
+	sync.mutex_lock(&u.mu)
+	delete(u.data_dir, u.allocator)
+	delete(u.payload.version, u.allocator)
+	delete(u.payload.sha256, u.allocator)
+	delete(u.staged_dir, u.allocator)
+	delete(u.status_text, u.allocator)
+	delete(u.last_error, u.allocator)
+	sync.mutex_unlock(&u.mu)
+	u^ = {}
+}
+
+updater_snapshot :: proc(u: ^Updater, allocator := context.allocator) -> Update_Status_Snapshot {
+	if u == nil { return {} }
+	sync.mutex_lock(&u.mu)
+	defer sync.mutex_unlock(&u.mu)
+	return Update_Status_Snapshot{
+		phase             = u.phase,
+		available_version = strings.clone(u.payload.version, allocator),
+		status_text       = strings.clone(u.status_text, allocator),
+		last_error        = strings.clone(u.last_error, allocator),
+	}
+}
+
+should_auto_check_updates :: proc(data_dir: string) -> bool {
+	p, _ := filepath.join({data_dir, "updates", "last_check.txt"}, context.temp_allocator)
+	raw, err := os.read_entire_file(p, context.temp_allocator)
+	if err != nil { return true }
+	last_secs, ok := strconv.parse_i64(strings.trim_space(string(raw)), 10)
+	if !ok { return true }
+	now_secs := time.to_unix_seconds(time.now())
+	return now_secs - last_secs >= CHECK_INTERVAL_SECONDS
+}
+
+record_update_check_time :: proc(data_dir: string) {
+	udir, _ := filepath.join({data_dir, "updates"}, context.temp_allocator)
+	_ = os.make_directory_all(udir)
+	p, _ := filepath.join({udir, "last_check.txt"}, context.temp_allocator)
+	now_s := fmt.tprintf("%d", time.to_unix_seconds(time.now()))
+	_ = os.write_entire_file(p, transmute([]u8)now_s)
+}
+
+@(private)
+parse_github_release_fallback :: proc(body: []u8, allocator := context.allocator) -> (p: Update_Payload, ok: bool) {
+	Api_Asset :: struct {
+		name:   string `json:"name"`,
+		size:   u64    `json:"size"`,
+		digest: string `json:"digest"`,
+	}
+	Api_Release :: struct {
+		tag_name:   string      `json:"tag_name"`,
+		prerelease: bool        `json:"prerelease"`,
+		draft:      bool        `json:"draft"`,
+		assets:     []Api_Asset `json:"assets"`,
+	}
+	rel: Api_Release
+	if json.unmarshal(body, &rel, .JSON, context.temp_allocator) != nil {
+		return {}, false
+	}
+	if rel.draft || rel.prerelease { return {}, false }
+	ver := strings.trim_prefix(strings.trim_space(rel.tag_name), "v")
+	if _, vok := parse_stable_version(ver); !vok { return {}, false }
+
+	for a in rel.assets {
+		if a.name == UPDATE_ZIP_NAME {
+			trimmed := strings.trim_space(a.digest)
+			if !strings.has_prefix(trimmed, "sha256:") { return {}, false }
+			digest := trimmed[len("sha256:"):]
+			if !is_lowercase_hex_64(digest) { return {}, false }
+			return Update_Payload{
+				version = strings.clone(ver, allocator),
+				size    = a.size,
+				sha256  = strings.clone(digest, allocator),
+			}, true
+		}
+	}
+	return {}, false
+}
+
+updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
+	if u == nil { return }
+	sync.mutex_lock(&u.mu)
+	if u.worker_busy {
+		sync.mutex_unlock(&u.mu)
+		return
+	}
+	if auto_triggered && !should_auto_check_updates(u.data_dir) {
+		sync.mutex_unlock(&u.mu)
+		return
+	}
+	u.worker_busy = true
+	u.phase = .Checking
+	delete(u.status_text, u.allocator)
+	u.status_text = strings.clone("Checking for updates...", u.allocator)
+	delete(u.last_error, u.allocator)
+	u.last_error = ""
+	sync.mutex_unlock(&u.mu)
+
+	t := thread.create_and_start_with_data(u, proc(data: rawptr) {
+		defer free_all(context.temp_allocator)
+		up := (^Updater)(data)
+
+		hdrs := []net.Http_Header{
+			{"User-Agent", "P2PShare-Updater/1.0"},
+			{"Accept", "application/json"},
+		}
+		payload: Update_Payload
+		got_payload := false
+		err_msg := ""
+
+		resp, ok := net.http_request("GET", LATEST_MANIFEST_URL, hdrs, nil, 15_000, true, context.temp_allocator)
+		if ok && resp.status_code == 200 {
+			tmp: Update_Payload
+			if json.unmarshal(resp.body, &tmp, .JSON, context.temp_allocator) == nil {
+				if _, vok := parse_stable_version(tmp.version); vok && is_lowercase_hex_64(tmp.sha256) && tmp.size > 0 && tmp.size <= MAX_UPDATE_ZIP_BYTES {
+					payload = Update_Payload{
+						version = strings.clone(tmp.version, up.allocator),
+						size    = tmp.size,
+						sha256  = strings.clone(tmp.sha256, up.allocator),
+					}
+					got_payload = true
+				}
+			}
+		}
+		delete(resp.body, context.temp_allocator)
+
+		if !got_payload {
+			api_resp, aok := net.http_request("GET", GITHUB_API_LATEST_URL, hdrs, nil, 15_000, true, context.temp_allocator)
+			if aok && api_resp.status_code == 200 {
+				if fb, fbok := parse_github_release_fallback(api_resp.body, up.allocator); fbok {
+					payload = fb
+					got_payload = true
+				} else {
+					err_msg = "No valid release manifest found"
+				}
+			} else {
+				err_msg = fmt.tprintf("Update check failed (HTTP %d)", api_resp.status_code)
+			}
+			delete(api_resp.body, context.temp_allocator)
+		}
+
+		sync.mutex_lock(&up.mu)
+		record_update_check_time(up.data_dir)
+		if !got_payload {
+			up.phase = .Error
+			delete(up.last_error, up.allocator)
+			up.last_error = strings.clone(err_msg, up.allocator)
+			delete(up.status_text, up.allocator)
+			up.status_text = strings.clone(err_msg, up.allocator)
+		} else {
+			cur, _ := parse_stable_version(APP_VERSION)
+			rem, _ := parse_stable_version(payload.version)
+			if semver_gt(rem, cur) {
+				delete(up.payload.version, up.allocator)
+				delete(up.payload.sha256, up.allocator)
+				up.payload = payload
+				up.has_payload = true
+				up.phase = .Available
+				delete(up.status_text, up.allocator)
+				up.status_text = fmt.aprintf("Update v%s available", payload.version, allocator = up.allocator)
+			} else {
+				delete(payload.version, up.allocator)
+				delete(payload.sha256, up.allocator)
+				up.phase = .Up_To_Date
+				delete(up.status_text, up.allocator)
+				up.status_text = fmt.aprintf("Up to date (v%s)", APP_VERSION, allocator = up.allocator)
+			}
+		}
+		up.worker_busy = false
+		sync.mutex_unlock(&up.mu)
+	})
+	if t != nil { thread.destroy(t) }
+}
+
+updater_download_async :: proc(u: ^Updater) {
+	if u == nil { return }
+	sync.mutex_lock(&u.mu)
+	if u.worker_busy || !u.has_payload || u.phase != .Available {
+		sync.mutex_unlock(&u.mu)
+		return
+	}
+	u.worker_busy = true
+	u.phase = .Downloading
+	delete(u.status_text, u.allocator)
+	u.status_text = fmt.aprintf("Downloading v%s...", u.payload.version, allocator = u.allocator)
+	delete(u.last_error, u.allocator)
+	u.last_error = ""
+	sync.mutex_unlock(&u.mu)
+
+	t := thread.create_and_start_with_data(u, proc(data: rawptr) {
+		defer free_all(context.temp_allocator)
+		up := (^Updater)(data)
+
+		sync.mutex_lock(&up.mu)
+		payload := Update_Payload{
+			version = strings.clone(up.payload.version, context.temp_allocator),
+			size    = up.payload.size,
+			sha256  = strings.clone(up.payload.sha256, context.temp_allocator),
+		}
+		ddir := strings.clone(up.data_dir, context.temp_allocator)
+		sync.mutex_unlock(&up.mu)
+
+		hdrs := []net.Http_Header{{"User-Agent", "P2PShare-Updater/1.0"}}
+		sig_url := fmt.tprintf("%s/v%s/%s", RELEASES_BASE_URL, payload.version, UPDATE_SIG_NAME)
+		zip_url := fmt.tprintf("%s/v%s/%s", RELEASES_BASE_URL, payload.version, UPDATE_ZIP_NAME)
+
+		sig_resp, sok := net.http_request("GET", sig_url, hdrs, nil, 15_000, true, context.temp_allocator)
+		defer delete(sig_resp.body, context.temp_allocator)
+		if !sok || sig_resp.status_code != 200 || !verify_update_payload_signature(payload, sig_resp.body) {
+			sync.mutex_lock(&up.mu)
+			up.phase = .Error
+			delete(up.last_error, up.allocator)
+			up.last_error = strings.clone("Update signature verification failed", up.allocator)
+			delete(up.status_text, up.allocator)
+			up.status_text = strings.clone("Signature verification failed", up.allocator)
+			up.worker_busy = false
+			sync.mutex_unlock(&up.mu)
+			return
+		}
+
+		zip_resp, zok := net.http_request("GET", zip_url, hdrs, nil, 120_000, true, context.temp_allocator)
+		defer delete(zip_resp.body, context.temp_allocator)
+		if !zok || zip_resp.status_code != 200 || !verify_zip_checksum(zip_resp.body, payload.sha256, payload.size) {
+			sync.mutex_lock(&up.mu)
+			up.phase = .Error
+			delete(up.last_error, up.allocator)
+			up.last_error = strings.clone("Update checksum or download failed", up.allocator)
+			delete(up.status_text, up.allocator)
+			up.status_text = strings.clone("Update checksum mismatch", up.allocator)
+			up.worker_busy = false
+			sync.mutex_unlock(&up.mu)
+			return
+		}
+
+		stamp := time.to_unix_nanoseconds(time.now())
+		pid := u32(win.GetCurrentProcessId())
+		stage_dir, _ := filepath.join({ddir, "updates", fmt.tprintf("stage-%d-%d", pid, stamp)}, context.temp_allocator)
+		files_dir, _ := filepath.join({stage_dir, "files"}, context.temp_allocator)
+		_ = os.make_directory_all(files_dir)
+
+		cnt, eok := zip_extract_safe(zip_resp.body, files_dir)
+		sync.mutex_lock(&up.mu)
+		if !eok || cnt == 0 {
+			_ = os.remove_all(stage_dir)
+			up.phase = .Error
+			delete(up.last_error, up.allocator)
+			up.last_error = strings.clone("Failed to extract verified update archive", up.allocator)
+			delete(up.status_text, up.allocator)
+			up.status_text = strings.clone("ZIP extraction failed", up.allocator)
+		} else {
+			delete(up.staged_dir, up.allocator)
+			up.staged_dir = strings.clone(stage_dir, up.allocator)
+			up.phase = .Ready_To_Install
+			delete(up.status_text, up.allocator)
+			up.status_text = fmt.aprintf("Update v%s ready to install", payload.version, allocator = up.allocator)
+		}
+		up.worker_busy = false
+		sync.mutex_unlock(&up.mu)
+	})
+	if t != nil { thread.destroy(t) }
+}
+
+updater_launch_staged_install :: proc(u: ^Updater) -> bool {
+	if u == nil { return false }
+	sync.mutex_lock(&u.mu)
+	sdir := strings.clone(u.staged_dir, context.temp_allocator)
+	ready := u.phase == .Ready_To_Install && len(sdir) > 0
+	sync.mutex_unlock(&u.mu)
+	if !ready { return false }
+
+	base, base_ok := config.exe_dir(context.temp_allocator)
+	if !base_ok { return false }
+	src_exe, _ := filepath.join({base, "P2PShare.exe"}, context.temp_allocator)
+	helper_exe, _ := filepath.join({sdir, "installer.exe"}, context.temp_allocator)
+	raw, err := os.read_entire_file(src_exe, context.temp_allocator)
+	if err != nil { return false }
+	if os.write_entire_file(helper_exe, raw) != nil { return false }
+
+	pid_str := fmt.tprintf("%d", win.GetCurrentProcessId())
+	cmd := fmt.tprintf(`"%s" --apply-p2pshare-update %s "%s"`, helper_exe, pid_str, base)
+	wcmd := win.utf8_to_wstring(cmd, context.temp_allocator)
+
+	si := win.STARTUPINFOW{cb = size_of(win.STARTUPINFOW)}
+	pi := win.PROCESS_INFORMATION{}
+	if !win.CreateProcessW(nil, wcmd, nil, nil, false, win.DETACHED_PROCESS, nil, nil, &si, &pi) {
+		return false
+	}
+	win.CloseHandle(pi.hThread)
+	win.CloseHandle(pi.hProcess)
+	return true
+}
+
+apply_staged_update_cli :: proc(wait_pid: u32, target_dir: string) -> bool {
+	if h := win.OpenProcess(win.SYNCHRONIZE, false, wait_pid); h != nil {
+		_ = win.WaitForSingleObject(h, 30_000)
+		win.CloseHandle(h)
+	}
+	base, ok := config.exe_dir(context.temp_allocator)
+	if !ok { return false }
+	files_dir, _ := filepath.join({base, "files"}, context.temp_allocator)
+
+	copy_tree :: proc(src_root, dst_root: string) -> bool {
+		infos, err := os.read_all_directory_by_path(src_root, context.temp_allocator)
+		if err != nil { return false }
+		_ = os.make_directory_all(dst_root)
+		for info in infos {
+			s, _ := filepath.join({src_root, info.name}, context.temp_allocator)
+			d, _ := filepath.join({dst_root, info.name}, context.temp_allocator)
+			if info.type == .Directory {
+				if !copy_tree(s, d) { return false }
+			} else {
+				bytes, rerr := os.read_entire_file(s, context.temp_allocator)
+				if rerr != nil { return false }
+				for attempt := 0; attempt < 20; attempt += 1 {
+					if os.write_entire_file(d, bytes) == nil { break }
+					time.sleep(100 * time.Millisecond)
+				}
+			}
+		}
+		return true
+	}
+
+	if !copy_tree(files_dir, target_dir) { return false }
+	new_exe, _ := filepath.join({target_dir, "P2PShare.exe"}, context.temp_allocator)
+	wcmd := win.utf8_to_wstring(fmt.tprintf(`"%s"`, new_exe), context.temp_allocator)
+	if wcmd != nil {
+		si := win.STARTUPINFOW{cb = size_of(win.STARTUPINFOW)}
+		pi := win.PROCESS_INFORMATION{}
+		if win.CreateProcessW(nil, wcmd, nil, nil, false, win.DETACHED_PROCESS, nil, nil, &si, &pi) {
+			win.CloseHandle(pi.hThread)
+			win.CloseHandle(pi.hProcess)
+		}
+	}
+	return true
+}
