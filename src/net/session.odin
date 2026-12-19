@@ -248,6 +248,7 @@ Session :: struct {
 	diag_requests:      [dynamic]Diagnostics_Request,
 
 	ws:           ^Ws_Client,
+	ws_cancel:    Ws_Cancel,
 	worker:       ^thread.Thread,
 }
 
@@ -472,6 +473,7 @@ session_join_named :: proc(s: ^Session, room_name, username, server_url: string)
 	session_leave(s)
 
 	sync.mutex_lock(&s.mu)
+	ws_cancel_reset(&s.ws_cancel)
 	delete(s.username, s.allocator)
 	s.username = clean_username(username, s.allocator)
 	delete(s.signaling_url, s.allocator)
@@ -495,6 +497,7 @@ session_leave :: proc(s: ^Session) {
 	sync.mutex_lock(&s.mu)
 	s.generation += 1
 	ws := s.ws
+	was_in_room := s.in_room
 	s.ws = nil
 	w := s.worker
 	s.worker = nil
@@ -522,8 +525,10 @@ session_leave :: proc(s: ^Session) {
 	set_status_locked(s, "Left room")
 	sync.mutex_unlock(&s.mu)
 
+	// Abort any in-flight ws_connect handshake immediately so thread.join never stalls.
+	ws_cancel_trigger(&s.ws_cancel)
 	if ws != nil {
-		_ = ws_send_text(ws, `{"type":"leave"}`)
+		if was_in_room { _ = ws_send_text(ws, `{"type":"leave"}`) }
 		ws_close(ws)
 	}
 	if w != nil {
@@ -2488,6 +2493,20 @@ signaling_thread_proc :: proc(s: ^Session) {
 	if !has_inv { return }
 	defer destroy_invite(&inv, s.allocator)
 
+	sleep_interruptible :: proc(s: ^Session, gen: u64, total_ms: int) -> bool {
+		elapsed := 0
+		for elapsed < total_ms {
+			step := min(25, total_ms - elapsed)
+			time.sleep(time.Duration(step) * time.Millisecond)
+			elapsed += step
+			sync.mutex_lock(&s.mu)
+			keep := s.running && s.generation == gen && s.has_invite
+			sync.mutex_unlock(&s.mu)
+			if !keep { return false }
+		}
+		return true
+	}
+
 	backoff_ms := 500
 	for {
 		defer free_all(context.temp_allocator)
@@ -2504,7 +2523,7 @@ signaling_thread_proc :: proc(s: ^Session) {
 
 		url, hdrs, bok := build_signaling_connect(inv, &s.priv_key, s.local_id, sess_bytes, now_secs, s.allocator, app_ver)
 		if !bok { break }
-		ws, status_code, wok := ws_connect(url, hdrs, 8000)
+		ws, status_code, wok := ws_connect(url, hdrs, 8000, &s.ws_cancel)
 		delete(url, s.allocator)
 		destroy_http_headers(hdrs, s.allocator)
 
@@ -2519,7 +2538,7 @@ signaling_thread_proc :: proc(s: ^Session) {
 				session_wake(s)
 				break
 			}
-			time.sleep(time.Duration(backoff_ms) * time.Millisecond)
+			if !sleep_interruptible(s, gen, backoff_ms) { break }
 			backoff_ms = min(backoff_ms * 2, 8000)
 			continue
 		}
@@ -2549,7 +2568,7 @@ signaling_thread_proc :: proc(s: ^Session) {
 			h := (^Ws_Heartbeat_State)(data)
 			last_ping := time.tick_now()
 			for !sync.atomic_load(&h.stop) {
-				time.sleep(200 * time.Millisecond)
+				time.sleep(50 * time.Millisecond)
 				if sync.atomic_load(&h.stop) { break }
 				now := time.tick_now()
 				last_rx := sync.atomic_load(&h.last_rx_ns)
@@ -2632,7 +2651,7 @@ signaling_thread_proc :: proc(s: ^Session) {
 			close_all_peers(s)
 		}
 		if !still_active { break }
-		time.sleep(time.Duration(backoff_ms) * time.Millisecond)
+		if !sleep_interruptible(s, gen, backoff_ms) { break }
 		backoff_ms = min(backoff_ms * 2, 8000)
 	}
 }

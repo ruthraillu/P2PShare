@@ -271,11 +271,38 @@ Ws_Client :: struct {
 	closed:  bool,
 }
 
-ws_connect :: proc(raw_url: string, headers: []Http_Header, timeout_ms: i32 = 8000) -> (client: ^Ws_Client, status_code: u32, ok: bool) {
+Ws_Cancel :: struct {
+	mu:        sync.Mutex,
+	req:       win.HINTERNET,
+	cancelled: bool,
+}
+
+ws_cancel_reset :: proc(c: ^Ws_Cancel) {
+	if c == nil { return }
+	sync.mutex_lock(&c.mu)
+	c.cancelled = false
+	c.req = nil
+	sync.mutex_unlock(&c.mu)
+}
+
+ws_cancel_trigger :: proc(c: ^Ws_Cancel) {
+	if c == nil { return }
+	sync.mutex_lock(&c.mu)
+	c.cancelled = true
+	req := c.req
+	c.req = nil
+	sync.mutex_unlock(&c.mu)
+	if req != nil {
+		win.WinHttpCloseHandle(req)
+	}
+}
+
+ws_connect :: proc(raw_url: string, headers: []Http_Header, timeout_ms: i32 = 8000, cancel: ^Ws_Cancel = nil) -> (client: ^Ws_Client, status_code: u32, ok: bool) {
 	u, uok := parse_url(raw_url, context.temp_allocator)
 	if !uok || (u.scheme != "wss" && u.scheme != "ws") {
 		return nil, 0, false
 	}
+	if cancel != nil && sync.atomic_load(&cancel.cancelled) { return nil, 0, false }
 
 	agent_w := win.utf8_to_wstring("P2PShare/1.0", context.temp_allocator)
 	session := win.WinHttpOpen(agent_w, win.WINHTTP_ACCESS_TYPE_NO_PROXY, nil, nil, 0)
@@ -286,7 +313,8 @@ ws_connect :: proc(raw_url: string, headers: []Http_Header, timeout_ms: i32 = 80
 		return nil, 0, false
 	}
 
-	_ = WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, 0)
+	// Bound handshake receive timeout so a stalled upgrade never hangs forever.
+	_ = WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms)
 
 	host_w := win.utf8_to_wstring(u.host, context.temp_allocator)
 	conn := win.WinHttpConnect(session, host_w, u.port, 0)
@@ -312,8 +340,11 @@ ws_connect :: proc(raw_url: string, headers: []Http_Header, timeout_ms: i32 = 80
 		return nil, 0, false
 	}
 
-	keepalive := win.DWORD(15000)
-	_ = WinHttpSetOption(req, WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE, &keepalive, size_of(keepalive))
+	// Disable WinHTTP's internal WebSocket keepalive timer (INFINITE); the app sends
+	// explicit 10s text "ping" heartbeats, and WinHTTP's unsolicited keepalive frames
+	// can collide with synchronous WinHttpWebSocketSend and trigger error 12030.
+	keepalive_off := ~win.DWORD(0)
+	_ = WinHttpSetOption(req, WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE, &keepalive_off, size_of(keepalive_off))
 
 	if len(headers) > 0 {
 		hb := strings.builder_make(0, 512, context.temp_allocator)
@@ -332,8 +363,35 @@ ws_connect :: proc(raw_url: string, headers: []Http_Header, timeout_ms: i32 = 80
 		}
 	}
 
-	if !win.WinHttpSendRequest(req, nil, 0, nil, 0, 0, 0) || !win.WinHttpReceiveResponse(req, nil) {
-		win.WinHttpCloseHandle(req)
+	if cancel != nil {
+		sync.mutex_lock(&cancel.mu)
+		if cancel.cancelled {
+			sync.mutex_unlock(&cancel.mu)
+			win.WinHttpCloseHandle(req)
+			win.WinHttpCloseHandle(conn)
+			win.WinHttpCloseHandle(session)
+			return nil, 0, false
+		}
+		cancel.req = req
+		sync.mutex_unlock(&cancel.mu)
+	}
+
+	sent := win.WinHttpSendRequest(req, nil, 0, nil, 0, 0, 0) && win.WinHttpReceiveResponse(req, nil)
+
+	req_still_owned := true
+	if cancel != nil {
+		sync.mutex_lock(&cancel.mu)
+		if cancel.req == req {
+			cancel.req = nil
+		} else {
+			// ws_cancel_trigger already closed req to abort the blocking call.
+			req_still_owned = false
+		}
+		sync.mutex_unlock(&cancel.mu)
+	}
+
+	if !sent || !req_still_owned {
+		if req_still_owned { win.WinHttpCloseHandle(req) }
 		win.WinHttpCloseHandle(conn)
 		win.WinHttpCloseHandle(session)
 		return nil, 0, false
@@ -365,6 +423,9 @@ ws_connect :: proc(raw_url: string, headers: []Http_Header, timeout_ms: i32 = 80
 		win.WinHttpCloseHandle(session)
 		return nil, status_code, false
 	}
+	_ = WinHttpSetOption(ws, WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE, &keepalive_off, size_of(keepalive_off))
+	// Upgraded WebSocket receives indefinitely; heartbeat thread enforces liveness.
+	_ = WinHttpSetTimeouts(ws, 0, 0, timeout_ms, 0)
 
 	client = new(Ws_Client)
 	client.session = session
@@ -447,7 +508,8 @@ ws_close :: proc(client: ^Ws_Client) {
 	sync.mutex_unlock(&client.send_mu)
 
 	if ws != nil {
-		_ = WinHttpWebSocketClose(ws, 1000, nil, 0)
+		// Close handle directly so a blocked WinHttpWebSocketReceive aborts immediately
+		// instead of waiting on a synchronous remote close handshake.
 		win.WinHttpCloseHandle(ws)
 	}
 }

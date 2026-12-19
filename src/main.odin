@@ -1180,6 +1180,9 @@ run_app :: proc(smoke: bool) -> bool {
 		}
 	}
 	if !smoke {
+		// Hide windows immediately on close so teardown never looks frozen on screen.
+		sdl3.HideWindow(window)
+		close_all_detached_windows(&app_s)
 		persist_config_now(&app_s)
 		free_all(context.temp_allocator)
 	}
