@@ -167,6 +167,14 @@ query_firewall_status :: proc(exe_path: string, apply: bool = false, allocator :
 	}
 }
 
+open_file_in_default_app :: proc(path: string) -> bool {
+	if len(path) == 0 { return false }
+	w_verb := win.utf8_to_wstring("open", context.temp_allocator)
+	w_path := win.utf8_to_wstring(path, context.temp_allocator)
+	res := win.ShellExecuteW(nil, w_verb, w_path, nil, nil, win.SW_SHOWNORMAL)
+	return uintptr(res) > 32
+}
+
 launch_firewall_configurator :: proc() -> bool {
 	base, ok := config.exe_dir(context.temp_allocator)
 	if !ok { return false }

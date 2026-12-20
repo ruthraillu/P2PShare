@@ -104,6 +104,7 @@ Window_Config :: struct {
 	has_position: bool,
 	maximized:    bool,
 	rail_mode:    Rail_Mode,
+	rail_width:   i32,
 }
 
 parse_rail_mode :: proc(s: string) -> Rail_Mode {
@@ -169,7 +170,7 @@ default_theme :: proc(allocator := context.allocator) -> Theme_Config {
 		active_theme     = strings.clone("", allocator),
 		contrast         = 0.55,
 		color_format     = 0,
-		compact          = false,
+		compact          = true,
 		semantic_outline = true,
 	}
 }
@@ -190,7 +191,7 @@ default_share_groups :: proc(allocator := context.allocator) -> [dynamic]Share_G
 
 default_config :: proc(allocator := context.allocator) -> App_Config {
 	ex := Audio_Exclusions{
-		enabled   = false,
+		enabled   = true,
 		processes = make([dynamic]string, allocator),
 	}
 	append(&ex.processes, strings.clone("discord.exe", allocator))
@@ -239,7 +240,8 @@ default_config :: proc(allocator := context.allocator) -> App_Config {
 			y            = 0,
 			has_position = false,
 			maximized    = false,
-			rail_mode    = .Hidden,
+			rail_mode    = .Expanded,
+			rail_width   = 202,
 		},
 	}
 }
@@ -732,6 +734,10 @@ parse_toml :: proc(text: string, allocator := context.allocator) -> (cfg: App_Co
 				}
 			case "rail_mode":
 				cfg.window.rail_mode = parse_rail_mode(strings.trim(val_str, "\"'"))
+			case "rail_width":
+				if n, nok := strconv.parse_i64(val_str); nok && n >= 150 && n <= 420 {
+					cfg.window.rail_width = i32(n)
+				}
 			}
 		case .Share_Group:
 			gi := len(cfg.share_groups) - 1
@@ -889,8 +895,9 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 	fmt.sbprintf(&b, "contrast = %.2f\ncolor_format = %d\ncompact = %v\nsemantic_outline = %v\n", clamp(t.contrast, 0.30, 1.00), clamp(t.color_format, 0, 5), t.compact, t.semantic_outline)
 
 	strings.write_string(&b, "\n[window]\n")
-	fmt.sbprintf(&b, "width = %d\nheight = %d\nmaximized = %v\nrail_mode = \"%s\"\n",
-		c.window.width, c.window.height, c.window.maximized, rail_mode_to_str(c.window.rail_mode))
+	rw := c.window.rail_width > 0 ? clamp(c.window.rail_width, 150, 420) : 202
+	fmt.sbprintf(&b, "width = %d\nheight = %d\nmaximized = %v\nrail_mode = \"%s\"\nrail_width = %d\n",
+		c.window.width, c.window.height, c.window.maximized, rail_mode_to_str(c.window.rail_mode), rw)
 	if c.window.has_position {
 		fmt.sbprintf(&b, "x = %d\ny = %d\n", c.window.x, c.window.y)
 	}

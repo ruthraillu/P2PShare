@@ -3,6 +3,7 @@ package main
 import "base:runtime"
 import "core:c"
 import "core:crypto/ed25519"
+import "core:hash"
 import "core:fmt"
 import "core:math"
 import "core:mem"
@@ -48,11 +49,12 @@ Peer_Texture :: struct {
 }
 
 Window_Hit_State :: struct {
-	win_w:      f32,
-	win_h:      f32,
-	maximized:  bool,
-	fullscreen: bool,
-	drag_rect:  ui.Rect,
+	win_w:         f32,
+	win_h:         f32,
+	maximized:     bool,
+	fullscreen:    bool,
+	drag_rect:     ui.Rect,
+	win_btns_rect: ui.Rect,
 }
 
 App_State :: struct {
@@ -72,7 +74,11 @@ App_State :: struct {
 	normal_win_y:       i32,
 	normal_win_w:       i32,
 	normal_win_h:       i32,
-	has_normal_win_pos: bool,
+	has_normal_win_pos:  bool,
+	top_drag_rect:       ui.Rect,
+	win_btns_rect:       ui.Rect,
+	last_open_rail_mode: config.Rail_Mode,
+	rail_resizing:       bool,
 
 	window:         ^sdl3.Window,
 	host:           ^platform.D3D11_Host,
@@ -146,6 +152,8 @@ App_State :: struct {
 	viewers_popover_open: bool,
 	viewers_popover_peer: string,
 	viewers_anchor_key:   ui.Key,
+	users_popover_open:   bool,
+	users_anchor_key:     ui.Key,
 	peer_audio:          map[string]Peer_Audio_Pref,
 	peer_avatars:        map[string]Peer_Texture,
 	peer_previews:       map[string]Peer_Texture,
@@ -212,7 +220,15 @@ window_hit_test_cb :: proc "c" (win: ^sdl3.Window, area: ^sdl3.Point, data: rawp
 	x := f32(area.x)
 	y := f32(area.y)
 
-	if !hs.maximized && !hs.fullscreen && hs.win_w > 20 && hs.win_h > 20 {
+	wb := hs.win_btns_rect
+	if !hs.fullscreen && (wb.x1 - wb.x0) > 4 && (wb.y1 - wb.y0) > 4 {
+		if x >= wb.x0 && x <= wb.x1 && y >= wb.y0 && y <= wb.y1 {
+			return .NORMAL
+		}
+	}
+
+	is_max := hs.maximized || (.MAXIMIZED in sdl3.GetWindowFlags(win))
+	if !is_max && !hs.fullscreen && hs.win_w > 20 && hs.win_h > 20 {
 		edge: f32 = 6
 		top_edge: f32 = 3
 		left := x < edge
@@ -622,11 +638,11 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 	defer if app_s.cfg.theme.compact { ui.pop_metrics(ctx) }
 
 	if app_s.fullscreen {
+		app_s.top_drag_rect = {}
+		app_s.win_btns_rect = {}
 		render_fullscreen_view(app_s, ctx)
 	} else {
 		render_main_shell(app_s, ctx)
-		tb_act := ui.title_bar(ctx, "##p2pshare_title_bar", "P2PShare", ui.TEXTURE_INVALID, app_s.tb_maximized, true, false)
-		handle_title_bar_action(app_s, tb_act)
 	}
 
 	switch app_s.active_dialog {
@@ -646,12 +662,14 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 	render_command_palette(app_s, ctx)
 	ui.toast_stack(ctx, &app_s.toasts)
 
+	can_drag := !app_s.fullscreen && app_s.active_dialog == .None && !app_s.fw_modal_open && !app_s.cmd_pal.open && !app_s.users_popover_open
 	app_s.hit_state = Window_Hit_State{
-		win_w      = ctx.window_w,
-		win_h      = ctx.window_h,
-		maximized  = app_s.tb_maximized,
-		fullscreen = app_s.fullscreen,
-		drag_rect  = !app_s.fullscreen ? ui.title_bar_drag_rect(ctx) : ui.Rect{},
+		win_w         = ctx.window_w,
+		win_h         = ctx.window_h,
+		maximized     = app_s.tb_maximized,
+		fullscreen    = app_s.fullscreen,
+		drag_rect     = can_drag ? app_s.top_drag_rect : ui.Rect{},
+		win_btns_rect = !app_s.fullscreen ? app_s.win_btns_rect : ui.Rect{},
 	}
 
 	ui.end_frame_and_render(ctx, !app_s.smoke_test)
@@ -699,6 +717,10 @@ run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
 		net.Member_Snapshot{id = "peer_b", name = "Chovy", sharing = true, width = 2560, height = 1440, codec = "hevc", connected = true, watching = true},
 	)
 	pump(app_s, ctx, &max_errors, &step) // Grid view (2 streams, rail hidden)
+	app_s.users_popover_open = true
+	app_s.users_anchor_key, _ = ui.key_from_string("##top_users_btn")
+	pump(app_s, ctx, &max_errors, &step) // Users dropdown popover below top bar
+	app_s.users_popover_open = false
 	app_s.cfg.window.rail_mode = .Icon
 	pump(app_s, ctx, &max_errors, &step) // Grid view (44px icon rail)
 	app_s.cfg.window.rail_mode = .Expanded
@@ -1003,7 +1025,9 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 
 	sync_ui_from_config(&app_s)
 	init_themes_on_startup(&app_s, &ctx)
-	ui.set_shape(&ctx, current_shape_preset(&app_s))
+	shape := current_shape_preset(&app_s)
+	ui.set_shape(&ctx, shape)
+	ui.set_surface_style(&ctx, shape == .Square ? .Flush : .Surface)
 	ui.line_edit_set(&app_s.room_input, app_s.cfg.room_name)
 	ui.line_edit_set(&app_s.name_input, app_s.cfg.username)
 	ui.line_edit_set(&app_s.server_input, app_s.cfg.signaling_url)
@@ -1069,42 +1093,67 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	prev_ticks := sdl3.GetPerformanceCounter()
 	main_wid := sdl3.GetWindowID(window)
 
-	sync_borderless_top_hover :: proc(app_s: ^App_State, ctx: ^ui.Context, win: ^sdl3.Window) -> bool {
-		if app_s.fullscreen || win == nil { return false }
-		if .MINIMIZED in sdl3.GetWindowFlags(win) { return false }
-		gx, gy: f32
-		_ = sdl3.GetGlobalMouseState(&gx, &gy)
-		wx, wy: c.int
-		if !sdl3.GetWindowPosition(win, &wx, &wy) { return false }
-		density := ctx.input.pixel_density > 0.1 ? ctx.input.pixel_density : 1.0
-		lx := (gx - f32(wx)) * density
-		ly := (gy - f32(wy)) * density
-		in_top := lx >= 0 && lx <= ctx.window_w && ly >= 0 && ly <= 10 * density
-		outside := lx < 0 || lx > ctx.window_w || ly < 0 || ly > ctx.window_h
-		if in_top || (outside && ctx.input.pointer_pos.y >= 0 && ctx.input.pointer_pos.y <= 48 * density) {
-			if math.abs(lx - ctx.input.pointer_pos.x) > 0.5 || math.abs(ly - ctx.input.pointer_pos.y) > 0.5 {
-				ctx.input.pointer_pos = {lx, ly}
-				return true
-			}
-		}
-		return false
+has_active_media :: proc(app_s: ^App_State) -> bool {
+	if app_s.snap.busy || len(app_s.detached) > 0 || app_s.active_dialog == .Share {
+		return true
 	}
+	if app.video_publisher_stats(&app_s.publisher, context.temp_allocator).active {
+		return true
+	}
+	for m in app_s.snap.members {
+		if m.sharing && m.watching && m.id != app_s.snap.local_id {
+			return true
+		}
+	}
+	return false
+}
+
+idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
+	h: u64 = 0xcbf29ce484222325
+	mix_u64 :: proc(h: ^u64, v: u64) {
+		h^ = (h^ ~ v) * 0x100000001b3
+	}
+	mix_str :: proc(h: ^u64, s: string) {
+		mix_u64(h, hash.fnv64a(transmute([]u8)s))
+	}
+	mix_u64(&h, u64(app_s.snap.in_room ? 1 : 0))
+	mix_u64(&h, u64(app_s.snap.busy ? 1 : 0))
+	mix_str(&h, app_s.snap.status)
+	mix_u64(&h, u64(app_s.snap.viewer_count))
+	mix_u64(&h, u64(len(app_s.snap.members)))
+	for m in app_s.snap.members {
+		mix_str(&h, m.id)
+		mix_str(&h, m.name)
+		mix_u64(&h, u64(m.sharing ? 1 : 0) | (u64(m.watching ? 1 : 0) << 1) | (u64(m.connected ? 1 : 0) << 2))
+		mix_u64(&h, m.avatar_epoch)
+		mix_u64(&h, m.preview_epoch)
+		mix_u64(&h, u64(m.width) | (u64(m.height) << 32))
+		mix_u64(&h, u64(len(m.viewers)))
+		if m.has_stream_info {
+			mix_str(&h, m.stream_info.codec)
+			mix_u64(&h, u64(m.stream_info.bitrate_kbps))
+		}
+	}
+	mix_u64(&h, u64(app_s.active_dialog))
+	mix_u64(&h, u64(app_s.fw_modal_open ? 1 : 0))
+	mix_u64(&h, u64(app_s.toasts.count))
+	return h
+}
 
 	for app_s.running {
-		if sync_borderless_top_hover(&app_s, &ctx, window) {
-			app_s.idle_frames = 0
-		}
 		event: sdl3.Event
 		got_event := false
-		if !ctx.is_animating && app_s.idle_frames >= 2 && !app_s.snap.busy && !app_s.snap.in_room && len(app_s.detached) == 0 && len(app_s.snap.members) == 0 && app_s.active_dialog != .Share {
+		if !ctx.is_animating && app_s.idle_frames >= 2 && !has_active_media(&app_s) {
 			got_event = sdl3.WaitEventTimeout(&event, 100)
 			if !got_event {
+				prev_sig := idle_poll_signature(&app_s)
+				poll_app_state(&app_s)
+				free_all(context.temp_allocator)
 				prev_ticks = sdl3.GetPerformanceCounter()
-				if sync_borderless_top_hover(&app_s, &ctx, window) {
-					app_s.idle_frames = 0
-				} else {
+				if idle_poll_signature(&app_s) == prev_sig && !has_active_media(&app_s) {
 					continue
 				}
+				app_s.idle_frames = 0
 			} else {
 				app_s.idle_frames = 0
 			}
@@ -1153,7 +1202,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 						refresh_saved_themes(&app_s)
 						ui.command_palette_open(&app_s.cmd_pal)
 					}
-				} else if event.key.windowID == main_wid && event.key.key == sdl3.K_ESCAPE && !app_s.cmd_pal.open && app_s.active_dialog == .None && !app_s.viewers_popover_open {
+				} else if event.key.windowID == main_wid && event.key.key == sdl3.K_ESCAPE && !app_s.cmd_pal.open && app_s.active_dialog == .None && !app_s.viewers_popover_open && !app_s.users_popover_open {
 					if app_s.fullscreen {
 						app_s.fullscreen = false
 					} else if len(app_s.focus_peer) > 0 {

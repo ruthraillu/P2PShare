@@ -862,6 +862,7 @@ init_themes_on_startup :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				delete(app_s.cfg.theme.corner_style)
 				app_s.cfg.theme.corner_style = strings.clone("square")
 				ui.set_shape(ctx, .Square)
+				ui.set_surface_style(ctx, .Flush)
 			}
 		} else {
 			seed := current_theme_seed(app_s)
@@ -1167,8 +1168,10 @@ render_appearance_settings :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if ui.segmented_control(ctx, "##shape_seg", shape_labels, &app_s.theme_shape_idx) {
 				preset := current_shape_preset(app_s)
 				ui.set_shape(ctx, preset)
+				ui.set_surface_style(ctx, preset == .Square ? .Flush : .Surface)
 				for dw in app_s.detached {
 					ui.set_shape(&dw.ctx, preset)
+					ui.set_surface_style(&dw.ctx, preset == .Square ? .Flush : .Surface)
 				}
 				delete(app_s.cfg.theme.corner_style)
 				app_s.cfg.theme.corner_style = strings.clone(shape_idx_to_str(app_s.theme_shape_idx))

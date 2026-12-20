@@ -123,6 +123,7 @@ Tr_Key :: enum {
 	Fullscreen,
 	Hide_Preview,
 	Show_Preview,
+	Open_Image_Tip,
 	// Appearance
 	Preset_Themes_Upper,
 	Base_Color_Label,
@@ -381,6 +382,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Fullscreen:              return pt ? "Tela cheia" : "Fullscreen"
 	case .Hide_Preview:            return pt ? "Ocultar prévia" : "Hide preview"
 	case .Show_Preview:            return pt ? "Mostrar prévia" : "Show preview"
+	case .Open_Image_Tip:          return pt ? "Abrir imagem no visualizador padrão" : "Open image in default viewer"
 	case .Preset_Themes_Upper:     return pt ? "TEMAS PREDEFINIDOS" : "THEME PRESETS"
 	case .Base_Color_Label:        return pt ? "Cor de fundo" : "Background"
 	case .Accent_Color_Label:      return pt ? "Cor de destaque" : "Accent"

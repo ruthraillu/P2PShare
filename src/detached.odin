@@ -91,7 +91,9 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 	ui.set_palette(&dw.ctx, app_s.theme_palette_cache)
 	dw.ctx.color_format = app_s.theme_color_format
 	dw.ctx.color_hex_owner = 0
-	ui.set_shape(&dw.ctx, current_shape_preset(app_s))
+	shape := current_shape_preset(app_s)
+	ui.set_shape(&dw.ctx, shape)
+	ui.set_surface_style(&dw.ctx, shape == .Square ? .Flush : .Surface)
 	ui.update_window_metrics(&dw.ctx, win_ptr)
 
 	append(&app_s.detached, dw)
