@@ -19,7 +19,7 @@ import ui "customui:ui"
 import "app"
 import "config"
 import "media"
-import "net"
+import net "net"
 import "ops"
 import "platform"
 
@@ -698,7 +698,12 @@ run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
 		net.Member_Snapshot{id = "peer_a", name = "Gabriel", sharing = true, width = 1920, height = 1080, codec = "avc", connected = true, watching = false},
 		net.Member_Snapshot{id = "peer_b", name = "Chovy", sharing = true, width = 2560, height = 1440, codec = "hevc", connected = true, watching = true},
 	)
-	pump(app_s, ctx, &max_errors, &step) // Grid view (2 streams)
+	pump(app_s, ctx, &max_errors, &step) // Grid view (2 streams, rail hidden)
+	app_s.cfg.window.rail_mode = .Icon
+	pump(app_s, ctx, &max_errors, &step) // Grid view (44px icon rail)
+	app_s.cfg.window.rail_mode = .Expanded
+	pump(app_s, ctx, &max_errors, &step) // Grid view (196px expanded rail)
+	app_s.cfg.window.rail_mode = .Hidden
 	app_s.focus_peer = strings.clone("peer_b")
 	pump(app_s, ctx, &max_errors, &step) // Focus view + bottom strip
 	app_s.fullscreen = true

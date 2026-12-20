@@ -90,6 +90,12 @@ Theme_Config :: struct {
 	semantic_outline: bool,
 }
 
+Rail_Mode :: enum {
+	Hidden,
+	Icon,
+	Expanded,
+}
+
 Window_Config :: struct {
 	width:        i32,
 	height:       i32,
@@ -97,6 +103,24 @@ Window_Config :: struct {
 	y:            i32,
 	has_position: bool,
 	maximized:    bool,
+	rail_mode:    Rail_Mode,
+}
+
+parse_rail_mode :: proc(s: string) -> Rail_Mode {
+	switch strings.to_lower(strings.trim_space(s), context.temp_allocator) {
+	case "icon", "icons", "collapsed": return .Icon
+	case "expanded", "full", "open":   return .Expanded
+	case:                              return .Hidden
+	}
+}
+
+rail_mode_to_str :: proc(m: Rail_Mode) -> string {
+	switch m {
+	case .Icon:     return "icon"
+	case .Expanded: return "expanded"
+	case .Hidden:   return "hidden"
+	}
+	return "hidden"
 }
 
 App_Config :: struct {
@@ -129,24 +153,24 @@ Identity :: struct {
 
 default_theme :: proc(allocator := context.allocator) -> Theme_Config {
 	return Theme_Config{
-		background   = strings.clone("#0D0D0F", allocator),
-		sidebar      = strings.clone("#111114", allocator),
-		surface      = strings.clone("#18181B", allocator),
-		hover        = strings.clone("#232329", allocator),
-		border       = strings.clone("#27272A", allocator),
-		text         = strings.clone("#F4F4F5", allocator),
-		muted        = strings.clone("#A1A1AA", allocator),
-		accent       = strings.clone("#F4F4F5", allocator),
-		accent_text  = strings.clone("#09090B", allocator),
-		success      = strings.clone("#34D399", allocator),
-		danger       = strings.clone("#F43F5E", allocator),
-		video        = strings.clone("#09090B", allocator),
-		corner_style = strings.clone("round", allocator),
+		background       = strings.clone("#0D0D0F", allocator),
+		sidebar          = strings.clone("#17171A", allocator),
+		surface          = strings.clone("#1F1F21", allocator),
+		hover            = strings.clone("#262628", allocator),
+		border           = strings.clone("#2E2E31", allocator),
+		text             = strings.clone("#B1B1B3", allocator),
+		muted            = strings.clone("#9C9C9E", allocator),
+		accent           = strings.clone("#8A8A8A", allocator),
+		accent_text      = strings.clone("#0D0D0F", allocator),
+		success          = strings.clone("#64D372", allocator),
+		danger           = strings.clone("#ED4952", allocator),
+		video            = strings.clone("#0D0D0F", allocator),
+		corner_style     = strings.clone("square", allocator),
 		active_theme     = strings.clone("", allocator),
 		contrast         = 0.55,
 		color_format     = 0,
 		compact          = false,
-		semantic_outline = false,
+		semantic_outline = true,
 	}
 }
 
@@ -215,6 +239,7 @@ default_config :: proc(allocator := context.allocator) -> App_Config {
 			y            = 0,
 			has_position = false,
 			maximized    = false,
+			rail_mode    = .Hidden,
 		},
 	}
 }
@@ -705,6 +730,8 @@ parse_toml :: proc(text: string, allocator := context.allocator) -> (cfg: App_Co
 				if b, bok := parse_bool(val_str); bok {
 					cfg.window.maximized = b
 				}
+			case "rail_mode":
+				cfg.window.rail_mode = parse_rail_mode(strings.trim(val_str, "\"'"))
 			}
 		case .Share_Group:
 			gi := len(cfg.share_groups) - 1
@@ -862,8 +889,8 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 	fmt.sbprintf(&b, "contrast = %.2f\ncolor_format = %d\ncompact = %v\nsemantic_outline = %v\n", clamp(t.contrast, 0.30, 1.00), clamp(t.color_format, 0, 5), t.compact, t.semantic_outline)
 
 	strings.write_string(&b, "\n[window]\n")
-	fmt.sbprintf(&b, "width = %d\nheight = %d\nmaximized = %v\n",
-		c.window.width, c.window.height, c.window.maximized)
+	fmt.sbprintf(&b, "width = %d\nheight = %d\nmaximized = %v\nrail_mode = \"%s\"\n",
+		c.window.width, c.window.height, c.window.maximized, rail_mode_to_str(c.window.rail_mode))
 	if c.window.has_position {
 		fmt.sbprintf(&b, "x = %d\ny = %d\n", c.window.x, c.window.y)
 	}

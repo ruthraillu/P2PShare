@@ -14,7 +14,7 @@ import "core:thread"
 import win "core:sys/windows"
 import "core:time"
 import "../config"
-import "../net"
+import net "../net"
 
 APP_VERSION             :: "0.14.2"
 LATEST_MANIFEST_URL     :: "https://github.com/ruthraillu/P2PShare/releases/latest/download/latest.json"

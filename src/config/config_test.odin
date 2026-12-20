@@ -113,6 +113,7 @@ test_window_config_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, def.window.height, i32(760))
 	testing.expect_value(t, def.window.has_position, false)
 	testing.expect_value(t, def.window.maximized, false)
+	testing.expect_value(t, def.window.rail_mode, Rail_Mode.Hidden)
 
 	def.window.width = 1440
 	def.window.height = 900
@@ -120,6 +121,7 @@ test_window_config_roundtrip :: proc(t: ^testing.T) {
 	def.window.y = 40
 	def.window.has_position = true
 	def.window.maximized = true
+	def.window.rail_mode = .Icon
 
 	doc := serialize_toml(&def)
 	defer delete(doc)
@@ -134,4 +136,5 @@ test_window_config_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.window.y, i32(40))
 	testing.expect_value(t, parsed.window.has_position, true)
 	testing.expect_value(t, parsed.window.maximized, true)
+	testing.expect_value(t, parsed.window.rail_mode, Rail_Mode.Icon)
 }

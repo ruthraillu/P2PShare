@@ -10,7 +10,7 @@ import "core:strings"
 import "core:sync"
 import win "core:sys/windows"
 import "core:time"
-import "../net"
+import net "../net"
 
 MAX_DIAGNOSTIC_RUNS :: 10
 

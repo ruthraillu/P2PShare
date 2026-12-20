@@ -1,4 +1,4 @@
-package net
+package psnet
 
 import "core:crypto/sha2"
 import "core:encoding/json"

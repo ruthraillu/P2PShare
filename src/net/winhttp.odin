@@ -1,4 +1,4 @@
-package net
+package psnet
 
 import "core:strconv"
 import "core:strings"

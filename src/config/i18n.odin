@@ -30,6 +30,16 @@ Tr_Key :: enum {
 	Unmute_All,
 	Leave_Room,
 	Join_Room,
+	Grid_View,
+	Focus_View,
+	Quality_Short,
+	Share_Short,
+	Stop_Short,
+	Leave_Short,
+	Unmute_Short,
+	Toggle_Rail_Tip,
+	Expand_Rail_Tip,
+	Collapse_Rail_Tip,
 	// Stage & Stream Tile
 	No_Screens_Shared,
 	Watch_Screen,
@@ -282,6 +292,16 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Unmute_All:              return pt ? "Ativar som" : "Unmute all"
 	case .Leave_Room:              return pt ? "Sair da sala" : "Leave room"
 	case .Join_Room:               return pt ? "Entrar na sala" : "Join room"
+	case .Grid_View:               return pt ? "Grade" : "Grid"
+	case .Focus_View:              return pt ? "Foco" : "Focus"
+	case .Quality_Short:           return pt ? "Qualidade" : "Quality"
+	case .Share_Short:             return pt ? "Compartilhar" : "Share"
+	case .Stop_Short:              return pt ? "Parar" : "Stop"
+	case .Leave_Short:             return pt ? "Sair" : "Leave"
+	case .Unmute_Short:            return pt ? "Ativar som" : "Unmute"
+	case .Toggle_Rail_Tip:         return pt ? "Alternar barra de usuários" : "Toggle users rail"
+	case .Expand_Rail_Tip:         return pt ? "Expandir usuários" : "Expand members"
+	case .Collapse_Rail_Tip:       return pt ? "Recolher para ícones" : "Collapse to icons"
 	case .No_Screens_Shared:       return pt ? "Nenhuma tela compartilhada ainda. Use Compartilhar tela para começar." : "No screens shared yet. Use Share screen to start."
 	case .Watch_Screen:            return pt ? "Assistir tela" : "Watch screen"
 	case .Stop_Watching:           return pt ? "Parar de assistir" : "Stop watching"

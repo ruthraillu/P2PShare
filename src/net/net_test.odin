@@ -1,4 +1,4 @@
-package net
+package psnet
 
 import "base:runtime"
 import "core:c"

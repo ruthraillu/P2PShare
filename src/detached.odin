@@ -12,7 +12,7 @@ import ui "customui:ui"
 import clay "customui:ui/clay"
 import "app"
 import "config"
-import "net"
+import net "net"
 import "platform"
 
 Detached_Window :: struct {

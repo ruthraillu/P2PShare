@@ -16,7 +16,59 @@ import ui "customui:ui"
 import clay "customui:ui/clay"
 import "app"
 import "config"
-import "net"
+import net "net"
+
+// Matches CustomUI showcase.exe default dark palette (neutral monochrome + semantic_outline).
+SHOWCASE_DARK_TOML :: `[theme]
+name = "Dark"
+mode = "dark"
+base = "#0D0D0F"
+accent = "#8A8A8A"
+contrast = 0.55
+custom_overrides = true
+semantic_outline = true
+
+[theme.colors]
+bg_0 = "#0D0D0F"
+bg_1 = "#17171A"
+bg_2 = "#1F1F21"
+bg_3 = "#262628"
+bg_input = "#121214"
+bg_control_hover = "#313133"
+bg_control_active = "#1D1D1F"
+border_subtle = "#212124"
+border_default = "#2E2E31"
+border_hover = "#434346"
+text_primary = "#B1B1B3"
+text_secondary = "#9C9C9E"
+text_muted = "#86868A"
+accent = "#86868A"
+accent_hover = "#969696"
+accent_active = "#6D6D6D"
+accent_fg = "#0D0D0F"
+primary_btn_bg = "#86868A"
+primary_btn_fg = "#0D0D0F"
+secondary_btn_bg = "#262628"
+secondary_btn_border = "#2E2E31"
+selection_bg = "#262628"
+selection_border = "#434346"
+selection_fg = "#B1B1B3"
+slider_track = "#262628"
+slider_thumb = "#86868A"
+info = "#4AAFED"
+success = "#64D372"
+warning = "#F3B037"
+danger = "#ED4952"`
+
+apply_showcase_dark_theme :: proc(app_s: ^App_State, ctx: ^ui.Context, persist := true) {
+	app_s.theme_group_auto = {}
+	_ = import_theme_toml(app_s, ctx, SHOWCASE_DARK_TOML)
+	if persist {
+		delete(app_s.cfg.theme.active_theme)
+		app_s.cfg.theme.active_theme = strings.clone("")
+		persist_config_now(app_s)
+	}
+}
 
 Palette_Group :: enum {
 	Backgrounds,
@@ -796,10 +848,27 @@ init_themes_on_startup :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		loaded_saved = load_saved_theme_by_file(app_s, ctx, app_s.cfg.theme.active_theme, false)
 	}
 	if !loaded_saved {
-		seed := current_theme_seed(app_s)
-		ui.set_theme_seed(ctx, seed)
-		sync_custom_theme_from_palette(app_s, seed, ctx.base_palette)
-		app_s.theme_palette_cache = ctx.base_palette
+		is_showcase_default := len(app_s.cfg.theme.active_theme) == 0 &&
+			app_s.theme_base_hex == 0x0D0D0F &&
+			(app_s.theme_accent_hex == 0x8A8A8A || app_s.theme_accent_hex == 0x86868A)
+		is_legacy_default := len(app_s.cfg.theme.active_theme) == 0 &&
+			app_s.theme_base_hex == 0x0D0D0F &&
+			app_s.theme_accent_hex == 0xF4F4F5 &&
+			!app_s.cfg.theme.semantic_outline
+		if is_showcase_default || is_legacy_default {
+			apply_showcase_dark_theme(app_s, ctx, false)
+			if is_legacy_default {
+				app_s.theme_shape_idx = 2
+				delete(app_s.cfg.theme.corner_style)
+				app_s.cfg.theme.corner_style = strings.clone("square")
+				ui.set_shape(ctx, .Square)
+			}
+		} else {
+			seed := current_theme_seed(app_s)
+			ui.set_theme_seed(ctx, seed)
+			sync_custom_theme_from_palette(app_s, seed, ctx.base_palette)
+			app_s.theme_palette_cache = ctx.base_palette
+		}
 	}
 }
 
@@ -928,7 +997,7 @@ render_appearance_settings :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		if ui.settings_row(ctx, config.tr(lang, .Builtin_Presets), config.tr(lang, .Builtin_Presets_Hint)) {
 			if clay.UI()({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, childGap = u16(m.gap), childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
 				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##th_dark", config.tr(lang, .Theme_Dark)), .Secondary)) {
-					apply_builtin_theme_seed(app_s, ctx, ui.THEME_CUI_DARK, "Dark")
+					apply_showcase_dark_theme(app_s, ctx, true)
 				}
 				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##th_light", config.tr(lang, .Theme_Light)), .Secondary)) {
 					apply_builtin_theme_seed(app_s, ctx, ui.THEME_CUI_LIGHT, "Light")
@@ -1313,7 +1382,7 @@ render_command_palette :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		sync_detached_themes(app_s, ctx)
 		persist_config_now(app_s)
 	case .Preset_Dark:
-		apply_builtin_theme_seed(app_s, ctx, ui.THEME_CUI_DARK, "Dark")
+		apply_showcase_dark_theme(app_s, ctx, true)
 	case .Preset_Light:
 		apply_builtin_theme_seed(app_s, ctx, ui.THEME_CUI_LIGHT, "Light")
 	case .Preset_HC:

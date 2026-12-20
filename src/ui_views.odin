@@ -16,11 +16,11 @@ import ui "customui:ui"
 import clay "customui:ui/clay"
 import "app"
 import "config"
-import "net"
+import net "net"
 import "ops"
 import "platform"
 
-VIDEO_BG_COLOR :: [4]f32{9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 1.0}
+VIDEO_BG_COLOR :: [4]f32{13.0 / 255.0, 13.0 / 255.0, 15.0 / 255.0, 1.0}
 
 hex_u32_to_str :: proc(c: u32, allocator := context.allocator) -> string {
 	return fmt.aprintf("#%06X", c & 0xFFFFFF, allocator = allocator)
@@ -842,24 +842,66 @@ collect_stream_tiles :: proc(app_s: ^App_State, allocator := context.temp_alloca
 	return items
 }
 
-sidebar_width :: proc(ctx: ^ui.Context) -> f32 {
-	return ctx.window_w < 1100 ? 184 : 208
-}
-
-room_footer_height :: proc(ctx: ^ui.Context) -> f32 {
+sidebar_width :: proc(app_s: ^App_State, ctx: ^ui.Context) -> f32 {
 	m := ui.metrics(ctx)
-	return max(math.round(44 * m.scale), m.control_h + 12)
+	switch app_s.cfg.window.rail_mode {
+	case .Icon:     return math.round(44 * m.scale)
+	case .Expanded: return math.round(196 * m.scale)
+	case .Hidden:   return 0
+	}
+	return 0
+}
+
+top_bar_height :: proc(ctx: ^ui.Context) -> f32 {
+	m := ui.metrics(ctx)
+	return max(math.round(34 * m.scale), math.round(28 * m.scale))
+}
+
+compact_bar_metrics :: proc(ctx: ^ui.Context) -> ui.UI_Metrics {
+	m := ui.metrics(ctx)
+	bm := m
+	bm.control_h = max(math.round(24 * m.scale), 22)
+	bm.pad_x = max(math.round(8 * m.scale), 6)
+	bm.pad_y = max(math.round(3 * m.scale), 2)
+	bm.gap = max(math.round(5 * m.scale), 4)
+	bm.font_size_md = max(m.font_size_sm, 11)
+	if bm.radius_pill > 900 {
+		bm.radius_md = min(bm.radius_md, 4)
+	}
+	return bm
+}
+
+cycle_rail_mode :: proc(app_s: ^App_State) {
+	switch app_s.cfg.window.rail_mode {
+	case .Hidden:   app_s.cfg.window.rail_mode = .Icon
+	case .Icon:     app_s.cfg.window.rail_mode = .Expanded
+	case .Expanded: app_s.cfg.window.rail_mode = .Hidden
+	}
+	persist_config_now(app_s)
+}
+
+set_rail_mode :: proc(app_s: ^App_State, mode: config.Rail_Mode) {
+	if app_s.cfg.window.rail_mode != mode {
+		app_s.cfg.window.rail_mode = mode
+		persist_config_now(app_s)
+	}
 }
 
 // ============================================================================
-// Left Sidebar (Users + Room Selector + Profile Footer)
+// Collapsible Left Rail (Hidden default / 44px Icons / 196px Expanded)
 // ============================================================================
 
-render_sidebar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
+render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
+	mode := app_s.cfg.window.rail_mode
+	if mode == .Hidden { return }
+
 	m := ui.metrics(ctx)
 	p := ui.palette(ctx)
 	lang := app_s.cfg.language
-	sw := sidebar_width(ctx)
+	sw := sidebar_width(app_s, ctx)
+	hdr_h := top_bar_height(ctx)
+	expanded := mode == .Expanded
+	user_count := app_s.snap.in_room ? len(app_s.snap.members) : 0
 
 	if clay.UI()({
 		layout = {
@@ -869,18 +911,39 @@ render_sidebar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		backgroundColor = p.bg_1,
 		border          = {color = p.border_subtle, width = {right = 1}},
 	}) {
-		// USERS / N header
+		// Header aligned with top bar
 		if clay.UI()({
 			layout = {
-				sizing  = {width = clay.SizingGrow(), height = clay.SizingFit()},
-				padding = {left = 16, right = 16, top = 16, bottom = 10},
+				sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(hdr_h)},
+				padding         = expanded ? clay.Padding{left = 10, right = 6} : clay.Padding{},
+				childAlignment  = expanded ? clay.ChildAlignment{y = .Center} : clay.ChildAlignment{x = .Center, y = .Center},
+				layoutDirection = .LeftToRight,
 			},
+			border = {color = p.border_subtle, width = {bottom = 1}},
 		}) {
-			user_count := app_s.snap.in_room ? len(app_s.snap.members) : 0
-			clay.TextDynamic(fmt.tprintf(config.tr(lang, .Users_Count_Fmt), user_count), clay.TextElementConfig{
-				textColor = p.text_secondary,
-				fontSize  = m.font_size_xs,
-			})
+			if expanded {
+				clay.TextDynamic(fmt.tprintf(config.tr(lang, .Users_Count_Fmt), user_count), clay.TextElementConfig{
+					textColor = p.text_secondary,
+					fontSize  = m.font_size_xs,
+					wrapMode  = .None,
+				})
+				if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+				col_sig := ui.icon_button(ctx, "##rail_collapse", ui.ICON_CHEVRON_LEFT, .Ghost, 24)
+				if ui.hovering(col_sig) {
+					ui.tooltip(ctx, col_sig.key, config.tr(lang, .Collapse_Rail_Tip))
+				}
+				if ui.clicked(col_sig) {
+					set_rail_mode(app_s, .Icon)
+				}
+			} else {
+				exp_sig := ui.icon_button(ctx, "##rail_expand", ui.ICON_CHEVRON_RIGHT, .Ghost, 24)
+				if ui.hovering(exp_sig) {
+					ui.tooltip(ctx, exp_sig.key, config.tr(lang, .Expand_Rail_Tip))
+				}
+				if ui.clicked(exp_sig) {
+					set_rail_mode(app_s, .Expanded)
+				}
+			}
 		}
 
 		// Scrollable Members List
@@ -894,72 +957,92 @@ render_sidebar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 
 					raw_name := member.name
 					if is_local {
-						raw_name = len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : "You"
+						raw_name = len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : config.tr(lang, .You_Fallback)
 					}
+					av_tex, av_uv := peer_avatar_tex(app_s, member.id, is_local)
+					dot_col := member.sharing ? p.success : [4]f32{0, 0, 0, 0}
 
-					if clay.UI(ui.clay_id(row_key))({
-						layout = {
-							sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(52)},
-							padding         = {left = 12, right = 10, top = 6, bottom = 6},
-							childGap        = 10,
-							childAlignment  = {y = .Center},
-							layoutDirection = .LeftToRight,
-						},
-						backgroundColor = row_bg,
-						cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
-					}) {
-						av_tex, av_uv := peer_avatar_tex(app_s, member.id, is_local)
-						_ = ui.avatar(ctx, fmt.tprintf("##m_av_%d", idx), av_tex, initials_for(raw_name), 38, av_uv)
-
-						if clay.UI()({
+					if expanded {
+						if clay.UI(ui.clay_id(row_key))({
 							layout = {
-								sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-								childGap        = 2,
-								layoutDirection = .TopToBottom,
+								sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(44 * m.scale))},
+								padding         = {left = 8, right = 8, top = 4, bottom = 4},
+								childGap        = 8,
+								childAlignment  = {y = .Center},
+								layoutDirection = .LeftToRight,
 							},
+							backgroundColor = row_bg,
+							cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
 						}) {
-							if is_local {
-								disp := fmt.tprintf("%s%s", raw_name, config.tr(lang, .You_Tag))
-								clay.TextDynamic(disp, clay.TextElementConfig{
-									textColor = p.text_primary,
-									fontSize  = m.font_size_md,
-									wrapMode  = .None,
-								})
-							} else if nick, has_nick := peer_nickname_lookup(app_s, member.id); has_nick {
-								if clay.UI()({
-									layout = {
-										sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-										layoutDirection = .LeftToRight,
-									},
-									clip = {horizontal = true},
-								}) {
-									clay.TextDynamic(raw_name, clay.TextElementConfig{
+							_ = ui.avatar(ctx, fmt.tprintf("##m_av_%d", idx), av_tex, initials_for(raw_name), math.round(28 * m.scale), av_uv, dot_col)
+
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+									childGap        = 1,
+									layoutDirection = .TopToBottom,
+								},
+								clip = {horizontal = true},
+							}) {
+								if is_local {
+									clay.TextDynamic(fmt.tprintf("%s%s", raw_name, config.tr(lang, .You_Tag)), clay.TextElementConfig{
 										textColor = p.text_primary,
-										fontSize  = m.font_size_md,
+										fontSize  = m.font_size_sm,
 										wrapMode  = .None,
 									})
-									clay.TextDynamic(fmt.tprintf(" (%s)", nick), clay.TextElementConfig{
-										textColor = p.text_secondary,
+								} else if nick, has_nick := peer_nickname_lookup(app_s, member.id); has_nick {
+									if clay.UI()({
+										layout = {
+											sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+											layoutDirection = .LeftToRight,
+										},
+										clip = {horizontal = true},
+									}) {
+										clay.TextDynamic(raw_name, clay.TextElementConfig{
+											textColor = p.text_primary,
+											fontSize  = m.font_size_sm,
+											wrapMode  = .None,
+										})
+										clay.TextDynamic(fmt.tprintf(" (%s)", nick), clay.TextElementConfig{
+											textColor = p.text_secondary,
+											fontSize  = m.font_size_xs,
+											wrapMode  = .None,
+										})
+									}
+									if ui.hovering(row_sig) {
+										ui.tooltip(ctx, row_key, fmt.tprintf("%s (%s)", raw_name, nick))
+									}
+								} else {
+									clay.TextDynamic(raw_name, clay.TextElementConfig{
+										textColor = p.text_primary,
 										fontSize  = m.font_size_sm,
 										wrapMode  = .None,
 									})
 								}
-								if ui.hovering(row_sig) {
-									ui.tooltip(ctx, row_key, fmt.tprintf("%s (%s)", raw_name, nick))
-								}
-							} else {
-								clay.TextDynamic(raw_name, clay.TextElementConfig{
-									textColor = p.text_primary,
-									fontSize  = m.font_size_md,
+								st_txt := member.sharing ? config.tr(lang, .Sharing_Screen) : config.tr(lang, .In_Room)
+								st_col := member.sharing ? p.success : p.text_muted
+								clay.TextDynamic(st_txt, clay.TextElementConfig{
+									textColor = st_col,
+									fontSize  = m.font_size_xs,
 									wrapMode  = .None,
 								})
 							}
+						}
+					} else {
+						if clay.UI(ui.clay_id(row_key))({
+							layout = {
+								sizing         = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(38 * m.scale))},
+								childAlignment = {x = .Center, y = .Center},
+							},
+							backgroundColor = row_bg,
+							cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
+						}) {
+							_ = ui.avatar(ctx, fmt.tprintf("##m_av_%d", idx), av_tex, initials_for(raw_name), math.round(28 * m.scale), av_uv, dot_col)
+						}
+						if ui.hovering(row_sig) {
+							tip_name := format_peer_label(app_s, member.id, raw_name, is_local)
 							st_txt := member.sharing ? config.tr(lang, .Sharing_Screen) : config.tr(lang, .In_Room)
-							st_col := member.sharing ? p.success : p.text_secondary
-							clay.TextDynamic(st_txt, clay.TextElementConfig{
-								textColor = st_col,
-								fontSize  = m.font_size_xs,
-							})
+							ui.tooltip(ctx, row_key, fmt.tprintf("%s — %s", tip_name, st_txt))
 						}
 					}
 
@@ -970,73 +1053,104 @@ render_sidebar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			}
 		}
 
-		// Pinned Room Selector above bottom divider
-		if clay.UI()({
-			layout = {
-				sizing  = {width = clay.SizingGrow(), height = clay.SizingFit()},
-				padding = {left = 10, right = 10, top = 4, bottom = 6},
-			},
-		}) {
-			rs_key, _ := ui.key_from_string("##room_selector")
-			rs_sig := ui.signal_from_key(ctx, rs_key)
-			rs_bg := ui.hovering(rs_sig) ? p.bg_3 : [4]f32{0, 0, 0, 0}
-
-			if clay.UI(ui.clay_id(rs_key))({
+		// Bottom Room Selector + Self / Settings Footer (no duplicates with top bar)
+		ui.hairline(ctx, 0)
+		rm_name := len(app_s.cfg.room_name) > 0 ? app_s.cfg.room_name : "screen-lounge"
+		if expanded {
+			if clay.UI()({
 				layout = {
-					sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(36)},
-					padding         = {left = 8, right = 8, top = 3, bottom = 3},
+					sizing  = {width = clay.SizingGrow(), height = clay.SizingFit()},
+					padding = {left = 6, right = 6, top = 6, bottom = 4},
+				},
+			}) {
+				rs_key, _ := ui.key_from_string("##room_selector")
+				rs_sig := ui.signal_from_key(ctx, rs_key)
+				rs_bg := ui.hovering(rs_sig) ? p.bg_3 : [4]f32{0, 0, 0, 0}
+				if clay.UI(ui.clay_id(rs_key))({
+					layout = {
+						sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(30 * m.scale))},
+						padding         = {left = 6, right = 6},
+						childAlignment  = {y = .Center},
+						layoutDirection = .LeftToRight,
+					},
+					backgroundColor = rs_bg,
+					cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
+				}) {
+					clay.TextDynamic(fmt.tprintf("# %s", rm_name), clay.TextElementConfig{
+						textColor = p.text_primary,
+						fontId    = ui.FONT_ID_MONO,
+						fontSize  = m.font_size_sm,
+						wrapMode  = .None,
+					})
+					if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+					ui.icon(ctx, ui.ICON_PENCIL, 12, p.text_secondary)
+				}
+				if ui.clicked(rs_sig) {
+					open_room_dialog(app_s)
+				}
+			}
+
+			if clay.UI()({
+				layout = {
+					sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(38 * m.scale))},
+					padding         = {left = 8, right = 6, bottom = 4},
+					childGap        = 8,
 					childAlignment  = {y = .Center},
 					layoutDirection = .LeftToRight,
 				},
-				backgroundColor = rs_bg,
-				cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
 			}) {
-				if clay.UI()({
+				uname := len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : config.tr(lang, .You_Fallback)
+				_ = ui.avatar(ctx, "##self_footer_av", app_s.avatar_tex, initials_for(uname), math.round(24 * m.scale), app_s.avatar_uv)
+				clay.TextDynamic(uname, clay.TextElementConfig{
+					textColor = p.text_primary,
+					fontSize  = m.font_size_sm,
+					wrapMode  = .None,
+				})
+				if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+				if ui.clicked(ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Secondary, 26)) {
+					open_settings_dialog(app_s)
+				}
+			}
+		} else {
+			if clay.UI()({
+				layout = {
+					sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+					padding         = {top = 6, bottom = 6},
+					childGap        = 4,
+					childAlignment  = {x = .Center},
+					layoutDirection = .TopToBottom,
+				},
+			}) {
+				rs_key, _ := ui.key_from_string("##room_selector")
+				rs_sig := ui.signal_from_key(ctx, rs_key)
+				if clay.UI(ui.clay_id(rs_key))({
 					layout = {
-						sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-						childGap        = 1,
-						layoutDirection = .TopToBottom,
+						sizing         = {width = clay.SizingFixed(28), height = clay.SizingFixed(28)},
+						childAlignment = {x = .Center, y = .Center},
 					},
+					backgroundColor = ui.hovering(rs_sig) ? p.bg_3 : [4]f32{0, 0, 0, 0},
+					cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
 				}) {
-					clay.TextDynamic(config.tr(lang, .Room_Section), clay.TextElementConfig{
-						textColor = p.text_secondary,
-						fontSize  = max(m.font_size_xs - 2, 9),
-					})
-					rm_name := len(app_s.cfg.room_name) > 0 ? app_s.cfg.room_name : "screen-lounge"
-					clay.TextDynamic(fmt.tprintf("# %s", rm_name), clay.TextElementConfig{
+					clay.TextDynamic("#", clay.TextElementConfig{
 						textColor = p.text_primary,
+						fontId    = ui.FONT_ID_MONO,
 						fontSize  = m.font_size_md,
 					})
 				}
-				ui.icon(ctx, ui.ICON_PENCIL, 13, p.text_secondary)
-			}
+				if ui.hovering(rs_sig) {
+					ui.tooltip(ctx, rs_key, fmt.tprintf("# %s", rm_name))
+				}
+				if ui.clicked(rs_sig) {
+					open_room_dialog(app_s)
+				}
 
-			if ui.clicked(rs_sig) {
-				open_room_dialog(app_s)
-			}
-		}
-
-		ui.hairline(ctx, 0)
-
-		// 44px Profile Footer
-		if clay.UI()({
-			layout = {
-				sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(44)},
-				padding         = {left = 10, right = 10},
-				childGap        = 8,
-				childAlignment  = {y = .Center},
-				layoutDirection = .LeftToRight,
-			},
-		}) {
-			uname := len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : "You"
-			_ = ui.avatar(ctx, "##self_footer_av", app_s.avatar_tex, initials_for(uname), 28, app_s.avatar_uv)
-			clay.TextDynamic(uname, clay.TextElementConfig{
-				textColor = p.text_primary,
-				fontSize  = m.font_size_md,
-			})
-			if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
-			if ui.clicked(ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Secondary, 32)) {
-				open_settings_dialog(app_s)
+				set_sig := ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Secondary, 28)
+				if ui.hovering(set_sig) {
+					ui.tooltip(ctx, set_sig.key, config.tr(lang, .Settings))
+				}
+				if ui.clicked(set_sig) {
+					open_settings_dialog(app_s)
+				}
 			}
 		}
 	}
@@ -1059,10 +1173,11 @@ render_stream_tile :: proc(
 	m := ui.metrics(ctx)
 	lang := app_s.cfg.language
 
-	meta_h: f32 = small ? 30 : 44
+	meta_h: f32 = small ? max(math.round(22 * m.scale), 20) : max(math.round(28 * m.scale), 26)
 	video_h := max(tile_h - meta_h, 24)
 	brd_col := focused ? p.border_hover : p.border_subtle
-	brd_w := u16(focused ? 2 : 1)
+	brd_w := u16(1)
+	tile_rad := m.radius_sm
 
 	if clay.UI()({
 		layout = {
@@ -1070,7 +1185,7 @@ render_stream_tile :: proc(
 			layoutDirection = .TopToBottom,
 		},
 		backgroundColor = VIDEO_BG_COLOR,
-		cornerRadius    = clay.CornerRadiusAll(m.radius_lg),
+		cornerRadius    = clay.CornerRadiusAll(tile_rad),
 		border          = {color = brd_col, width = clay.BorderOutside(brd_w)},
 	}) {
 		vid_key, _ := ui.key_from_string(fmt.tprintf("##tile_vid_%d_%v", tile_idx, small))
@@ -1088,7 +1203,7 @@ render_stream_tile :: proc(
 				layoutDirection = .TopToBottom,
 			},
 			backgroundColor = VIDEO_BG_COLOR,
-			cornerRadius    = {m.radius_lg, m.radius_lg, 0, 0},
+			cornerRadius    = {tile_rad, tile_rad, 0, 0},
 		}) {
 			if item.detached {
 				clay.TextDynamic(config.tr(lang, .Show_Window), clay.TextElementConfig{
@@ -1099,12 +1214,12 @@ render_stream_tile :: proc(
 				view, has_view := app.video_receiver_get_view(&app_s.receiver, item.peer_id)
 				prev, has_prev := app_s.peer_previews[item.peer_id]
 				if item.watching && has_view && view.tex != ui.TEXTURE_INVALID {
-					scale := min(max(tile_w - 4, 1) / max(f32(view.width), 1), max(video_h - 4, 1) / max(f32(view.height), 1))
+					scale := min(max(tile_w - 2, 1) / max(f32(view.width), 1), max(video_h - 2, 1) / max(f32(view.height), 1))
 					draw_w := max(f32(view.width) * scale, 16)
 					draw_h := max(f32(view.height) * scale, 16)
 					_ = ui.image(ctx, fmt.tprintf("##tile_img_%d_%v", tile_idx, small), view.tex, draw_w, draw_h)
 				} else if has_prev && prev.tex != ui.TEXTURE_INVALID && prev.w > 0 && prev.h > 0 {
-					scale := min(max(tile_w - 4, 1) / f32(prev.w), max(video_h - 4, 1) / f32(prev.h))
+					scale := min(max(tile_w - 2, 1) / f32(prev.w), max(video_h - 2, 1) / f32(prev.h))
 					draw_w := max(f32(prev.w) * scale, 16)
 					draw_h := max(f32(prev.h) * scale, 16)
 					_ = ui.image(ctx, fmt.tprintf("##tile_prev_%d_%v", tile_idx, small), prev.tex, draw_w, draw_h)
@@ -1134,7 +1249,7 @@ render_stream_tile :: proc(
 				}
 			} else {
 				if !item.in_standby && !app_s.local_preview_hidden && app_s.local_preview_tex.handle != ui.TEXTURE_INVALID && app_s.local_preview_tex.width > 0 && app_s.local_preview_tex.height > 0 {
-					scale := min(max(tile_w - 4, 1) / f32(app_s.local_preview_tex.width), max(video_h - 4, 1) / f32(app_s.local_preview_tex.height))
+					scale := min(max(tile_w - 2, 1) / f32(app_s.local_preview_tex.width), max(video_h - 2, 1) / f32(app_s.local_preview_tex.height))
 					draw_w := max(f32(app_s.local_preview_tex.width) * scale, 16)
 					draw_h := max(f32(app_s.local_preview_tex.height) * scale, 16)
 					_ = ui.image(ctx, fmt.tprintf("##tile_local_%d_%v", tile_idx, small), app_s.local_preview_tex.handle, draw_w, draw_h)
@@ -1167,26 +1282,33 @@ render_stream_tile :: proc(
 			}
 		}
 
-		// 44px / 30px Stream Footer
+		// Slim single-row stream bar
 		if clay.UI()({
 			layout = {
 				sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(meta_h)},
-				padding         = {left = 10, right = 10},
-				childGap        = 8,
+				padding         = {left = 8, right = 6},
+				childGap        = 6,
 				childAlignment  = {y = .Center},
 				layoutDirection = .LeftToRight,
 			},
-			backgroundColor = p.bg_2,
-			cornerRadius    = {0, 0, m.radius_lg, m.radius_lg},
+			backgroundColor = p.bg_1,
+			cornerRadius    = {0, 0, tile_rad, tile_rad},
+			border          = {color = p.border_subtle, width = {top = 1}},
 		}) {
 			if small {
 				clay.TextDynamic(disp_name, clay.TextElementConfig{
 					textColor = p.text_primary,
 					fontSize  = m.font_size_xs,
+					wrapMode  = .None,
 				})
 			} else {
+				bm := compact_bar_metrics(ctx)
+				bm.control_h = max(meta_h - 6, 20)
+				ui.push_metrics(ctx, bm)
+				defer ui.pop_metrics(ctx)
+
 				av_tex, av_uv := peer_avatar_tex(app_s, item.peer_id, item.is_local)
-				av_sig := ui.avatar(ctx, fmt.tprintf("##sf_av_%d", tile_idx), av_tex, initials_for(item.name), 30, av_uv)
+				av_sig := ui.avatar(ctx, fmt.tprintf("##sf_av_%d", tile_idx), av_tex, initials_for(item.name), math.round(18 * m.scale), av_uv)
 				if ui.clicked(av_sig) {
 					open_profile_viewer(app_s, item.peer_id, item.name, true)
 				}
@@ -1194,17 +1316,21 @@ render_stream_tile :: proc(
 				if clay.UI()({
 					layout = {
 						sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-						layoutDirection = .TopToBottom,
+						childGap        = 8,
+						childAlignment  = {y = .Center},
+						layoutDirection = .LeftToRight,
 					},
+					clip = {horizontal = true},
 				}) {
 					clay.TextDynamic(disp_name, clay.TextElementConfig{
 						textColor = p.text_primary,
 						fontSize  = m.font_size_sm,
 						wrapMode  = .None,
 					})
-					if len(item.stats) > 0 {
+					if len(item.stats) > 0 && tile_w >= 440 {
 						clay.TextDynamic(item.stats, clay.TextElementConfig{
-							textColor = p.text_secondary,
+							textColor = p.text_muted,
+							fontId    = ui.FONT_ID_MONO,
 							fontSize  = m.font_size_xs,
 							wrapMode  = .None,
 						})
@@ -1228,6 +1354,7 @@ render_stream_tile :: proc(
 					}
 				}
 
+				btn_sz := max(meta_h - 6, 20)
 				if item.detached {
 					if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sf_show_%d", config.tr(lang, .Show_Window), tile_idx), .Secondary)) {
 						_ = open_detached_window(app_s, item.peer_id, disp_name)
@@ -1235,30 +1362,28 @@ render_stream_tile :: proc(
 				} else {
 					if !item.is_local && item.watching {
 						pa := get_or_create_peer_audio(app_s, item.peer_id)
-						fader_w: f32 = tile_w < 460 ? 34 * m.scale : (tile_w < 580 ? 120 * m.scale : 172 * m.scale)
+						fader_w: f32 = tile_w < 380 ? 28 * m.scale : (tile_w < 540 ? 112 * m.scale : 158 * m.scale)
 						wheel_step := f32(max(app_s.cfg.volume_step_percent, 1))
 						if clay.UI()({layout = {sizing = {width = clay.SizingFixed(fader_w), height = clay.SizingFit()}}}) {
 							if ui.audio_fader(ctx, fmt.tprintf("##sf_fader_%d", tile_idx), &pa.volume, &pa.muted, 0, 200, wheel_step) {
 								app.audio_runtime_set_peer_gain(&app_s.audio_rt, item.peer_id, pa.volume, pa.muted)
 							}
 						}
-						if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sf_stop_%d", config.tr(lang, .Stop_Watching), tile_idx), .Secondary)) {
+						stop_sig := ui.icon_button(ctx, fmt.tprintf("##sf_stop_%d", tile_idx), ui.ICON_X, .Ghost, btn_sz)
+						if ui.hovering(stop_sig) {
+							ui.tooltip(ctx, stop_sig.key, config.tr(lang, .Stop_Watching))
+						}
+						if ui.clicked(stop_sig) {
 							toggle_watch_peer(app_s, item.peer_id, false)
 						}
 					} else if item.is_local {
 						prev_icon := app_s.local_preview_hidden ? ui.ICON_EYE : ui.ICON_EYE_OFF
 						prev_lbl := app_s.local_preview_hidden ? config.tr(lang, .Show_Preview) : config.tr(lang, .Hide_Preview)
-						toggled_prev := false
-						if tile_w < 500 {
-							psig := ui.icon_button(ctx, "##sf_prev_loc", prev_icon, .Secondary, 32)
-							if ui.hovering(psig) {
-								ui.tooltip(ctx, psig.key, prev_lbl)
-							}
-							toggled_prev = ui.clicked(psig)
-						} else {
-							toggled_prev = ui.clicked(ui.button(ctx, fmt.tprintf("%s##sf_prev_loc", prev_lbl), .Secondary, prev_icon))
+						psig := ui.icon_button(ctx, "##sf_prev_loc", prev_icon, .Ghost, btn_sz)
+						if ui.hovering(psig) {
+							ui.tooltip(ctx, psig.key, prev_lbl)
 						}
-						if toggled_prev {
+						if ui.clicked(psig) {
 							app_s.local_preview_hidden = !app_s.local_preview_hidden
 							app_s.cfg.hide_local_preview = app_s.local_preview_hidden
 							app.video_publisher_set_preview_enabled(&app_s.publisher, !app_s.local_preview_hidden)
@@ -1267,12 +1392,12 @@ render_stream_tile :: proc(
 							}
 							persist_config_now(app_s)
 						}
-						if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sf_stop_loc", config.tr(lang, .Stop_Sharing)), .Destructive)) {
+						if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sf_stop_loc", config.tr(lang, .Stop_Short)), .Destructive)) {
 							app.video_publisher_stop(&app_s.publisher)
 						}
 					}
 					if !item.is_local && item.watching {
-						pop_sig := ui.icon_button(ctx, fmt.tprintf("##sf_pop_%d", tile_idx), ui.ICON_EXTERNAL_LINK, .Secondary, 32)
+						pop_sig := ui.icon_button(ctx, fmt.tprintf("##sf_pop_%d", tile_idx), ui.ICON_EXTERNAL_LINK, .Ghost, btn_sz)
 						if ui.hovering(pop_sig) {
 							ui.tooltip(ctx, pop_sig.key, config.tr(lang, .Detach_Window))
 						}
@@ -1280,7 +1405,7 @@ render_stream_tile :: proc(
 							_ = open_detached_window(app_s, item.peer_id, disp_name)
 						}
 					}
-					full_sig := ui.icon_button(ctx, fmt.tprintf("##sf_full_%d", tile_idx), ui.ICON_MAXIMIZE_2, .Secondary, 32)
+					full_sig := ui.icon_button(ctx, fmt.tprintf("##sf_full_%d", tile_idx), ui.ICON_MAXIMIZE_2, .Ghost, btn_sz)
 					if ui.hovering(full_sig) {
 						ui.tooltip(ctx, full_sig.key, config.tr(lang, .Fullscreen))
 					}
@@ -1298,135 +1423,124 @@ render_stream_tile :: proc(
 	}
 }
 
-render_room_footer :: proc(app_s: ^App_State, ctx: ^ui.Context) {
-	m := ui.metrics(ctx)
+// ============================================================================
+// Top Bar (Option A Full-Bleed Header — no duplicate chrome when rail is open)
+// ============================================================================
+
+render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	p := ui.palette(ctx)
 	lang := app_s.cfg.language
 	pub_st := app.video_publisher_stats(&app_s.publisher, context.temp_allocator)
-	compact := ctx.window_w < 980
+	compact := ctx.window_w < 860
+	rail_open := app_s.cfg.window.rail_mode != .Hidden
+	user_count := app_s.snap.in_room ? len(app_s.snap.members) : 0
 
 	if clay.UI()({
 		layout = {
-			sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(room_footer_height(ctx))},
-			padding         = {left = 12, right = 12},
-			childGap        = 10,
+			sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(top_bar_height(ctx))},
+			padding         = {left = 8, right = 8},
+			childGap        = 6,
 			childAlignment  = {y = .Center},
 			layoutDirection = .LeftToRight,
 		},
-		backgroundColor = p.bg_0,
-		border          = {color = p.border_subtle, width = {top = 1}},
+		backgroundColor = p.bg_1,
+		border          = {color = p.border_subtle, width = {bottom = 1}},
 	}) {
-		// Check remote peers for Mute All / Unmute All
-		has_remote := false
-		all_muted := true
-		for mem in app_s.snap.members {
-			if mem.id == app_s.snap.local_id { continue }
-			has_remote = true
-			if !get_or_create_peer_audio(app_s, mem.id).muted {
-				all_muted = false
-			}
+		bm := compact_bar_metrics(ctx)
+		ui.push_metrics(ctx, bm)
+		defer ui.pop_metrics(ctx)
+
+		// Rail cycle toggle: Hidden -> Icon (44px) -> Expanded (196px) -> Hidden
+		rail_lbl := fmt.tprintf("%d##top_rail_btn", user_count)
+		rail_sig := ui.button(ctx, rail_lbl, rail_open ? .Secondary : .Ghost, ui.ICON_PANEL_LEFT, "", rail_open)
+		if ui.hovering(rail_sig) {
+			ui.tooltip(ctx, rail_sig.key, config.tr(lang, .Toggle_Rail_Tip))
+		}
+		if ui.clicked(rail_sig) {
+			cycle_rail_mode(app_s)
 		}
 
-		// Grouped [ All screens | Mute all ] container (standalone All screens when alone)
-		if has_remote {
-			if clay.UI()({
+		// Room switcher lives in top bar only when rail is hidden
+		if !rail_open {
+			rm_name := len(app_s.cfg.room_name) > 0 ? app_s.cfg.room_name : "screen-lounge"
+			rm_key, _ := ui.key_from_string("##top_room_btn")
+			rm_sig := ui.signal_from_key(ctx, rm_key)
+			if clay.UI(ui.clay_id(rm_key))({
 				layout = {
-					sizing          = {width = clay.SizingFit(), height = clay.SizingFixed(m.control_h)},
-					padding         = {left = 2, right = 2, top = 2, bottom = 2},
-					childGap        = 2,
+					sizing          = {width = clay.SizingFit(), height = clay.SizingFixed(bm.control_h)},
+					padding         = {left = 8, right = 7},
+					childGap        = 6,
 					childAlignment  = {y = .Center},
 					layoutDirection = .LeftToRight,
 				},
-				backgroundColor = p.bg_2,
-				cornerRadius    = clay.CornerRadiusAll(m.radius_pill > 900 ? m.control_h * 0.5 : m.radius_md),
-				border          = {color = p.border_default, width = clay.BorderOutside(1)},
+				backgroundColor = ui.hovering(rm_sig) ? p.bg_3 : [4]f32{0, 0, 0, 0},
+				cornerRadius    = clay.CornerRadiusAll(bm.radius_md),
 			}) {
-				inner_m := m
-				inner_m.control_h = max(m.control_h - 4, 24)
-				inner_m.radius_md = max(m.radius_md - 2, 2)
-				ui.push_metrics(ctx, inner_m)
-				defer ui.pop_metrics(ctx)
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_grid", config.tr(lang, .All_Screens)), .Ghost, ui.ICON_LAYOUT_GRID)) {
+				clay.TextDynamic(fmt.tprintf("# %s", rm_name), clay.TextElementConfig{
+					textColor = p.text_primary,
+					fontId    = ui.FONT_ID_MONO,
+					fontSize  = bm.font_size_md,
+					wrapMode  = .None,
+				})
+				ui.icon(ctx, ui.ICON_PENCIL, 11, p.text_secondary)
+			}
+			if ui.clicked(rm_sig) {
+				open_room_dialog(app_s)
+			}
+		}
+
+		if app_s.snap.in_room {
+			ui.separator(ctx, .Vertical, 6)
+
+			tiles := collect_stream_tiles(app_s, context.temp_allocator)
+			in_focus := len(app_s.focus_peer) > 0
+			view_idx := in_focus ? 1 : 0
+			mode_labels := []string{config.tr(lang, .Grid_View), config.tr(lang, .Focus_View)}
+			if ui.segmented_control(ctx, "##top_view_mode", mode_labels, &view_idx) {
+				if view_idx == 0 {
 					delete(app_s.focus_peer)
 					app_s.focus_peer = ""
+				} else if len(tiles) > 0 && len(app_s.focus_peer) == 0 {
+					app_s.focus_peer = strings.clone(tiles[0].peer_id)
 				}
-				if clay.UI()({
-					layout = {sizing = {width = clay.SizingFixed(1), height = clay.SizingFixed(math.round(18 * m.scale))}},
-					backgroundColor = p.border_default,
-				}) {}
-				mute_str := config.tr(lang, .Mute_All)
-				unmute_str := config.tr(lang, .Unmute_All)
-				mute_lbl := compact ? "" : (all_muted ? unmute_str : mute_str)
+			}
+		}
+
+		if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+
+		// Conditional Update button
+		up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
+		if up.phase == .Available || up.phase == .Downloading || up.phase == .Ready_To_Install {
+			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_upd", config.tr_updater_status(lang, up.status_text)), .Secondary, ui.ICON_DOWNLOAD)) {
+				app_s.active_dialog = .Update
+			}
+		}
+
+		if app_s.snap.in_room {
+			has_remote := false
+			all_muted := true
+			for mem in app_s.snap.members {
+				if mem.id == app_s.snap.local_id { continue }
+				has_remote = true
+				if !get_or_create_peer_audio(app_s, mem.id).muted {
+					all_muted = false
+				}
+			}
+
+			if has_remote {
 				mute_icon := all_muted ? ui.ICON_VOLUME_X : ui.ICON_VOLUME_2
-				mute_key, _ := ui.key_from_string("##foot_mute")
-				mute_sig := ui.signal_from_key(ctx, mute_key)
-				mute_box := ui.get_box(ctx, mute_key)
-				m_hot := mute_box != nil ? mute_box.hot_t : 0
-				m_act := mute_box != nil ? mute_box.active_t : 0
-				m_foc := mute_box != nil ? mute_box.focus_t : 0
-
-				m_bg := ui.color_lerp(p.secondary_btn_bg, p.secondary_btn_hover, m_hot)
-				m_bg = ui.color_lerp(m_bg, p.secondary_btn_active, m_act)
-				m_brd := ui.color_lerp(p.secondary_btn_border, p.border_hover, m_hot)
-				m_txt := p.text_primary
-				m_ico_col := all_muted ? ui.color_lerp(p.danger, p.danger_hover, m_hot) : ui.color_lerp(p.text_secondary, m_txt, m_hot)
-
-				m_top := m_bg
-				m_bot := m_bg
-				if p.is_dark {
-					hi := inner_m.top_highlight_alpha * (1.0 + m_hot * 0.5) * (1.0 - m_act)
-					m_top = ui.color_lerp(m_bg, {1, 1, 1, m_bg.a}, hi)
-				}
-				if m_act > 0.01 {
-					m_top = ui.color_lerp(m_top, {0, 0, 0, m_bg.a}, m_act * 0.16)
-					m_bot = ui.color_lerp(m_bot, {1, 1, 1, m_bg.a}, m_act * 0.04)
-				}
-				m_extra := ui.alloc_extra(ctx, ui.Draw_Extra{
-					kind         = .Rect_Decor,
-					has_gradient = true,
-					top_color    = m_top,
-					bot_color    = m_bot,
-					has_focus    = m_foc > 0.05,
-					focus_color  = ui.color_alpha(p.focus_ring, m_foc),
-					focus_thick  = inner_m.focus_ring,
-				})
-
-				m_pill_extra := (inner_m.radius_pill > 900 && len(mute_lbl) > 0) ? math.round(4 * inner_m.scale) : 0
-				m_hpad := u16(len(mute_lbl) == 0 ? math.round(10 * inner_m.scale) : math.round(inner_m.pad_x + m_pill_extra))
-				m_gap := u16(max(math.round(6 * inner_m.scale), 4))
-				m_rad := inner_m.radius_pill > 900 ? inner_m.control_h * 0.5 : inner_m.radius_md
-				m_bw := u16(m_brd.a > 0.001 ? math.round(inner_m.border_width) : 0)
-
-				m_sizing_w := clay.SizingFit()
-				if !compact && ctx.font != nil {
-					w_mute := ui.font_atlas_measure_string(ctx.font, mute_str, inner_m.font_size_md, 0, ui.FONT_ID_TEXT).x
-					w_unmute := ui.font_atlas_measure_string(ctx.font, unmute_str, inner_m.font_size_md, 0, ui.FONT_ID_TEXT).x
-					fixed_w := math.ceil(f32(m_hpad) * 2 + f32(inner_m.font_size_md) + f32(m_gap) + max(w_mute, w_unmute) + 4)
-					m_sizing_w = clay.SizingFixed(fixed_w)
-				}
-				if clay.UI(ui.clay_id(mute_key))({
-					layout = {
-						sizing          = {width = m_sizing_w, height = clay.SizingFixed(inner_m.control_h)},
-						padding         = {left = m_hpad, right = m_hpad},
-						childGap        = m_gap,
-						childAlignment  = {x = .Center, y = .Center},
-						layoutDirection = .LeftToRight,
-					},
-					backgroundColor = m_bg,
-					cornerRadius    = clay.CornerRadiusAll(m_rad),
-					border          = {color = m_brd, width = clay.BorderOutside(m_bw)},
-					userData        = m_extra,
-				}) {
-					ui.icon(ctx, mute_icon, inner_m.font_size_md, m_ico_col)
-					if len(mute_lbl) > 0 {
-						clay.TextDynamic(mute_lbl, clay.TextElementConfig{
-							textColor = m_txt,
-							fontSize  = inner_m.font_size_md,
-							wrapMode  = .None,
-						})
+				mute_lbl := all_muted ? config.tr(lang, .Unmute_Short) : config.tr(lang, .Mute_All)
+				mute_clicked := false
+				if compact {
+					msig := ui.icon_button(ctx, "##top_mute", mute_icon, all_muted ? .Destructive : .Secondary, bm.control_h)
+					if ui.hovering(msig) {
+						ui.tooltip(ctx, msig.key, mute_lbl)
 					}
+					mute_clicked = ui.clicked(msig)
+				} else {
+					mute_clicked = ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_mute", mute_lbl), all_muted ? .Destructive : .Secondary, mute_icon))
 				}
-				if ui.clicked(mute_sig) {
+				if mute_clicked {
 					target := !all_muted
 					for mem in app_s.snap.members {
 						if mem.id == app_s.snap.local_id { continue }
@@ -1436,73 +1550,62 @@ render_room_footer :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}
 				}
 			}
-		} else {
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_grid", config.tr(lang, .All_Screens)), .Secondary, ui.ICON_LAYOUT_GRID)) {
-				delete(app_s.focus_peer)
-				app_s.focus_peer = ""
-			}
-		}
 
-		// Grouped [ Stream settings | Share screen ] container
-		if clay.UI()({
-			layout = {
-				sizing          = {width = clay.SizingFit(), height = clay.SizingFixed(m.control_h)},
-				padding         = {left = 2, right = 2, top = 2, bottom = 2},
-				childGap        = 2,
-				childAlignment  = {y = .Center},
-				layoutDirection = .LeftToRight,
-			},
-			backgroundColor = p.bg_2,
-			cornerRadius    = clay.CornerRadiusAll(m.radius_pill > 900 ? m.control_h * 0.5 : m.radius_md),
-			border          = {color = p.border_default, width = clay.BorderOutside(1)},
-		}) {
-			inner_m := m
-			inner_m.control_h = max(m.control_h - 4, 24)
-			inner_m.radius_md = max(m.radius_md - 2, 2)
-			ui.push_metrics(ctx, inner_m)
-			defer ui.pop_metrics(ctx)
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_q", config.tr(lang, .Stream_Settings)), .Ghost, ui.ICON_SETTINGS)) {
-				open_share_dialog(app_s, app_s.snap.in_room)
+			q_clicked := false
+			if compact {
+				qsig := ui.icon_button(ctx, "##top_quality", ui.ICON_SLIDERS_HORIZONTAL, .Secondary, bm.control_h)
+				if ui.hovering(qsig) {
+					ui.tooltip(ctx, qsig.key, config.tr(lang, .Stream_Settings))
+				}
+				q_clicked = ui.clicked(qsig)
+			} else {
+				q_clicked = ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_quality", config.tr(lang, .Quality_Short)), .Secondary, ui.ICON_SLIDERS_HORIZONTAL))
 			}
-			if clay.UI()({
-				layout = {sizing = {width = clay.SizingFixed(1), height = clay.SizingFixed(math.round(18 * m.scale))}},
-				backgroundColor = p.border_default,
-			}) {}
+			if q_clicked {
+				open_share_dialog(app_s, true)
+			}
+
 			if pub_st.active {
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_share", config.tr(lang, .Stop_Sharing)), .Destructive, ui.ICON_MONITOR)) {
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_share", config.tr(lang, .Stop_Short)), .Destructive, ui.ICON_MONITOR)) {
 					app.video_publisher_stop(&app_s.publisher)
 				}
 			} else {
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_share", config.tr(lang, .Share_Screen)), .Secondary, ui.ICON_MONITOR)) {
-					if app_s.snap.in_room {
-						open_share_dialog(app_s, false)
-					} else {
-						open_room_dialog(app_s)
-					}
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_share", config.tr(lang, .Share_Short)), .Primary, ui.ICON_MONITOR)) {
+					open_share_dialog(app_s, false)
 				}
 			}
 		}
 
-		if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
-
-		// Update button shown ONLY when an update is available/downloading/ready
-		up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
-		if up.phase == .Available || up.phase == .Downloading || up.phase == .Ready_To_Install {
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_upd", config.tr_updater_status(lang, up.status_text)), .Secondary, ui.ICON_DOWNLOAD)) {
-				app_s.active_dialog = .Update
+		// Settings gear lives in top bar only when rail is hidden
+		if !rail_open {
+			set_sig := ui.icon_button(ctx, "##top_settings", ui.ICON_SETTINGS, .Secondary, bm.control_h)
+			if ui.hovering(set_sig) {
+				ui.tooltip(ctx, set_sig.key, config.tr(lang, .Settings))
+			}
+			if ui.clicked(set_sig) {
+				open_settings_dialog(app_s)
 			}
 		}
 
-		// Leave / Join Room
 		if app_s.snap.in_room || app_s.snap.busy {
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_leave", config.tr(lang, .Leave_Room)), .Destructive, ui.ICON_LOG_OUT)) {
+			leave_clicked := false
+			if compact {
+				lsig := ui.icon_button(ctx, "##top_leave", ui.ICON_LOG_OUT, .Destructive, bm.control_h)
+				if ui.hovering(lsig) {
+					ui.tooltip(ctx, lsig.key, config.tr(lang, .Leave_Room))
+				}
+				leave_clicked = ui.clicked(lsig)
+			} else {
+				leave_clicked = ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_leave", config.tr(lang, .Leave_Short)), .Destructive, ui.ICON_LOG_OUT))
+			}
+			if leave_clicked {
 				app.video_publisher_stop(&app_s.publisher)
 				net.session_leave(&app_s.session)
 				delete(app_s.focus_peer)
 				app_s.focus_peer = ""
 			}
 		} else {
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##foot_join", config.tr(lang, .Join_Room)), .Secondary)) {
+			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_join", config.tr(lang, .Join_Room)), .Primary)) {
 				open_room_dialog(app_s)
 			}
 		}
@@ -1515,19 +1618,20 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	lang := app_s.cfg.language
 
 	stage_key, _ := ui.key_from_string("##stage_content_box")
-	avail_w := max(ctx.window_w - sidebar_width(ctx) - 24, 160)
-	avail_h := max(ctx.window_h - room_footer_height(ctx) - 24, 120)
+	stage_pad: f32 = 4
+	avail_w := max(ctx.window_w - sidebar_width(app_s, ctx) - stage_pad * 2, 160)
+	avail_h := max(ctx.window_h - top_bar_height(ctx) - stage_pad * 2, 120)
 
 	if clay.UI(ui.clay_id(stage_key))({
 		layout = {
 			sizing          = {width = clay.SizingGrow(), height = clay.SizingGrow()},
-			padding         = clay.PaddingAll(12),
-			childGap        = 12,
+			padding         = clay.PaddingAll(u16(stage_pad)),
+			childGap        = 4,
 			layoutDirection = .TopToBottom,
 		},
 	}) {
 		if !app_s.snap.in_room {
-			// Hero Landing matching Rust app.rs lines 630-666
+			// Hero Landing
 			if clay.UI()({
 				layout = {
 					sizing          = {width = clay.SizingGrow(), height = clay.SizingGrow()},
@@ -1544,7 +1648,7 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				}
 				ver_px := u16(max(math.round(10 * m.scale), 7))
 				ver_py := u16(max(math.round(4 * m.scale), 3))
-				ver_rad := m.radius_pill <= 4 ? m.radius_sm : m.radius_pill
+				ver_rad := m.radius_sm
 				if clay.UI()({
 					layout = {
 						sizing         = {width = clay.SizingFit(), height = clay.SizingFit()},
@@ -1557,7 +1661,8 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				}) {
 					clay.TextDynamic(ui.frame_fmt(ctx, "v%s", ops.APP_VERSION), clay.TextElementConfig{
 						textColor = p.text_secondary,
-						fontSize  = m.font_size_md,
+						fontId    = ui.FONT_ID_MONO,
+						fontSize  = m.font_size_sm,
 					})
 				}
 			}
@@ -1565,13 +1670,13 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if len(app_s.notice) > 0 {
 				if clay.UI()({
 					layout = {
-						sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(34)},
-						padding         = {left = 12, right = 6},
+						sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(32)},
+						padding         = {left = 10, right = 6},
 						childAlignment  = {y = .Center},
 						layoutDirection = .LeftToRight,
 					},
 					backgroundColor = p.bg_2,
-					cornerRadius    = clay.CornerRadiusAll(m.radius_md),
+					cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
 					border          = {color = p.danger, width = clay.BorderOutside(1)},
 				}) {
 					clay.TextDynamic(app_s.notice, clay.TextElementConfig{
@@ -1579,11 +1684,11 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						fontSize  = m.font_size_sm,
 					})
 					if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
-					if ui.clicked(ui.icon_button(ctx, "##dismiss_notice", ui.ICON_X, .Ghost, 24)) {
+					if ui.clicked(ui.icon_button(ctx, "##dismiss_notice", ui.ICON_X, .Ghost, 22)) {
 						set_notice(app_s, "")
 					}
 				}
-				avail_h = max(avail_h - 46, 120)
+				avail_h = max(avail_h - 36, 120)
 			}
 
 			tiles := collect_stream_tiles(app_s, context.temp_allocator)
@@ -1592,13 +1697,18 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				if clay.UI()({
 					layout = {
 						sizing          = {width = clay.SizingGrow(), height = clay.SizingGrow()},
+						childGap        = 10,
 						childAlignment  = {x = .Center, y = .Center},
+						layoutDirection = .TopToBottom,
 					},
 				}) {
 					clay.TextDynamic(config.tr(lang, .No_Screens_Shared), clay.TextElementConfig{
 						textColor = p.text_secondary,
-						fontSize  = m.font_size_lg,
+						fontSize  = m.font_size_md,
 					})
+					if ui.clicked(ui.button(ctx, fmt.tprintf("%s##empty_share", config.tr(lang, .Share_Screen)), .Secondary, ui.ICON_MONITOR)) {
+						open_share_dialog(app_s, false)
+					}
 				}
 			} else {
 				focus_idx := -1
@@ -1615,22 +1725,22 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}
 				}
 
-				gap: f32 = 12
+				gap: f32 = 4
 				if focus_idx >= 0 {
 					others := make([dynamic]int, context.temp_allocator)
 					for idx := 0; idx < n; idx += 1 {
 						if idx != focus_idx { append(&others, idx) }
 					}
-					mini_h: f32 = min(f32(114), max(avail_h * 0.35, 64))
-					strip_h: f32 = len(others) > 0 ? mini_h + 12 : 0
+					mini_h: f32 = min(math.round(96 * m.scale), max(avail_h * 0.25, 64))
+					strip_h: f32 = len(others) > 0 ? mini_h + gap : 0
 					main_h := max(avail_h - strip_h, 56)
 					render_stream_tile(app_s, ctx, tiles[focus_idx], focus_idx, avail_w, main_h, false, true)
 					if len(others) > 0 {
-						mini_w := min((avail_w - 8 * f32(len(others) - 1)) / f32(len(others)), 210)
+						mini_w := min((avail_w - gap * f32(len(others) - 1)) / f32(len(others)), 190)
 						if clay.UI()({
 							layout = {
 								sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(mini_h)},
-								childGap        = 8,
+								childGap        = u16(gap),
 								layoutDirection = .LeftToRight,
 							},
 						}) {
@@ -1727,7 +1837,7 @@ render_main_shell :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		},
 		backgroundColor = p.bg_0,
 	}) {
-		render_sidebar(app_s, ctx)
+		render_rail(app_s, ctx)
 		if clay.UI()({
 			layout = {
 				sizing          = {width = clay.SizingGrow(), height = clay.SizingGrow()},
@@ -1735,8 +1845,8 @@ render_main_shell :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			},
 			backgroundColor = p.bg_0,
 		}) {
+			render_top_bar(app_s, ctx)
 			render_main_stage(app_s, ctx)
-			render_room_footer(app_s, ctx)
 		}
 	}
 }

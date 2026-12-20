@@ -1,4 +1,4 @@
-package net
+package psnet
 
 import "base:runtime"
 import "core:c"
@@ -2714,7 +2714,7 @@ signaling_thread_proc :: proc(s: ^Session) {
 		last_ping := last_rx
 		hb_timeout := false
 		ping_failed := false
-		batch := make([dynamic]string, context.temp_allocator)
+		batch := make([dynamic]string, s.allocator)
 
 		for {
 			defer free_all(context.temp_allocator)
@@ -2755,6 +2755,7 @@ signaling_thread_proc :: proc(s: ^Session) {
 				}
 			}
 		}
+		delete(batch)
 
 		sync.mutex_lock(&s.ws_mu)
 		if s.rtc_ws == c_ws { s.rtc_ws = nil }

@@ -1,4 +1,4 @@
-package net
+package psnet
 
 import "core:crypto"
 import "core:crypto/ed25519"

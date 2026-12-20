@@ -1,4 +1,4 @@
-package net
+package psnet
 
 import "core:c"
 import "core:sync"

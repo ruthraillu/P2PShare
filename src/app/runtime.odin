@@ -14,7 +14,7 @@ import stbi "vendor:stb/image"
 import ui "customui:ui"
 import "../config"
 import "../media"
-import "../net"
+import net "../net"
 import "../platform"
 
 AUDIO_FRAME_SAMPLES :: media.AUDIO_FRAMES  // 480 frames = 10 ms at 48 kHz
