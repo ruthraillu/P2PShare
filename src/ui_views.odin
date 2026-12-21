@@ -2750,15 +2750,16 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
 							if ui.slider(ctx, "##sh_buf", "", &app_s.buffer_ms_f, 0, 1000, " ms") {
 								app_s.cfg.playback.buffer_ms = u32(app_s.buffer_ms_f)
-								app_s.cfg.audio.playback_buffer_ms = max(app_s.cfg.audio.playback_buffer_ms, u32(30))
-								app.audio_runtime_set_buffer_ms(&app_s.audio_rt, max(app_s.cfg.audio.playback_buffer_ms, app_s.cfg.playback.buffer_ms))
+								net.session_set_playback_delay_ms(&app_s.session, app_s.cfg.playback.buffer_ms)
+								mixer_buf := app_s.cfg.playback.buffer_ms > 0 ? u32(10) : max(app_s.cfg.audio.playback_buffer_ms, u32(30))
+								app.audio_runtime_set_buffer_ms(&app_s.audio_rt, mixer_buf)
 							}
 						}
 						if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_buf_rst", config.tr(lang, .Reset)), .Secondary)) {
 							app_s.buffer_ms_f = 0
 							app_s.cfg.playback.buffer_ms = 0
-							app_s.cfg.audio.playback_buffer_ms = 30
-							app.audio_runtime_set_buffer_ms(&app_s.audio_rt, 30)
+							net.session_set_playback_delay_ms(&app_s.session, 0)
+							app.audio_runtime_set_buffer_ms(&app_s.audio_rt, max(app_s.cfg.audio.playback_buffer_ms, u32(30)))
 						}
 					}
 					clay.TextDynamic(config.tr(lang, .Playback_Buffer_Hint), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})

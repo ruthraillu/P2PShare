@@ -259,6 +259,7 @@ Session :: struct {
 	next_media_epoch:    u64,
 
 	keyframe_requested: bool,
+	playback_delay_ms:  u32,
 	video_queue:        [dynamic]Encoded_Video_Frame,
 	audio_queue:        [dynamic]Encoded_Audio_Packet,
 	diag_requests:      [dynamic]Diagnostics_Request,
@@ -1402,7 +1403,8 @@ on_audio_rtp :: proc "c" (tr: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 	p, found := &s.peers[cb.peer_id]
 	if !found || p.audio_tr != tr || !(cb.peer_id in s.watching) { return }
 
-	if len(s.audio_queue) >= MAX_QUEUED_AUDIO_PACKETS {
+	max_audio := s.playback_delay_ms > 0 ? 160 : MAX_QUEUED_AUDIO_PACKETS
+	if len(s.audio_queue) >= max_audio {
 		oldest := s.audio_queue[0]
 		destroy_encoded_audio_packet(&oldest, s.allocator)
 		ordered_remove(&s.audio_queue, 0)
@@ -1429,8 +1431,8 @@ clear_peer_video_queue_locked :: proc(s: ^Session, peer_id: string) {
 }
 
 @(private)
-resolve_peer_video_pts_locked :: proc(s: ^Session, p: ^Peer_Conn) {
-	if p == nil || p.video_tr <= 0 || p.pts_resolved { return }
+resolve_peer_video_pts_locked :: proc(s: ^Session, p: ^Peer_Conn) -> (resolved_now: bool, codec_detail: string) {
+	if p == nil || p.video_tr <= 0 || p.pts_resolved { return false, "" }
 	raw_265: [8]c.int
 	raw_264: [8]c.int
 	n265 := int(rtcGetTrackPayloadTypesForCodec(p.video_tr, "H265", &raw_265[0], c.int(len(raw_265))))
@@ -1459,10 +1461,18 @@ resolve_peer_video_pts_locked :: proc(s: ^Session, p: ^Peer_Conn) {
 
 	if h265_len > 0 || h264_len > 0 {
 		video_rtp_receiver_set_pts(&p.rtp_rx, h265_pts[:h265_len], h264_pts[:h264_len])
-		if h265_len > 0 { p.tx_h265_pt = h265_pts[0] }
-		if h264_len > 0 { p.tx_h264_pt = h264_pts[0] }
+		p.tx_h265_pt = h265_len > 0 ? h265_pts[0] : 0
+		p.tx_h264_pt = h264_len > 0 ? h264_pts[0] : 0
 		if p.video_open || p.negotiated {
 			p.pts_resolved = true
+			if p.audio_tr > 0 {
+				resolve_peer_audio_pt_locked(p)
+			}
+			resolved_now = true
+			codec_detail = fmt.tprintf(
+				"peer=%s h265_pt=%d h264_pt=%d opus_pt=%d video_open=%v audio_open=%v",
+				p.peer_id, p.tx_h265_pt, p.tx_h264_pt, p.tx_audio_pt, p.video_open, p.audio_open,
+			)
 		}
 	}
 	desc_buf: [4096]u8
@@ -1473,6 +1483,7 @@ resolve_peer_video_pts_locked :: proc(s: ^Session, p: ^Peer_Conn) {
 	if si, has := s.stream_info[p.peer_id]; has {
 		p.rtp_rx.fallback_codec = si.codec == "hevc" ? .Hevc : .H264
 	}
+	return resolved_now, codec_detail
 }
 
 @(private)
@@ -1494,7 +1505,9 @@ enqueue_assembled_video_frame_locked :: proc(s: ^Session, p: ^Peer_Conn, af: ^As
 			peer_bytes += len(item.data)
 		}
 	}
-	full := peer_frames >= MAX_QUEUED_VIDEO_FRAMES || peer_bytes + len(af.data) > MAX_QUEUED_VIDEO_BYTES
+	max_frames := s.playback_delay_ms > 0 ? 144 : MAX_QUEUED_VIDEO_FRAMES
+	max_bytes := s.playback_delay_ms > 0 ? 16 * 1024 * 1024 : MAX_QUEUED_VIDEO_BYTES
+	full := peer_frames >= max_frames || peer_bytes + len(af.data) > max_bytes
 	contig := af.contiguous && !codec_changed
 	if full || !contig {
 		clear_peer_video_queue_locked(s, p.peer_id)
@@ -1545,6 +1558,9 @@ on_track_rtp :: proc "c" (tr: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 	nack_buf: [80]u8
 	nack_len := 0
 	send_pli := false
+	codec_log := ""
+	log_fn: Session_Log_Proc
+	log_ud: rawptr
 
 	sync.mutex_lock(&s.mu)
 	if s.generation == cb.generation {
@@ -1552,7 +1568,11 @@ on_track_rtp :: proc "c" (tr: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 			if si, has := s.stream_info[cb.peer_id]; has && len(si.codec) > 0 {
 				p.rtp_rx.fallback_codec = si.codec == "hevc" ? .Hevc : .H264
 			}
-			resolve_peer_video_pts_locked(s, p)
+			if rn, cd := resolve_peer_video_pts_locked(s, p); rn {
+				codec_log = cd
+				log_fn = s.log_fn
+				log_ud = s.log_userdata
+			}
 			frames := make([dynamic]Assembled_Video_Frame, context.temp_allocator)
 			nack_len_raw, need_pli := video_rtp_push_packet(&p.rtp_rx, raw, now, &frames, nack_buf[:])
 			nack_len = nack_len_raw
@@ -1574,6 +1594,10 @@ on_track_rtp :: proc "c" (tr: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 		}
 	}
 	sync.mutex_unlock(&s.mu)
+
+	if len(codec_log) > 0 && log_fn != nil {
+		log_fn(log_ud, "media_codecs_negotiated", codec_log)
+	}
 
 	if nack_len > 0 {
 		_ = rtcSendMessage(tr, raw_data(nack_buf[:nack_len]), c.int(nack_len))
@@ -1624,6 +1648,9 @@ on_pc_track :: proc "c" (pc: c.int, tr: c.int, ptr: rawptr) {
 	is_audio := strings.contains(mid, "audio") || strings.contains(desc, "m=audio")
 
 	s := cb.session
+	codec_log := ""
+	log_fn: Session_Log_Proc
+	log_ud: rawptr
 	sync.mutex_lock(&s.mu)
 	valid := false
 	if s.generation == cb.generation {
@@ -1632,7 +1659,11 @@ on_pc_track :: proc "c" (pc: c.int, tr: c.int, ptr: rawptr) {
 				p.video_tr = tr
 				p.video_open = rtcIsOpen(tr)
 				p.pts_resolved = false
-				resolve_peer_video_pts_locked(s, p)
+				if rn, cd := resolve_peer_video_pts_locked(s, p); rn {
+					codec_log = cd
+					log_fn = s.log_fn
+					log_ud = s.log_userdata
+				}
 				valid = true
 			}
 			if is_audio {
@@ -1645,12 +1676,44 @@ on_pc_track :: proc "c" (pc: c.int, tr: c.int, ptr: rawptr) {
 	}
 	sync.mutex_unlock(&s.mu)
 
+	if len(codec_log) > 0 && log_fn != nil {
+		log_fn(log_ud, "media_codecs_negotiated", codec_log)
+	}
 	if valid && is_video { configure_video_track(tr, cb) }
 	if valid && is_audio { configure_audio_track(tr, cb) }
 }
 
-session_send_video_frame :: proc(s: ^Session, annex_b: []u8, micros: u64) {
-	if s == nil || len(annex_b) == 0 { return }
+session_all_viewers_support_hevc :: proc(s: ^Session) -> bool {
+	if s == nil { return true }
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	logs := make([dynamic]string, context.temp_allocator)
+	log_fn: Session_Log_Proc
+	log_ud: rawptr
+	all_ok := true
+
+	sync.mutex_lock(&s.mu)
+	for peer_id, _ in s.viewers {
+		if p, ok := &s.peers[peer_id]; ok && p.video_tr > 0 && p.video_open {
+			if rn, cd := resolve_peer_video_pts_locked(s, p); rn {
+				append(&logs, cd)
+				log_fn = s.log_fn
+				log_ud = s.log_userdata
+			}
+			if p.pts_resolved && p.tx_h265_pt == 0 {
+				all_ok = false
+			}
+		}
+	}
+	sync.mutex_unlock(&s.mu)
+
+	if log_fn != nil {
+		for cd in logs { log_fn(log_ud, "media_codecs_negotiated", cd) }
+	}
+	return all_ok
+}
+
+session_send_video_frame :: proc(s: ^Session, annex_b: []u8, micros: u64) -> (sent_viewers: int, skipped_unsupported: int) {
+	if s == nil || len(annex_b) == 0 { return 0, 0 }
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 
 	Viewer_Pkts :: struct {
@@ -1658,6 +1721,9 @@ session_send_video_frame :: proc(s: ^Session, annex_b: []u8, micros: u64) {
 		pkts: [dynamic][]u8,
 	}
 	list := make([dynamic]Viewer_Pkts, context.temp_allocator)
+	logs := make([dynamic]string, context.temp_allocator)
+	log_fn: Session_Log_Proc
+	log_ud: rawptr
 	rtp_ts := u32((micros * 90) / 1000)
 
 	sync.mutex_lock(&s.mu)
@@ -1665,7 +1731,19 @@ session_send_video_frame :: proc(s: ^Session, annex_b: []u8, micros: u64) {
 		send_codec: Video_Rtp_Codec = s.share_codec == "hevc" ? .Hevc : .H264
 		for peer_id, _ in s.viewers {
 			if p, ok := &s.peers[peer_id]; ok && p.video_tr > 0 && p.video_open {
-				resolve_peer_video_pts_locked(s, p)
+				if rn, cd := resolve_peer_video_pts_locked(s, p); rn {
+					append(&logs, cd)
+					log_fn = s.log_fn
+					log_ud = s.log_userdata
+				}
+				if send_codec == .Hevc && p.pts_resolved && p.tx_h265_pt == 0 {
+					skipped_unsupported += 1
+					continue
+				}
+				if send_codec == .H264 && p.pts_resolved && p.tx_h264_pt == 0 {
+					skipped_unsupported += 1
+					continue
+				}
 				pt := send_codec == .Hevc ? (p.tx_h265_pt != 0 ? p.tx_h265_pt : u8(102)) : (p.tx_h264_pt != 0 ? p.tx_h264_pt : u8(127))
 				ssrc := p.send_ssrc != 0 ? p.send_ssrc : u32(1)
 				pkts := video_rtp_packetize_annex_b(annex_b, send_codec, pt, &p.send_seq, rtp_ts, ssrc, RTP_MAX_PAYLOAD_SIZE, s.allocator)
@@ -1675,6 +1753,10 @@ session_send_video_frame :: proc(s: ^Session, annex_b: []u8, micros: u64) {
 	}
 	sync.mutex_unlock(&s.mu)
 
+	if log_fn != nil {
+		for cd in logs { log_fn(log_ud, "media_codecs_negotiated", cd) }
+	}
+
 	for &item in list {
 		for pkt in item.pkts {
 			_ = rtcSendMessage(item.tr, raw_data(pkt), c.int(len(pkt)))
@@ -1682,6 +1764,7 @@ session_send_video_frame :: proc(s: ^Session, annex_b: []u8, micros: u64) {
 		}
 		delete(item.pkts)
 	}
+	return len(list), skipped_unsupported
 }
 
 session_poll_video_rtp :: proc(s: ^Session) {
@@ -1905,11 +1988,32 @@ session_take_keyframe_request :: proc(s: ^Session) -> bool {
 	return req
 }
 
+session_set_playback_delay_ms :: proc(s: ^Session, delay_ms: u32) {
+	if s == nil { return }
+	sync.mutex_lock(&s.mu)
+	s.playback_delay_ms = clamp(delay_ms, 0, 1000)
+	sync.mutex_unlock(&s.mu)
+}
+
+session_get_playback_delay_ms :: proc(s: ^Session) -> u32 {
+	if s == nil { return 0 }
+	sync.mutex_lock(&s.mu)
+	d := s.playback_delay_ms
+	sync.mutex_unlock(&s.mu)
+	return d
+}
+
 session_pop_video_frame :: proc(s: ^Session, allocator := context.allocator) -> (frame: Encoded_Video_Frame, ok: bool) {
 	if s == nil { return {}, false }
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
 	if len(s.video_queue) == 0 { return {}, false }
+	if s.playback_delay_ms > 0 {
+		delay := time.Duration(s.playback_delay_ms) * time.Millisecond
+		if time.tick_diff(s.video_queue[0].received_at, time.tick_now()) < delay {
+			return {}, false
+		}
+	}
 	f := s.video_queue[0]
 	ordered_remove(&s.video_queue, 0)
 	if allocator == s.allocator {
@@ -1932,6 +2036,12 @@ session_pop_audio_packet :: proc(s: ^Session, allocator := context.allocator) ->
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
 	if len(s.audio_queue) == 0 { return {}, false }
+	if s.playback_delay_ms > 0 {
+		delay := time.Duration(s.playback_delay_ms) * time.Millisecond
+		if time.tick_diff(s.audio_queue[0].received_at, time.tick_now()) < delay {
+			return {}, false
+		}
+	}
 	p := s.audio_queue[0]
 	ordered_remove(&s.audio_queue, 0)
 	if allocator == s.allocator {
@@ -2241,8 +2351,8 @@ create_peer_conn :: proc(s: ^Session, gen: u64, peer_id, remote_session: string,
 		pending_remote_cands = make([dynamic]string, alloc),
 		waiting_for_keyframe = true,
 		send_ssrc            = 1,
-		tx_h265_pt           = 102,
-		tx_h264_pt           = 127,
+		tx_h265_pt           = 0,
+		tx_h264_pt           = 0,
 		tx_audio_pt          = 111,
 	}
 	video_rtp_receiver_init(&p.rtp_rx, 1, alloc)

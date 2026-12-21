@@ -1102,7 +1102,10 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 			ops.diag_log_event(&app_s.diag_logger, "hardware_adapter", fmt.tprintf("adapter=%d vendor=0x%04X device=0x%04X luid=%d driver=%d name=%s", g.index, g.vendor, g.device, g.luid, g.driver, g.name))
 		}
 	}
-	app.audio_runtime_init(&app_s.audio_rt, &app_s.session, max(app_s.cfg.audio.playback_buffer_ms, app_s.cfg.playback.buffer_ms))
+	net.session_set_playback_delay_ms(&app_s.session, app_s.cfg.playback.buffer_ms)
+	mixer_buf := app_s.cfg.playback.buffer_ms > 0 ? u32(10) : max(app_s.cfg.audio.playback_buffer_ms, u32(30))
+	app.audio_runtime_init(&app_s.audio_rt, &app_s.session, mixer_buf)
+	ops.diag_log_event(&app_s.diag_logger, "playback_config", fmt.tprintf("audio_buf_ms=%d playback_delay_ms=%d mixer_buf_ms=%d", app_s.cfg.audio.playback_buffer_ms, app_s.cfg.playback.buffer_ms, mixer_buf))
 	app.audio_runtime_set_logger(&app_s.audio_rt, proc(ud: rawptr, ev, detail: string) {
 		if ud == nil { return }
 		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)
@@ -1113,6 +1116,10 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)
 	}, &app_s.diag_logger)
 	app.video_receiver_init(&app_s.receiver)
+	app.video_receiver_set_logger(&app_s.receiver, proc(ud: rawptr, ev, detail: string) {
+		if ud == nil { return }
+		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)
+	}, &app_s.diag_logger)
 	app_s.local_preview_hidden = app_s.cfg.hide_local_preview
 	app.video_publisher_set_preview_enabled(&app_s.publisher, !app_s.local_preview_hidden)
 	app.thumbnails_init(&app_s.thumb_worker, &host)

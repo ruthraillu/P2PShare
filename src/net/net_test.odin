@@ -1100,3 +1100,88 @@ test_libdatachannel_bidirectional_raw_audio_rtp :: proc(t: ^testing.T) {
 	_ = rtcDeletePeerConnection(a.pc)
 	_ = rtcDeletePeerConnection(b.pc)
 }
+
+@(test)
+test_session_playback_delay_synchronizes_video_and_audio :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	s: Session
+	s.allocator = context.allocator
+	s.video_queue = make([dynamic]Encoded_Video_Frame, context.allocator)
+	s.audio_queue = make([dynamic]Encoded_Audio_Packet, context.allocator)
+	defer {
+		for &vf in s.video_queue { destroy_encoded_video_frame(&vf, context.allocator) }
+		delete(s.video_queue)
+		for &ap in s.audio_queue { destroy_encoded_audio_packet(&ap, context.allocator) }
+		delete(s.audio_queue)
+	}
+
+	session_set_playback_delay_ms(&s, 60)
+	testing.expect_value(t, session_get_playback_delay_ms(&s), u32(60))
+
+	now := time.tick_now()
+	vdata := make([]u8, 4, context.allocator)
+	adata := make([]u8, 4, context.allocator)
+	append(&s.video_queue, Encoded_Video_Frame{
+		peer_id     = strings.clone("peer1", context.allocator),
+		codec       = strings.clone("h264", context.allocator),
+		data        = vdata,
+		rtp_ts      = 9000,
+		received_at = now,
+	})
+	append(&s.audio_queue, Encoded_Audio_Packet{
+		peer_id     = strings.clone("peer1", context.allocator),
+		data        = adata,
+		rtp_ts      = 4800,
+		received_at = now,
+	})
+
+	_, vok1 := session_pop_video_frame(&s, context.temp_allocator)
+	_, aok1 := session_pop_audio_packet(&s, context.temp_allocator)
+	testing.expect(t, !vok1, "video must stay queued before delay expires")
+	testing.expect(t, !aok1, "audio must stay queued before delay expires")
+
+	time.sleep(75 * time.Millisecond)
+
+	vf, vok2 := session_pop_video_frame(&s, context.temp_allocator)
+	ap, aok2 := session_pop_audio_packet(&s, context.temp_allocator)
+	testing.expect(t, vok2, "video must pop after delay expires")
+	testing.expect(t, aok2, "audio must pop after delay expires")
+	if vok2 { destroy_encoded_video_frame(&vf, context.temp_allocator) }
+	if aok2 { destroy_encoded_audio_packet(&ap, context.temp_allocator) }
+}
+
+@(test)
+test_session_all_viewers_support_hevc :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	s: Session
+	s.allocator = context.allocator
+	s.viewers = make(map[string]bool, 4, context.allocator)
+	s.peers = make(map[string]Peer_Conn, 4, context.allocator)
+	defer {
+		for k in s.viewers { delete(k, context.allocator) }
+		delete(s.viewers)
+		for k, &p in s.peers {
+			destroy_peer_conn_fields(&p, context.allocator)
+			delete(k, context.allocator)
+		}
+		delete(s.peers)
+	}
+
+	s.viewers[strings.clone("browser1", context.allocator)] = true
+	p := Peer_Conn{
+		peer_id      = strings.clone("browser1", context.allocator),
+		video_tr     = 1,
+		video_open   = true,
+		pts_resolved = true,
+		tx_h265_pt   = 0,
+		tx_h264_pt   = 127,
+	}
+	s.peers[strings.clone("browser1", context.allocator)] = p
+
+	testing.expect(t, !session_all_viewers_support_hevc(&s), "browser viewer without H265 must disable HEVC auto-selection")
+	peer_ptr := &s.peers["browser1"]
+	peer_ptr.tx_h265_pt = 102
+	testing.expect(t, session_all_viewers_support_hevc(&s), "HEVC allowed when all resolved viewers negotiate H265")
+}

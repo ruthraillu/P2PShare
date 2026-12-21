@@ -271,9 +271,10 @@ audio_mixer_push :: proc(m: ^Audio_Mixer, peer: string, micros: u64, data: []u8,
 	}
 
 	v := &m.voices[peer]
+	max_ahead_us := max(u64(200_000), u64(max(m.buffer_ns, 0) / NS_PER_US) + 200_000)
 	if (released_ns - v.last_ns) > 200 * NS_PER_MS ||
 		micros > max(u64) - AUDIO_PACKET_US ||
-		(v.has_next && micros > v.next_us + 200_000) {
+		(v.has_next && micros > v.next_us + max_ahead_us) {
 		reset_voice_locked(v, released_ns, m.buffer_ns, alloc)
 		m.stats.resets += 1
 		if micros > max(u64) - AUDIO_PACKET_US {

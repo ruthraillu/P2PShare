@@ -249,3 +249,40 @@ test_audio_mixer_resets_after_ten_missing_frames :: proc(t: ^testing.T) {
 	audio_mixer_render(&mixer, t_resume + 40 * NS_PER_MS, out[:])
 	testing.expect(t, mixer.stats.played > played_before, "voice resumes decoding cleanly after reset")
 }
+
+@(test)
+test_audio_mixer_handles_large_buffer_without_reset_loop :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	enc, eok := audio_encoder_open(128)
+	defer audio_encoder_close(&enc)
+	testing.expect(t, eok, "enc ok")
+
+	pcm_in: [AUDIO_SAMPLES]f32
+	for i := 0; i < AUDIO_FRAMES; i += 1 {
+		s := 0.25 * math.sin(f32(i) * 440.0 * math.TAU / f32(AUDIO_RATE))
+		pcm_in[i * 2 + 0] = s
+		pcm_in[i * 2 + 1] = s
+	}
+	pkt_buf: [512]u8
+	nbytes, ok := audio_encoder_encode(&enc, pcm_in[:], pkt_buf[:])
+	testing.expect(t, ok, "encode sample")
+	pkt := pkt_buf[:nbytes]
+
+	mixer: Audio_Mixer
+	audio_mixer_init(&mixer, 256)
+	defer audio_mixer_destroy(&mixer)
+
+	t0 := i64(3_000_000_000)
+	out: [AUDIO_SAMPLES]f32
+	for i := 0; i < 60; i += 1 {
+		now_ns := t0 + i64(i) * 10 * NS_PER_MS
+		_ = audio_mixer_push(&mixer, "peerC", u64(i) * AUDIO_PACKET_US, pkt, now_ns)
+		if now_ns >= t0 + 260 * NS_PER_MS {
+			audio_mixer_render(&mixer, now_ns, out[:])
+		}
+	}
+	testing.expect_value(t, mixer.stats.resets, u64(0))
+	testing.expect_value(t, mixer.stats.late, u64(0))
+	testing.expect(t, mixer.stats.played >= 30, "256ms buffer must play steadily without reset loop")
+}

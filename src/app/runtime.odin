@@ -84,7 +84,7 @@ audio_runtime_init :: proc(ar: ^Audio_Runtime, session: ^net.Session, buffer_ms:
 	ar.allocator = allocator
 	ar.session = session
 	ar.running = true
-	ar.desired_buffer_ms = clamp(buffer_ms, 20, 500)
+	ar.desired_buffer_ms = clamp(buffer_ms, 10, 500)
 	ar.cap_bitrate_kbps = 96
 	ar.peer_gains = make(map[string]Peer_Gain_Entry, 16, allocator)
 	ar.cap_extra_procs = make([dynamic]string, allocator)
@@ -142,7 +142,7 @@ audio_runtime_destroy :: proc(ar: ^Audio_Runtime) {
 audio_runtime_set_buffer_ms :: proc(ar: ^Audio_Runtime, buffer_ms: u32) {
 	if ar == nil { return }
 	sync.mutex_lock(&ar.mu)
-	ar.desired_buffer_ms = clamp(buffer_ms, 20, 500)
+	ar.desired_buffer_ms = clamp(buffer_ms, 10, 500)
 	sync.mutex_unlock(&ar.mu)
 }
 
@@ -202,6 +202,11 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 	rtp_state := make(map[string]media.Audio_Rtp_Unwrap, 16, ar.allocator)
 	rx_pkts := u64(0)
 	reanchors := u64(0)
+	prev_played := u64(0)
+	prev_late := u64(0)
+	prev_concealed := u64(0)
+	prev_resets := u64(0)
+	prev_overflows := u64(0)
 	last_stats_tick := time.tick_now()
 
 	defer {
@@ -318,13 +323,20 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 		if time.tick_diff(last_stats_tick, now) >= 5 * time.Second {
 			last_stats_tick = now
 			if rx_pkts > 0 {
+				st := ar.mixer.stats
 				audio_log(ar, "audio_rx_stats", fmt.tprintf(
-					"rx_pkts=%d played=%d late=%d concealed=%d resets=%d overflows=%d reanchors=%d buf_ms=%d",
-					rx_pkts, ar.mixer.stats.played, ar.mixer.stats.late, ar.mixer.stats.concealed,
-					ar.mixer.stats.resets, ar.mixer.stats.overflows, reanchors, buf_ms,
+					"rx_pkts=%d played=%d late=%d concealed=%d resets=%d overflows=%d reanchors=%d mixer_buf_ms=%d delay_ms=%d",
+					rx_pkts, st.played - prev_played, st.late - prev_late, st.concealed - prev_concealed,
+					st.resets - prev_resets, st.overflows - prev_overflows, reanchors, buf_ms,
+					net.session_get_playback_delay_ms(ar.session),
 				))
 				rx_pkts = 0
 				reanchors = 0
+				prev_played = st.played
+				prev_late = st.late
+				prev_concealed = st.concealed
+				prev_resets = st.resets
+				prev_overflows = st.overflows
 			}
 		}
 	}
@@ -1105,6 +1117,11 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	last_preview_tick: time.Tick
 	start_tick := time.tick_now()
 	pkts := make([dynamic]media.Encoded_Packet, 0, 4, vp.allocator)
+	enc_downgraded_for_viewer := false
+	tx_frames_enc := u64(0)
+	tx_frames_sent := u64(0)
+	tx_skipped_codec := u64(0)
+	last_vtx_stats := time.tick_now()
 
 	reset_media :: proc(
 		vp: ^Video_Publisher,
@@ -1173,6 +1190,11 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			if cur_gen != gen {
 				cur_gen = gen
 				last_preview_tick = {}
+				enc_downgraded_for_viewer = false
+				tx_frames_enc = 0
+				tx_frames_sent = 0
+				tx_skipped_codec = 0
+				last_vtx_stats = time.tick_now()
 				reset_media(vp, &cap, &enc, &was_sharing)
 				audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
 				platform.active_group_destroy(&group_state, vp.allocator)
@@ -1184,6 +1206,11 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		if cur_gen != gen {
 			cur_gen = gen
 			last_preview_tick = {}
+			enc_downgraded_for_viewer = false
+			tx_frames_enc = 0
+			tx_frames_sent = 0
+			tx_skipped_codec = 0
+			last_vtx_stats = time.tick_now()
 			reset_media(vp, &cap, &enc, &was_sharing)
 			logged_first_frame = false
 			logged_fs_fallback = false
@@ -1336,13 +1363,22 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			}
 			sync.mutex_unlock(&vp.mu)
 
-			if enc.handle == nil || enc.src_w != frame.width || enc.src_h != frame.height {
+			viewers_hevc := scfg.codec != .Auto || net.session_all_viewers_support_hevc(vp.session)
+			need_enc_reopen := enc.handle == nil || enc.src_w != frame.width || enc.src_h != frame.height ||
+				(scfg.codec == .Auto && enc.format == .Hevc && !viewers_hevc) ||
+				(scfg.codec == .Auto && enc.format == .H264 && enc_downgraded_for_viewer && viewers_hevc)
+			if need_enc_reopen {
 				if enc.handle != nil { media.video_encoder_close(&enc, vp.allocator) }
-				new_enc, eok := media.video_encoder_open(frame.width, frame.height, scfg, vp.host.device, vp.host.ctx, vp.allocator)
+				eff_cfg := scfg
+				if scfg.codec == .Auto && !viewers_hevc {
+					eff_cfg.codec = .Avc
+				}
+				new_enc, eok := media.video_encoder_open(frame.width, frame.height, eff_cfg, vp.host.device, vp.host.ctx, vp.allocator)
 				if eok {
 					enc = new_enc
+					enc_downgraded_for_viewer = scfg.codec == .Auto && !viewers_hevc
 					codec_str := enc.format == .Hevc ? "hevc" : "h264"
-					publisher_log(vp, "video_encoder_open", fmt.tprintf("backend=%s codec=%s size=%dx%d gpu_input=%v ok=true", enc.backend, codec_str, enc.out_w, enc.out_h, enc.gpu_input))
+					publisher_log(vp, "video_encoder_open", fmt.tprintf("backend=%s codec=%s size=%dx%d gpu_input=%v downgraded_h264=%v ok=true", enc.backend, codec_str, enc.out_w, enc.out_h, enc.gpu_input, enc_downgraded_for_viewer))
 					net.session_set_sharing(vp.session, true, enc.out_w, enc.out_h, codec_str, scfg.bitrate_kbps)
 					was_sharing = true
 					sync.mutex_lock(&vp.mu)
@@ -1374,10 +1410,26 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				}
 				if encoded {
 					for &p in pkts {
-						net.session_send_video_frame(vp.session, p.data, u64(p.micros))
+						tx_frames_enc += 1
+						sent, skipped := net.session_send_video_frame(vp.session, p.data, u64(p.micros))
+						tx_frames_sent += u64(sent)
+						tx_skipped_codec += u64(skipped)
 						delete(p.data, vp.allocator)
 					}
 					clear(&pkts)
+				}
+
+				vnow := time.tick_now()
+				if time.tick_diff(last_vtx_stats, vnow) >= 5 * time.Second {
+					last_vtx_stats = vnow
+					codec_str := enc.format == .Hevc ? "hevc" : "h264"
+					publisher_log(vp, "video_tx_stats", fmt.tprintf(
+						"codec=%s backend=%s size=%dx%d frames=%d tx_frames=%d skipped_codec=%d",
+						codec_str, enc.backend, enc.out_w, enc.out_h, tx_frames_enc, tx_frames_sent, tx_skipped_codec,
+					))
+					tx_frames_enc = 0
+					tx_frames_sent = 0
+					tx_skipped_codec = 0
 				}
 
 				preview_gap := time.Duration(max(scfg.preview_interval_secs, 5)) * time.Second
@@ -1432,8 +1484,20 @@ Peer_Video_View :: struct {
 }
 
 Video_Receiver :: struct {
-	allocator: runtime.Allocator,
-	slots:     map[string]^Peer_Video_Slot,
+	allocator:       runtime.Allocator,
+	slots:           map[string]^Peer_Video_Slot,
+	log_fn:          Publisher_Log_Proc,
+	log_userdata:    rawptr,
+	stats_rx_frames: u64,
+	stats_decoded:   u64,
+	stats_dec_errs:  u64,
+	stats_last_tick: time.Tick,
+}
+
+video_receiver_set_logger :: proc(vr: ^Video_Receiver, fn: Publisher_Log_Proc, userdata: rawptr) {
+	if vr == nil { return }
+	vr.log_fn = fn
+	vr.log_userdata = userdata
 }
 
 video_receiver_init :: proc(vr: ^Video_Receiver, allocator := context.allocator) {
@@ -1492,6 +1556,7 @@ video_receiver_tick :: proc(
 		pkt, ok := net.session_pop_video_frame(session, context.temp_allocator)
 		if !ok { break }
 		defer net.destroy_encoded_video_frame(&pkt, context.temp_allocator)
+		vr.stats_rx_frames += 1
 
 		fmt_needed: media.Video_Format = pkt.codec == "hevc" ? .Hevc : .H264
 		slot, exists := vr.slots[pkt.peer_id]
@@ -1517,6 +1582,7 @@ video_receiver_tick :: proc(
 
 		frame, has_frame, dec_ok := media.video_decoder_decode(&slot.decoder, pkt.data, context.temp_allocator)
 		if !dec_ok {
+			vr.stats_dec_errs += 1
 			slot.consecutive_decode_errors += 1
 			if slot.hardware && !slot.force_software && slot.consecutive_decode_errors >= 3 {
 				media.video_decoder_close(&slot.decoder)
@@ -1537,10 +1603,32 @@ video_receiver_tick :: proc(
 			slot.consecutive_decode_errors = 0
 			_, _ = media.video_texture_upload(&slot.texture, host, backend, &frame)
 			slot.decoded_frames += 1
+			vr.stats_decoded += 1
 			slot.last_frame_tick = time.tick_now()
 			slot.width = frame.width
 			slot.height = frame.height
 			media.decoded_frame_release(&frame, context.temp_allocator)
+		}
+	}
+
+	now := time.tick_now()
+	if vr.stats_last_tick._nsec == 0 {
+		vr.stats_last_tick = now
+	} else if time.tick_diff(vr.stats_last_tick, now) >= 5 * time.Second {
+		vr.stats_last_tick = now
+		if vr.log_fn != nil && (vr.stats_rx_frames > 0 || vr.stats_decoded > 0 || vr.stats_dec_errs > 0) {
+			hw_slots := 0
+			for _, slot in vr.slots {
+				if slot.hardware { hw_slots += 1 }
+			}
+			vr.log_fn(vr.log_userdata, "video_rx_stats", fmt.tprintf(
+				"rx_frames=%d decoded=%d decode_errs=%d hw_slots=%d active_slots=%d delay_ms=%d",
+				vr.stats_rx_frames, vr.stats_decoded, vr.stats_dec_errs, hw_slots, len(vr.slots),
+				net.session_get_playback_delay_ms(session),
+			))
+			vr.stats_rx_frames = 0
+			vr.stats_decoded = 0
+			vr.stats_dec_errs = 0
 		}
 	}
 }
