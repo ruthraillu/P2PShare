@@ -2868,6 +2868,7 @@ signaling_thread_proc :: proc(s: ^Session) {
 		url_c := strings.clone_to_cstring(ws_url, context.temp_allocator)
 		ws := rtcCreateWebSocketEx(url_c, &ws_cfg)
 		if ws <= 0 {
+			session_log(s, "signaling_ws_create_failed", fmt.tprintf("transport=rtc_ws ws=%d backoff_ms=%d", ws, backoff_ms))
 			delete(c_ws.messages)
 			free(c_ws, s.allocator)
 			if !sleep_interruptible(s, gen, backoff_ms) { break }
@@ -2880,6 +2881,16 @@ signaling_thread_proc :: proc(s: ^Session) {
 		_ = rtcSetClosedCallback(ws, on_rtc_ws_closed)
 		_ = rtcSetErrorCallback(ws, on_rtc_ws_error)
 		_ = rtcSetMessageCallback(ws, on_rtc_ws_message)
+		if rtcIsOpen(ws) {
+			sync.mutex_lock(&c_ws.mu)
+			c_ws.opened = true
+			sync.mutex_unlock(&c_ws.mu)
+		}
+		if rtcIsClosed(ws) {
+			sync.mutex_lock(&c_ws.mu)
+			c_ws.closed = true
+			sync.mutex_unlock(&c_ws.mu)
+		}
 
 		sync.mutex_lock(&s.mu)
 		still_gen := s.running && s.generation == gen && s.has_invite
@@ -2902,16 +2913,19 @@ signaling_thread_proc :: proc(s: ^Session) {
 		// Wait for async TLS + WebSocket upgrade to open or fail.
 		connect_start := time.tick_now()
 		opened := false
+		closed := false
+		timed_out := false
 		for {
 			sync.mutex_lock(&c_ws.mu)
 			if !c_ws.opened && !c_ws.closed {
 				_ = sync.cond_wait_with_timeout(&c_ws.cond, &c_ws.mu, 50 * time.Millisecond)
 			}
 			opened = c_ws.opened
-			closed := c_ws.closed
+			closed = c_ws.closed
 			sync.mutex_unlock(&c_ws.mu)
 			if opened || closed { break }
 			if time.tick_diff(connect_start, time.tick_now()) >= 9 * time.Second {
+				timed_out = true
 				rtc_ws_close(c_ws)
 				break
 			}
@@ -2931,6 +2945,10 @@ signaling_thread_proc :: proc(s: ^Session) {
 			_ = rtcClose(ws)
 			_ = rtcDeleteWebSocket(ws)
 			err_copy := strings.clone(c_ws.error_text, context.temp_allocator)
+			session_log(s, "signaling_connect_failed", fmt.tprintf(
+				"transport=rtc_ws timed_out=%v closed=%v err=%s backoff_ms=%d",
+				timed_out, closed, err_copy, backoff_ms,
+			))
 			for m in c_ws.messages { delete(m, s.allocator) }
 			delete(c_ws.messages)
 			delete(c_ws.error_text, s.allocator)

@@ -109,6 +109,36 @@ diag_logger_set_enabled :: proc(dl: ^Diag_Logger, enabled: bool) {
 	sync.mutex_unlock(&dl.mu)
 }
 
+@(private)
+escape_json_string :: proc(s: string, allocator := context.temp_allocator) -> string {
+	b := strings.builder_make(0, len(s) + 8, allocator)
+	hex := "0123456789abcdef"
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		switch ch {
+		case '\\':
+			strings.write_string(&b, `\\`)
+		case '"':
+			strings.write_string(&b, `\"`)
+		case '\n':
+			strings.write_string(&b, `\n`)
+		case '\r':
+			strings.write_string(&b, `\r`)
+		case '\t':
+			strings.write_string(&b, `\t`)
+		case:
+			if ch < 0x20 {
+				strings.write_string(&b, `\u00`)
+				strings.write_byte(&b, hex[ch >> 4])
+				strings.write_byte(&b, hex[ch & 0x0f])
+			} else {
+				strings.write_byte(&b, ch)
+			}
+		}
+	}
+	return strings.to_string(b)
+}
+
 diag_log_event :: proc(dl: ^Diag_Logger, event: string, detail: string = "") {
 	if dl == nil { return }
 	sync.mutex_lock(&dl.mu)
@@ -117,8 +147,8 @@ diag_log_event :: proc(dl: ^Diag_Logger, event: string, detail: string = "") {
 
 	_ = os.make_directory_all(dl.run_dir)
 	ns := time.to_unix_nanoseconds(time.now())
-	escaped_ev, _ := strings.replace_all(event, `"`, `\"`, context.temp_allocator)
-	escaped_dt, _ := strings.replace_all(detail, `"`, `\"`, context.temp_allocator)
+	escaped_ev := escape_json_string(event, context.temp_allocator)
+	escaped_dt := escape_json_string(detail, context.temp_allocator)
 	line := fmt.tprintf(`{{"ts_ns":%d,"event":"%s","detail":"%s"}}` + "\n", ns, escaped_ev, escaped_dt)
 
 	f, ferr := os.open(dl.log_path, {.Write, .Create, .Append}, {.Read_User, .Write_User})

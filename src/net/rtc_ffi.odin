@@ -1,5 +1,6 @@
 package psnet
 
+import "base:runtime"
 import "core:c"
 import "core:sync"
 
@@ -257,18 +258,66 @@ foreign libdatachannel {
 	rtcCleanup                       :: proc() ---
 }
 
+Rtc_Log_Handler :: #type proc(userdata: rawptr, level: Rtc_Log_Level, message: string)
+
 @(private)
 _rtc_mu: sync.Mutex
 @(private)
 _rtc_refs: int
 @(private)
 _rtc_inited: bool
+@(private)
+_rtc_log_level: Rtc_Log_Level = .Warning
+@(private)
+_rtc_log_fn: Rtc_Log_Handler
+@(private)
+_rtc_log_userdata: rawptr
+
+@(private)
+_rtc_log_trampoline :: proc "c" (level: Rtc_Log_Level, message: cstring) {
+	context = runtime.default_context()
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	if message == nil { return }
+	msg := string(message)
+	if len(msg) == 0 { return }
+
+	sync.mutex_lock(&_rtc_mu)
+	fn := _rtc_log_fn
+	ud := _rtc_log_userdata
+	sync.mutex_unlock(&_rtc_mu)
+
+	if fn != nil {
+		fn(ud, level, msg)
+	}
+}
+
+rtc_set_log_handler :: proc(fn: Rtc_Log_Handler, userdata: rawptr, level := Rtc_Log_Level.Warning) {
+	sync.mutex_lock(&_rtc_mu)
+	_rtc_log_fn = fn
+	_rtc_log_userdata = userdata
+	_rtc_log_level = level
+	inited := _rtc_inited
+	sync.mutex_unlock(&_rtc_mu)
+
+	if inited {
+		if fn != nil {
+			rtcInitLogger(level, _rtc_log_trampoline)
+		} else {
+			rtcInitLogger(level, nil)
+		}
+	}
+}
 
 rtc_runtime_init :: proc(level := Rtc_Log_Level.Warning) -> bool {
 	sync.mutex_lock(&_rtc_mu)
 	defer sync.mutex_unlock(&_rtc_mu)
 	if _rtc_refs == 0 {
-		rtcInitLogger(level, nil)
+		if _rtc_log_fn != nil {
+			rtcInitLogger(_rtc_log_level, _rtc_log_trampoline)
+		} else {
+			_rtc_log_level = level
+			rtcInitLogger(level, nil)
+		}
 		_rtc_inited = rtcPreload()
 	}
 	if _rtc_inited {
@@ -284,6 +333,9 @@ rtc_runtime_shutdown :: proc() {
 		_rtc_refs -= 1
 		if _rtc_refs == 0 && _rtc_inited {
 			_rtc_inited = false
+			_rtc_log_fn = nil
+			_rtc_log_userdata = nil
+			rtcInitLogger(.None, nil)
 			rtcCleanup()
 		}
 	}

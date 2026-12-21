@@ -3,6 +3,7 @@ package ops
 import "core:c"
 import "core:crypto/ed25519"
 import "core:crypto/sha2"
+import "core:encoding/json"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -273,4 +274,35 @@ test_firewall_helpers_and_preference_roundtrip :: proc(t: ^testing.T) {
 
 	save_firewall_dismissed(data_dir, exe, false)
 	testing.expect(t, !load_firewall_dismissed(data_dir, exe), "cleared preference")
+}
+
+@(test)
+test_diag_log_event_escapes_json_control_and_slashes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tmp_base, _ := os.temp_dir(context.temp_allocator)
+	data_dir, _ := filepath.join({tmp_base, "p2pshare_diag_escape_test"}, context.temp_allocator)
+	_ = os.remove_all(data_dir)
+	defer _ = os.remove_all(data_dir)
+
+	dl: Diag_Logger
+	diag_logger_init(&dl, data_dir, true)
+	defer diag_logger_destroy(&dl)
+
+	raw_detail := "path=C:\\Program Files\\P2PShare \"quoted\"\r\nline2\tend"
+	diag_log_event(&dl, "libdatachannel", raw_detail)
+
+	raw, rerr := os.read_entire_file(dl.log_path, context.temp_allocator)
+	testing.expect(t, rerr == nil && len(raw) > 0, "run.jsonl written")
+	lines := strings.split(strings.trim_space(string(raw)), "\n", context.temp_allocator)
+	testing.expect_value(t, len(lines), 1)
+
+	Entry :: struct {
+		event:  string `json:"event"`,
+		detail: string `json:"detail"`,
+	}
+	parsed: Entry
+	uerr := json.unmarshal(transmute([]u8)lines[0], &parsed, .JSON, context.temp_allocator)
+	testing.expect(t, uerr == nil, "escaped JSONL line must parse cleanly")
+	testing.expect_value(t, parsed.detail, raw_detail)
 }

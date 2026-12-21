@@ -1293,3 +1293,42 @@ test_session_poll_snapshot_sorts_members_and_viewers_by_username :: proc(t: ^tes
 	testing.expect_value(t, snap.members[3].viewers[1], "id_a2")
 	testing.expect_value(t, snap.members[3].viewers[2], "id_b")
 }
+
+@(test)
+test_rtc_log_trampoline_forwards_and_clears :: proc(t: ^testing.T) {
+	Capture :: struct {
+		mu:    sync.Mutex,
+		count: int,
+		level: Rtc_Log_Level,
+		last:  string,
+	}
+	cap: Capture
+	defer delete(cap.last)
+
+	rtc_set_log_handler(proc(ud: rawptr, level: Rtc_Log_Level, msg: string) {
+		c_ptr := (^Capture)(ud)
+		sync.mutex_lock(&c_ptr.mu)
+		defer sync.mutex_unlock(&c_ptr.mu)
+		if msg == "tls handshake stalled" || msg == "after clear" {
+			c_ptr.count += 1
+			c_ptr.level = level
+			delete(c_ptr.last)
+			c_ptr.last = strings.clone(msg)
+		}
+	}, &cap, .Debug)
+	defer rtc_set_log_handler(nil, nil, .Warning)
+
+	_rtc_log_trampoline(.Debug, "tls handshake stalled")
+	sync.mutex_lock(&cap.mu)
+	testing.expect_value(t, cap.count, 1)
+	testing.expect_value(t, cap.level, Rtc_Log_Level.Debug)
+	testing.expect_value(t, cap.last, "tls handshake stalled")
+	sync.mutex_unlock(&cap.mu)
+
+	_rtc_log_trampoline(.Warning, nil)
+	testing.expect_value(t, cap.count, 1)
+
+	rtc_set_log_handler(nil, nil, .Warning)
+	_rtc_log_trampoline(.Error, "after clear")
+	testing.expect_value(t, cap.count, 1)
+}

@@ -1057,6 +1057,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		delete(app_s.avatar_pick_path)
 		delete(app_s.exe_dir_path)
 		ops.updater_destroy(&app_s.updater)
+		net.rtc_set_log_handler(nil, nil, .Warning)
 		ops.diag_logger_destroy(&app_s.diag_logger)
 		ops.destroy_firewall_status(&app_s.fw_status)
 		platform.destroy_sources(&app_s.picker_sources)
@@ -1092,6 +1093,12 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	}
 
 	ops.diag_logger_init(&app_s.diag_logger, app_s.data_dir, app_s.cfg.logging_enabled && !smoke)
+	rtc_log_lvl: net.Rtc_Log_Level = (app_s.cfg.logging_enabled && !smoke) ? .Debug : .Warning
+	net.rtc_set_log_handler(proc(ud: rawptr, level: net.Rtc_Log_Level, msg: string) {
+		if ud == nil { return }
+		clean := redact_ws_url_queries(msg, context.temp_allocator)
+		ops.diag_log_event((^ops.Diag_Logger)(ud), "libdatachannel", fmt.tprintf("lvl=%v %s", level, clean))
+	}, &app_s.diag_logger, rtc_log_lvl)
 	ops.updater_init(&app_s.updater, app_s.data_dir)
 	ops.updater_set_wake(&app_s.updater, proc(ud: rawptr) {
 		ev := sdl3.Event{type = .USER}
@@ -1398,6 +1405,51 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 		free_all(context.temp_allocator)
 	}
 	return true
+}
+
+redact_ws_url_queries :: proc(msg: string, allocator := context.temp_allocator) -> string {
+	if !strings.contains(msg, "ws://") && !strings.contains(msg, "wss://") {
+		return msg
+	}
+	b := strings.builder_make(0, len(msg), allocator)
+	i := 0
+	for i < len(msg) {
+		rem := msg[i:]
+		ws_idx := strings.index(rem, "ws://")
+		wss_idx := strings.index(rem, "wss://")
+		next_idx := -1
+		if ws_idx >= 0 && (wss_idx < 0 || ws_idx < wss_idx) {
+			next_idx = ws_idx
+		} else if wss_idx >= 0 {
+			next_idx = wss_idx
+		}
+		if next_idx < 0 {
+			strings.write_string(&b, rem)
+			break
+		}
+		strings.write_string(&b, rem[:next_idx])
+		url_start := i + next_idx
+		end := url_start
+		q_pos := -1
+		for end < len(msg) {
+			ch := msg[end]
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == '>' {
+				break
+			}
+			if ch == '?' && q_pos < 0 {
+				q_pos = end
+			}
+			end += 1
+		}
+		if q_pos >= 0 {
+			strings.write_string(&b, msg[url_start:q_pos])
+			strings.write_string(&b, "?<redacted>")
+		} else {
+			strings.write_string(&b, msg[url_start:end])
+		}
+		i = end
+	}
+	return strings.to_string(b)
 }
 
 main :: proc() {
