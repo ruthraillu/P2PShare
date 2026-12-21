@@ -16,7 +16,7 @@ import "core:time"
 import "../config"
 import net "../net"
 
-APP_VERSION             :: "0.15.3"
+APP_VERSION             :: "0.15.4"
 LATEST_MANIFEST_URL     :: "https://github.com/ruthraillu/P2PShare/releases/latest/download/latest.json"
 GITHUB_API_LATEST_URL   :: "https://api.github.com/repos/ruthraillu/P2PShare/releases/latest"
 RELEASES_BASE_URL       :: "https://github.com/ruthraillu/P2PShare/releases/download"

@@ -10979,6 +10979,230 @@ reorderable_list :: proc(
 	return moved_from, moved_to
 }
 
+Reorderable_List_Options :: struct {
+	show_index:        bool,
+	show_move_buttons: bool,
+	show_remove:       bool,
+	hide_drag_handle:  bool,
+	mutate_in_place:   bool,
+	empty_text:        string,
+	badges:            []string,
+	row_height:        f32,
+}
+
+Reorderable_List_Result :: struct {
+	moved_from:  int,
+	moved_to:    int,
+	removed_idx: int,
+}
+
+reorderable_list_ex :: proc(
+	ctx: ^Context,
+	id: string,
+	items: []string,
+	opts: Reorderable_List_Options = {show_index = true, show_move_buttons = true, show_remove = true},
+) -> Reorderable_List_Result {
+	res := Reorderable_List_Result{
+		moved_from  = -1,
+		moved_to    = -1,
+		removed_idx = -1,
+	}
+	key, _ := key_from_string(id)
+	m := metrics(ctx)
+	p := palette(ctx)
+	b := get_box(ctx, key, true)
+	base_row_h := opts.row_height > 0 ? opts.row_height : 38
+	row_h := math.round(base_row_h * m.scale)
+	gap := math.round(4 * m.scale)
+	bw := max(u16(m.border_width), 1)
+	pad_x := u16(max(math.round(10 * m.scale), 8))
+	btn_sz: f32 = 24
+	parent_disabled := is_disabled(ctx)
+	cur_depth := overlay_depth(ctx)
+	drag_enabled := !opts.hide_drag_handle
+
+	dragging_idx := -1
+	if drag_enabled {
+		for i := 0; i < len(items); i += 1 {
+			dk, _ := key_from_string("##rlistx_d", u32(key) * 73 + u32(i + 1))
+			if ctx.active_key == dk && ctx.active_button == 0 {
+				dragging_idx = i
+				break
+			}
+		}
+	}
+
+	if dragging_idx >= 0 && b != nil && ctx.input.mouse_down[0] && len(items) > 1 {
+		rel_y := ctx.input.pointer_pos.y - b.rect.y0
+		target := clamp(int(math.floor(rel_y / max(row_h + gap, 1))), 0, len(items) - 1)
+		if target != dragging_idx {
+			res.moved_from = dragging_idx
+			res.moved_to = target
+			if opts.mutate_in_place {
+				tmp := items[dragging_idx]
+				if target > dragging_idx {
+					for k := dragging_idx; k < target; k += 1 { items[k] = items[k + 1] }
+				} else {
+					for k := dragging_idx; k > target; k -= 1 { items[k] = items[k - 1] }
+				}
+				items[target] = tmp
+			}
+			// Keep the active drag locked to the destination slot on the next frame.
+			new_dk, _ := key_from_string("##rlistx_d", u32(key) * 73 + u32(target + 1))
+			ctx.active_key = new_dk
+			dragging_idx = target
+		}
+	}
+
+	if clay.UI(clay_id(key))({
+		layout = {
+			sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+			childGap        = u16(gap),
+			layoutDirection = .TopToBottom,
+		},
+	}) {
+		if ctx.inspect_mode { inspect_tag_box(ctx, key, "Reorderable List Ex") }
+
+		if len(items) == 0 {
+			empty_lbl := len(opts.empty_text) > 0 ? opts.empty_text : "No items"
+			if clay.UI()({
+				layout = {
+					sizing         = {width = clay.SizingGrow(), height = clay.SizingFixed(row_h)},
+					padding        = {left = pad_x, right = pad_x},
+					childAlignment = {x = .Center, y = .Center},
+				},
+				backgroundColor = p.bg_input,
+				cornerRadius    = clay.CornerRadiusAll(m.radius_md),
+				border          = {color = p.border_subtle, width = clay.BorderOutside(bw)},
+			}) {
+				clay.TextDynamic(empty_lbl, clay.TextElementConfig{
+					textColor = p.text_muted,
+					fontSize  = m.font_size_sm,
+					wrapMode  = .None,
+				})
+			}
+		} else {
+			for item, i in items {
+				rk, _ := key_from_string("##rlistx_r", u32(key) * 73 + u32(i + 1))
+				dk, _ := key_from_string("##rlistx_d", u32(key) * 73 + u32(i + 1))
+				rb := get_box(ctx, rk, true)
+				row_hover := rb != nil && rect_width(rb.clipped_rect) > 0 && rect_contains(rb.clipped_rect, ctx.input.pointer_pos) && !point_in_blacklist(ctx, ctx.input.pointer_pos, cur_depth)
+				rhot := rb != nil ? rb.hot_t : 0
+				is_drag := i == dragging_idx
+				if drag_enabled {
+					dsig := signal_from_key(ctx, dk, focusable = false, clickable = true)
+					if hovering(dsig) || is_drag {
+						ctx.want_hand = true
+					}
+				}
+
+				if clay.UI(clay_id(rk))({
+					layout = {
+						sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(row_h)},
+						padding         = {left = pad_x, right = u16(max(math.round(6 * m.scale), 4))},
+						childGap        = u16(max(math.round(6 * m.scale), 4)),
+						childAlignment  = {y = .Center},
+						layoutDirection = .LeftToRight,
+					},
+					backgroundColor = is_drag ? p.bg_2 : color_lerp(p.bg_input, p.bg_control_hover, (row_hover ? max(rhot, 0.35) : rhot) * 0.45),
+					cornerRadius    = clay.CornerRadiusAll(m.radius_md),
+					border          = {color = is_drag ? p.accent : p.border_subtle, width = clay.BorderOutside(bw)},
+				}) {
+					// Separate drag region keeps button clicks from being captured as row drags.
+					if clay.UI(clay_id(dk))({
+						layout = {
+							sizing          = {width = clay.SizingGrow(), height = clay.SizingGrow()},
+							childGap        = u16(max(math.round(8 * m.scale), 6)),
+							childAlignment  = {y = .Center},
+							layoutDirection = .LeftToRight,
+						},
+					}) {
+						if drag_enabled {
+							icon(ctx, ICON_GRIP_VERTICAL, m.font_size_sm, is_drag ? p.text_primary : p.text_muted)
+						}
+						if opts.show_index {
+							rank_bg := i == 0 ? p.bg_3 : p.bg_2
+							rank_fg := i == 0 ? p.text_primary : p.text_muted
+							rank_brd := i == 0 ? p.border_hover : p.border_subtle
+							rank_sz := math.round(20 * m.scale)
+							if clay.UI()({
+								layout = {
+									sizing         = {width = clay.SizingFixed(rank_sz), height = clay.SizingFixed(rank_sz)},
+									childAlignment = {x = .Center, y = .Center},
+								},
+								backgroundColor = rank_bg,
+								cornerRadius    = clay.CornerRadiusAll(min(m.radius_sm, rank_sz * 0.5)),
+								border          = {color = rank_brd, width = clay.BorderOutside(bw)},
+							}) {
+								clay.TextDynamic(frame_fmt(ctx, "%d", i + 1), clay.TextElementConfig{
+									textColor = rank_fg,
+									fontSize  = m.font_size_xs,
+									fontId    = FONT_ID_MONO,
+									wrapMode  = .None,
+								})
+							}
+						}
+						clay.TextDynamic(item, clay.TextElementConfig{
+							textColor = p.text_primary,
+							fontSize  = m.font_size_sm,
+							wrapMode  = .None,
+						})
+						if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+						if i < len(opts.badges) && len(opts.badges[i]) > 0 {
+							badge(ctx, opts.badges[i], .Neutral)
+						}
+					}
+
+					if opts.show_move_buttons {
+						up_id := frame_fmt(ctx, "##rlistx_up_%x_%d", u32(key), i)
+						dn_id := frame_fmt(ctx, "##rlistx_dn_%x_%d", u32(key), i)
+						push_disabled(ctx, parent_disabled || i == 0)
+						up_sig := icon_button(ctx, up_id, ICON_CHEVRON_UP, .Ghost, btn_sz, "^")
+						pop_disabled(ctx)
+						if hovering(up_sig) && i > 0 {
+							tooltip(ctx, up_sig.key, "Move up")
+						}
+						if clicked(up_sig) && i > 0 && res.moved_from < 0 {
+							res.moved_from = i
+							res.moved_to = i - 1
+							if opts.mutate_in_place {
+								items[i], items[i - 1] = items[i - 1], items[i]
+							}
+						}
+
+						push_disabled(ctx, parent_disabled || i == len(items) - 1)
+						dn_sig := icon_button(ctx, dn_id, ICON_CHEVRON_DOWN, .Ghost, btn_sz, "v")
+						pop_disabled(ctx)
+						if hovering(dn_sig) && i < len(items) - 1 {
+							tooltip(ctx, dn_sig.key, "Move down")
+						}
+						if clicked(dn_sig) && i < len(items) - 1 && res.moved_from < 0 {
+							res.moved_from = i
+							res.moved_to = i + 1
+							if opts.mutate_in_place {
+								items[i], items[i + 1] = items[i + 1], items[i]
+							}
+						}
+					}
+
+					if opts.show_remove {
+						rm_id := frame_fmt(ctx, "##rlistx_rm_%x_%d", u32(key), i)
+						rm_sig := icon_button(ctx, rm_id, ICON_X, .Ghost, btn_sz, "x")
+						if hovering(rm_sig) {
+							tooltip(ctx, rm_sig.key, "Remove")
+						}
+						if clicked(rm_sig) && res.removed_idx < 0 {
+							res.removed_idx = i
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return res
+}
+
 // ============================================================================
 // Group 3: Media & Data Visualization (bar_chart, line_chart, donut_chart, audio_waveform, image_viewer, image_compare)
 // ============================================================================

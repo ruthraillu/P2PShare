@@ -1083,6 +1083,7 @@ get_box :: proc(ctx: ^Context, key: Key, create: bool = true) -> ^Box_State {
 	mask := u64(BOX_CACHE_CAP - 1)
 	slot := key & mask
 	first_free := -1
+	first_stale := -1
 
 	for i := u64(0); i < BOX_CACHE_CAP; i += 1 {
 		idx := int((slot + i) & mask)
@@ -1097,19 +1098,34 @@ get_box :: proc(ctx: ^Context, key: Key, create: bool = true) -> ^Box_State {
 			}
 			return b
 		}
+		if first_stale < 0 && b.last_touched_frame < ctx.frame_index && b.key != ctx.active_key && b.key != ctx.focused_key {
+			first_stale = idx
+		}
 	}
 
-	if !create || first_free < 0 {
+	if !create {
 		return nil
 	}
-	b := &ctx.boxes[first_free]
+	reuse_stale := false
+	target := first_free
+	if target < 0 {
+		if first_stale < 0 {
+			return nil
+		}
+		// Keep occupied=true when reclaiming a stale slot so linear-probing chains stay intact.
+		target = first_stale
+		reuse_stale = true
+	}
+	b := &ctx.boxes[target]
 	b^ = Box_State{
 		key                = key,
 		occupied           = true,
 		last_touched_frame = ctx.frame_index,
 		is_overlay         = is_overlay(ctx),
 	}
-	ctx.cached_box_count += 1
+	if !reuse_stale {
+		ctx.cached_box_count += 1
+	}
 	return b
 }
 
