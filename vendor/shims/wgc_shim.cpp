@@ -125,7 +125,137 @@ struct WgcSession {
     int copy_w = 0;
     int copy_h = 0;
     bool copy_gdi_compat = false;
+
+    // Window capture lifecycle and safe foreground-only exclusive-fullscreen DXGI fallback.
+    bool is_window = false;
+    HWND target_hwnd = nullptr;
+    bool paused_pending = false;
+    int64_t restore_ready_ms = 0;
+    int64_t last_probe_ms = 0;
+    int64_t opened_ms = 0;
+    uint64_t frame_count = 0;
+    bool saw_non_black = false;
+    int64_t black_since_ms = 0;
+    int64_t last_black_probe_ms = 0;
+    ComPtr<ID3D11Texture2D> black_probe;
+    bool fullscreen_dxgi_fallback = false;
 };
+
+static int64_t now_ms() {
+    return (int64_t)GetTickCount64();
+}
+
+static bool rect_covers_monitor(const RECT &w, const RECT &m) {
+    constexpr int TOL = 2;
+    if ((m.right - m.left) < 64 || (m.bottom - m.top) < 64) return false;
+    return w.left <= m.left + TOL && w.top <= m.top + TOL &&
+           w.right >= m.right - TOL && w.bottom >= m.bottom - TOL;
+}
+
+static HMONITOR foreground_fullscreen_monitor(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return nullptr;
+    if (GetForegroundWindow() != hwnd) return nullptr;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    if (!mon) return nullptr;
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(mon, &info)) return nullptr;
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return nullptr;
+    return rect_covers_monitor(wr, info.rcMonitor) ? mon : nullptr;
+}
+
+static bool window_usable_for_capture(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return false;
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    int w = wr.right > wr.left ? (wr.right - wr.left) : 0;
+    int h = wr.bottom > wr.top ? (wr.bottom - wr.top) : 0;
+    return usable_capture_size(w, h);
+}
+
+static int probe_non_black_samples(WgcSession *s, ID3D11Texture2D *tex, int w, int h) {
+    static constexpr int COORDS[16][2] = {
+        {8, 8}, {36, 8}, {64, 8}, {92, 8},
+        {8, 36}, {36, 36}, {64, 36}, {92, 36},
+        {8, 64}, {36, 64}, {64, 64}, {92, 64},
+        {8, 92}, {36, 92}, {64, 92}, {92, 92},
+    };
+    if (!s || !s->device || !s->ctx || !tex || !usable_capture_size(w, h)) return -1;
+    if (!s->black_probe) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = 16;
+        desc.Height = 1;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(s->device->CreateTexture2D(&desc, nullptr, &s->black_probe)) || !s->black_probe) {
+            return -1;
+        }
+    }
+    for (int i = 0; i < 16; ++i) {
+        UINT x = (UINT)(((uint64_t)w * (uint64_t)COORDS[i][0]) / 100);
+        UINT y = (UINT)(((uint64_t)h * (uint64_t)COORDS[i][1]) / 100);
+        if (x >= (UINT)w) x = (UINT)(w - 1);
+        if (y >= (UINT)h) y = (UINT)(h - 1);
+        D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
+        s->ctx->CopySubresourceRegion(s->black_probe.Get(), 0, (UINT)i, 0, 0, tex, 0, &box);
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(s->ctx->Map(s->black_probe.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+        return -1;
+    }
+    const uint8_t *px = (const uint8_t *)mapped.pData;
+    int non_black = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (px[i * 4 + 0] > 4 || px[i * 4 + 1] > 4 || px[i * 4 + 2] > 4) {
+            non_black += 1;
+        }
+    }
+    s->ctx->Unmap(s->black_probe.Get(), 0);
+    return non_black;
+}
+
+static void release_wgc_objects(WgcSession *s) {
+    if (!s) return;
+    s->drain.closed.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> pool_lock(s->drain.pool_mu);
+        std::lock_guard<std::mutex> latest_lock(s->drain.latest_mu);
+        if (s->drain.latest_frame) {
+            ComPtr<ABI::Windows::Foundation::IClosable> fc;
+            if (SUCCEEDED(s->drain.latest_frame.As(&fc))) fc->Close();
+            s->drain.latest_frame.Reset();
+        }
+        if (s->item && s->closed_token.value != 0) {
+            s->item->remove_Closed(s->closed_token);
+            s->closed_token.value = 0;
+        }
+        if (s->pool && s->frame_token.value != 0) {
+            s->pool->remove_FrameArrived(s->frame_token);
+            s->frame_token.value = 0;
+        }
+        if (s->session) {
+            ComPtr<ABI::Windows::Foundation::IClosable> c;
+            if (SUCCEEDED(s->session.As(&c))) c->Close();
+            s->session.Reset();
+        }
+        if (s->pool) {
+            ComPtr<ABI::Windows::Foundation::IClosable> c;
+            if (SUCCEEDED(s->pool.As(&c))) c->Close();
+            s->pool.Reset();
+        }
+    }
+    s->item.Reset();
+    s->closed_handler.Reset();
+    s->frame_handler.Reset();
+    s->graphics_device.Reset();
+    s->pool_size = {};
+    s->drain.closed.store(false, std::memory_order_release);
+}
 
 static HRESULT make_hstring_ref(const wchar_t *s, HSTRING *out, HSTRING_HEADER *hdr) {
     return WindowsCreateStringReference(s, (UINT32)wcslen(s), hdr, out);
@@ -218,7 +348,9 @@ static void draw_cursor_gdi(WgcSession *s, int w, int h) {
     }
 }
 
-static bool init_wgc_capture(WgcSession *s, bool is_monitor, void *handle, int show_cursor, char *err, int cap) {
+static bool init_wgc_capture(WgcSession *s, bool is_monitor, void *handle, int show_cursor, char *err, int cap, bool *out_unusable_size = nullptr, bool *out_access_denied = nullptr) {
+    if (out_unusable_size) *out_unusable_size = false;
+    if (out_access_denied) *out_access_denied = false;
     HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
         write_err(err, cap, "RoInitialize failed", hr);
@@ -240,12 +372,15 @@ static bool init_wgc_capture(WgcSession *s, bool is_monitor, void *handle, int s
         hr = interop->CreateForWindow((HWND)handle, IID_PPV_ARGS(&s->item));
     }
     if (FAILED(hr) || !s->item) {
+        if (out_access_denied && hr == E_ACCESSDENIED) *out_access_denied = true;
         write_err(err, cap, "CreateForMonitor/Window failed", hr);
         return false;
     }
 
     hr = s->item->get_Size(&s->pool_size);
     if (FAILED(hr) || !usable_capture_size(s->pool_size.Width, s->pool_size.Height)) {
+        if (out_unusable_size) *out_unusable_size = true;
+        s->item.Reset();
         write_err(err, cap, "Capture target has unusable size", hr);
         return false;
     }
@@ -337,9 +472,33 @@ static WgcSession *open_item(ID3D11Device *d3d_device, bool is_monitor, void *ha
         if (init_dxgi_duplication(s)) {
             return s;
         }
+        if (!init_wgc_capture(s, true, handle, show_cursor, err, cap)) {
+            delete s;
+            return nullptr;
+        }
+        return s;
     }
 
-    if (!init_wgc_capture(s, is_monitor, handle, show_cursor, err, cap)) {
+    s->is_window = true;
+    s->target_hwnd = (HWND)handle;
+    s->opened_ms = now_ms();
+    if (!IsWindow(s->target_hwnd)) {
+        write_err(err, cap, "Selected window is no longer open");
+        delete s;
+        return nullptr;
+    }
+    if (IsIconic(s->target_hwnd) || !window_usable_for_capture(s->target_hwnd)) {
+        s->paused_pending = true;
+        return s;
+    }
+    bool unusable_size = false;
+    bool access_denied = false;
+    if (!init_wgc_capture(s, false, handle, show_cursor, err, cap, &unusable_size, &access_denied)) {
+        if (!access_denied && unusable_size) {
+            release_wgc_objects(s);
+            s->paused_pending = true;
+            return s;
+        }
         delete s;
         return nullptr;
     }
@@ -378,6 +537,16 @@ static int poll_dxgi_frame(
         if (!init_dxgi_duplication(s)) {
             s->dupl_lost_retries += 1;
             if (s->dupl_lost_retries > 20) {
+                if (s->fullscreen_dxgi_fallback) {
+                    // Never fall back to monitor-wide WGC when capturing a window/group.
+                    s->dupl.Reset();
+                    s->use_dxgi = false;
+                    s->fullscreen_dxgi_fallback = false;
+                    s->paused_pending = true;
+                    s->restore_ready_ms = 0;
+                    s->dupl_lost_retries = 0;
+                    return 0;
+                }
                 // Fall back to WGC if DXGI duplication cannot be re-acquired.
                 s->use_dxgi = false;
                 char err[128]{};
@@ -457,6 +626,70 @@ extern "C" int ps_wgc_poll_frame(
     if (closed) *closed = 0;
     if (!s) return -1;
 
+    if (s->is_window) {
+        if (!IsWindow(s->target_hwnd)) {
+            if (closed) *closed = 1;
+            return 0;
+        }
+        if (s->fullscreen_dxgi_fallback) {
+            HMONITOR mon = foreground_fullscreen_monitor(s->target_hwnd);
+            if (!mon) {
+                // Target left foreground fullscreen: immediately stop DXGI so desktop is never leaked.
+                s->dupl.Reset();
+                s->use_dxgi = false;
+                s->fullscreen_dxgi_fallback = false;
+                s->paused_pending = true;
+                s->restore_ready_ms = 0;
+                s->dupl_lost_retries = 0;
+                return 0;
+            }
+            s->monitor = mon;
+            return poll_dxgi_frame(s, out_tex, out_w, out_h, out_qpc, closed);
+        }
+        if (!s->paused_pending && (IsIconic(s->target_hwnd) || s->drain.closed.load(std::memory_order_acquire))) {
+            release_wgc_objects(s);
+            s->paused_pending = true;
+            s->restore_ready_ms = 0;
+            return 0;
+        }
+        if (s->paused_pending) {
+            if (!window_usable_for_capture(s->target_hwnd)) {
+                s->restore_ready_ms = 0;
+                return 0;
+            }
+            int64_t t = now_ms();
+            if (s->restore_ready_ms == 0) {
+                s->restore_ready_ms = t;
+                return 0;
+            }
+            if ((t - s->restore_ready_ms) < 200) {
+                return 0;
+            }
+            if (s->last_probe_ms != 0 && (t - s->last_probe_ms) < 200) {
+                return 0;
+            }
+            s->last_probe_ms = t;
+            char err[256]{};
+            bool unusable_size = false;
+            bool access_denied = false;
+            if (init_wgc_capture(s, false, (void *)s->target_hwnd, s->show_cursor.load(std::memory_order_acquire) ? 1 : 0, err, sizeof(err), &unusable_size, &access_denied)) {
+                s->paused_pending = false;
+                s->restore_ready_ms = 0;
+                s->opened_ms = t;
+                s->frame_count = 0;
+                s->saw_non_black = false;
+                s->black_since_ms = 0;
+                s->last_black_probe_ms = 0;
+            } else {
+                release_wgc_objects(s);
+                if (access_denied) {
+                    return -1;
+                }
+            }
+            return 0;
+        }
+    }
+
     if (s->use_dxgi) {
         return poll_dxgi_frame(s, out_tex, out_w, out_h, out_qpc, closed);
     }
@@ -493,12 +726,33 @@ extern "C" int ps_wgc_poll_frame(
             frame = next;
         }
     }
-    if (!frame) return 0;
+    if (!frame) {
+        if (s->is_window && s->frame_count == 0 && (now_ms() - s->opened_ms) >= 2000) {
+            HMONITOR mon = foreground_fullscreen_monitor(s->target_hwnd);
+            if (mon) {
+                release_wgc_objects(s);
+                s->monitor = mon;
+                s->dupl_lost_retries = 0;
+                if (init_dxgi_duplication(s)) {
+                    s->fullscreen_dxgi_fallback = true;
+                } else {
+                    s->paused_pending = true;
+                    s->restore_ready_ms = 0;
+                }
+            }
+        }
+        return 0;
+    }
 
     ABI::Windows::Graphics::SizeInt32 sz{};
     if (FAILED(frame->get_ContentSize(&sz)) || !usable_capture_size(sz.Width, sz.Height)) {
         ComPtr<ABI::Windows::Foundation::IClosable> fc;
         if (SUCCEEDED(frame.As(&fc))) fc->Close();
+        if (s->is_window) {
+            release_wgc_objects(s);
+            s->paused_pending = true;
+            s->restore_ready_ms = 0;
+        }
         return 0;
     }
     if (sz.Width != s->pool_size.Width || sz.Height != s->pool_size.Height) {
@@ -545,6 +799,39 @@ extern "C" int ps_wgc_poll_frame(
     ComPtr<ABI::Windows::Foundation::IClosable> fc;
     if (SUCCEEDED(frame.As(&fc))) fc->Close();
 
+    s->frame_count += 1;
+    if (s->is_window && !s->saw_non_black) {
+        int64_t t = now_ms();
+        if (s->last_black_probe_ms == 0 || (t - s->last_black_probe_ms) >= 250) {
+            s->last_black_probe_ms = t;
+            HMONITOR mon = foreground_fullscreen_monitor(s->target_hwnd);
+            if (mon) {
+                int non_black = probe_non_black_samples(s, s->gpu_copy.Get(), w, h);
+                if (non_black >= 2) {
+                    s->saw_non_black = true;
+                    s->black_probe.Reset();
+                    s->black_since_ms = 0;
+                } else if (non_black >= 0) {
+                    if (s->black_since_ms == 0) s->black_since_ms = t;
+                    if ((t - s->black_since_ms) >= 2000) {
+                        release_wgc_objects(s);
+                        s->monitor = mon;
+                        s->dupl_lost_retries = 0;
+                        if (init_dxgi_duplication(s)) {
+                            s->fullscreen_dxgi_fallback = true;
+                            return 0;
+                        }
+                        s->paused_pending = true;
+                        s->restore_ready_ms = 0;
+                        return 0;
+                    }
+                }
+            } else {
+                s->black_since_ms = 0;
+            }
+        }
+    }
+
     if (out_qpc) {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -559,32 +846,14 @@ extern "C" int ps_wgc_poll_frame(
     return 1;
 }
 
+extern "C" int ps_wgc_is_fullscreen_fallback(WgcSession *s) {
+    return (s && s->fullscreen_dxgi_fallback) ? 1 : 0;
+}
+
 extern "C" void ps_wgc_close(WgcSession *s) {
     if (!s) return;
-    s->drain.closed.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> pool_lock(s->drain.pool_mu);
-        std::lock_guard<std::mutex> latest_lock(s->drain.latest_mu);
-        if (s->drain.latest_frame) {
-            ComPtr<ABI::Windows::Foundation::IClosable> fc;
-            if (SUCCEEDED(s->drain.latest_frame.As(&fc))) fc->Close();
-            s->drain.latest_frame.Reset();
-        }
-        if (s->item && s->closed_token.value != 0) {
-            s->item->remove_Closed(s->closed_token);
-        }
-        if (s->pool && s->frame_token.value != 0) {
-            s->pool->remove_FrameArrived(s->frame_token);
-        }
-        if (s->session) {
-            ComPtr<ABI::Windows::Foundation::IClosable> c;
-            if (SUCCEEDED(s->session.As(&c))) c->Close();
-        }
-        if (s->pool) {
-            ComPtr<ABI::Windows::Foundation::IClosable> c;
-            if (SUCCEEDED(s->pool.As(&c))) c->Close();
-        }
-    }
+    release_wgc_objects(s);
     s->dupl.Reset();
+    s->black_probe.Reset();
     delete s;
 }

@@ -20,8 +20,9 @@ foreign wgc_shim {
 	ps_wgc_open_monitor :: proc(device: ^d3d11.IDevice, monitor: rawptr, show_cursor: c.int, err: [^]u8, cap: c.int) -> Wgc_Handle ---
 	ps_wgc_open_window  :: proc(device: ^d3d11.IDevice, hwnd: rawptr, show_cursor: c.int, err: [^]u8, cap: c.int) -> Wgc_Handle ---
 	ps_wgc_set_cursor   :: proc(s: Wgc_Handle, show_cursor: c.int) -> c.int ---
-	ps_wgc_poll_frame   :: proc(s: Wgc_Handle, out_tex: ^(^d3d11.ITexture2D), out_w, out_h: ^c.int, out_qpc: ^c.int64_t, closed: ^c.int) -> c.int ---
-	ps_wgc_close        :: proc(s: Wgc_Handle) ---
+	ps_wgc_poll_frame           :: proc(s: Wgc_Handle, out_tex: ^(^d3d11.ITexture2D), out_w, out_h: ^c.int, out_qpc: ^c.int64_t, closed: ^c.int) -> c.int ---
+	ps_wgc_is_fullscreen_fallback :: proc(s: Wgc_Handle) -> c.int ---
+	ps_wgc_close                :: proc(s: Wgc_Handle) ---
 }
 
 Wgc_Capture :: struct {
@@ -82,6 +83,11 @@ wgc_poll_frame :: proc(cap: ^Wgc_Capture) -> (frame: Wgc_Frame, has_frame: bool,
 		height  = u32(h),
 		qpc     = i64(qpc),
 	}, true, false, true
+}
+
+wgc_is_fullscreen_fallback :: proc(cap: ^Wgc_Capture) -> bool {
+	if cap == nil || cap.handle == nil { return false }
+	return ps_wgc_is_fullscreen_fallback(cap.handle) != 0
 }
 
 wgc_close :: proc(cap: ^Wgc_Capture) {

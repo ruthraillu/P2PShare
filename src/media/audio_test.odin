@@ -93,3 +93,44 @@ test_audio_mixer_recovers_from_non_consecutive_late_packets :: proc(t: ^testing.
 	testing.expect(t, mixer.stats.resets > resets_before, "8 late packets within 1s triggers clean voice reset")
 	testing.expect_value(t, mixer.stats.late, u64(8))
 }
+
+@(test)
+test_capture_timeline_staggered_handles_and_invalid_qpc :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tl: Capture_Timeline
+	capture_timeline_init(&tl)
+	defer capture_timeline_destroy(&tl)
+
+	epoch := i64(10_000_000) // 1s in 100ns units
+	capture_timeline_reset(&tl, epoch)
+
+	pcm_a: [AUDIO_SAMPLES]f32
+	pcm_b: [AUDIO_SAMPLES]f32
+	for i := 0; i < AUDIO_SAMPLES; i += 1 {
+		pcm_a[i] = 0.4
+		pcm_b[i] = 0.3
+	}
+
+	out := make([dynamic][AUDIO_SAMPLES]f32, context.temp_allocator)
+	// Invalid qpc (0) must be ignored cleanly.
+	capture_timeline_add(&tl, 0, pcm_a[:], AUDIO_FRAMES, false)
+
+	// Two handles staggered by 5 ms across 60 ms -> emit window (30 ms lag) produces exact 1 block per 10 ms.
+	for step := 0; step < 6; step += 1 {
+		t_a := epoch + i64(step) * 100_000       // 0, 10, 20, 30, 40, 50 ms
+		t_b := epoch + i64(step) * 100_000 + 50_000 // 5, 15, 25, 35, 45, 55 ms
+		capture_timeline_add(&tl, t_a, pcm_a[:], AUDIO_FRAMES, false)
+		capture_timeline_add(&tl, t_b, pcm_b[:], AUDIO_FRAMES, false)
+	}
+
+	capture_timeline_emit(&tl, epoch + 600_000, &out) // 60 ms now -> 30 ms ready -> exactly 3 blocks
+	testing.expect_value(t, len(out), 3)
+	// Block 0 (0..10 ms): first half only A (0.4), second half A+B (0.7).
+	testing.expect(t, math.abs(out[0][0] - 0.4) < 0.001, "first half should be stream A")
+	testing.expect(t, math.abs(out[0][240 * 2] - 0.7) < 0.001, "second half should sum A + B")
+	// Block 1 (10..20 ms): both streams overlap completely (0.7).
+	testing.expect(t, math.abs(out[1][0] - 0.7) < 0.001, "block 1 should sum A + B")
+	// Block 2 (20..30 ms): both streams overlap completely (0.7).
+	testing.expect(t, math.abs(out[2][0] - 0.7) < 0.001, "block 2 should sum A + B")
+}

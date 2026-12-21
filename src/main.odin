@@ -1103,6 +1103,10 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		}
 	}
 	app.audio_runtime_init(&app_s.audio_rt, &app_s.session, app_s.cfg.playback.buffer_ms)
+	app.audio_runtime_set_logger(&app_s.audio_rt, proc(ud: rawptr, ev, detail: string) {
+		if ud == nil { return }
+		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)
+	}, &app_s.diag_logger)
 	app.video_publisher_init(&app_s.publisher, &host, &app_s.session, &app_s.audio_rt)
 	app.video_publisher_set_logger(&app_s.publisher, proc(ud: rawptr, ev, detail: string) {
 		if ud == nil { return }

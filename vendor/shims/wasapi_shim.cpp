@@ -255,7 +255,7 @@ extern "C" int ps_wasapi_cap_read(WasapiCapture *c, float *out_stereo_48k, int m
     }
     c->capture->ReleaseBuffer(frames);
 
-    if (qpc) *qpc = (int64_t)qpc_pos;
+    if (qpc) *qpc = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ? 0 : (int64_t)qpc_pos;
     return copy_frames;
 }
 

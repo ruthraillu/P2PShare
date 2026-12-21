@@ -339,3 +339,103 @@ audio_mixer_render :: proc(m: ^Audio_Mixer, now_ns: i64, out_pcm: []f32) {
 		}
 	}
 }
+
+// Mixes independent WASAPI process-loopback streams onto a shared 48 kHz QPC timeline.
+Capture_Timeline :: struct {
+	allocator:   runtime.Allocator,
+	epoch_100ns: i64,
+	next_frame:  u64,
+	blocks:      map[u64][AUDIO_SAMPLES]f32,
+	initialized: bool,
+}
+
+capture_timeline_init :: proc(tl: ^Capture_Timeline, allocator := context.allocator) {
+	tl^ = {}
+	tl.allocator = allocator
+	tl.blocks = make(map[u64][AUDIO_SAMPLES]f32, 32, allocator)
+}
+
+capture_timeline_reset :: proc(tl: ^Capture_Timeline, now_100ns: i64) {
+	if tl == nil { return }
+	clear(&tl.blocks)
+	tl.epoch_100ns = now_100ns
+	tl.next_frame = 0
+	tl.initialized = now_100ns > 0
+}
+
+capture_timeline_destroy :: proc(tl: ^Capture_Timeline) {
+	if tl == nil { return }
+	delete(tl.blocks)
+	tl^ = {}
+}
+
+capture_timeline_add :: proc(tl: ^Capture_Timeline, qpc_100ns: i64, pcm: []f32, frames: int, silent: bool) {
+	if tl == nil || !tl.initialized || qpc_100ns <= 0 || frames <= 0 || frames > AUDIO_RATE {
+		return
+	}
+	if !silent && len(pcm) < frames * 2 {
+		return
+	}
+
+	diff_100ns := i128(qpc_100ns) - i128(tl.epoch_100ns)
+	numer := diff_100ns * i128(AUDIO_RATE) + 5_000_000
+	start := numer >= 0 ? numer / 10_000_000 : -((-numer + 9_999_999) / 10_000_000)
+
+	offset := clamp(i128(tl.next_frame) - start, 0, i128(frames))
+	if silent { return }
+
+	end := clamp(i128(tl.next_frame) + i128(AUDIO_FRAMES * 12) - start, 0, i128(frames))
+	for offset < end {
+		frame := u64(start + offset)
+		inside := int(frame % u64(AUDIO_FRAMES))
+		count := min(AUDIO_FRAMES - inside, int(end - offset))
+		key := frame / u64(AUDIO_FRAMES)
+		blk := tl.blocks[key]
+		for i := 0; i < count * 2; i += 1 {
+			s := pcm[int(offset) * 2 + i]
+			// Reject NaN/Inf from misbehaving drivers.
+			if s == s && s >= -1e6 && s <= 1e6 {
+				blk[inside * 2 + i] += s
+			}
+		}
+		tl.blocks[key] = blk
+		offset += i128(count)
+	}
+}
+
+capture_timeline_emit :: proc(tl: ^Capture_Timeline, now_100ns: i64, out_frames: ^[dynamic][AUDIO_SAMPLES]f32) {
+	if tl == nil || !tl.initialized || now_100ns <= tl.epoch_100ns { return }
+	elapsed_100ns := i128(now_100ns - tl.epoch_100ns)
+	now_frame := u64((elapsed_100ns * i128(AUDIO_RATE)) / 10_000_000)
+	// Leave 30 ms for independent WASAPI loopback clients to deliver the same sample times.
+	delay := u64(AUDIO_RATE * 30 / 1000)
+	if now_frame <= delay { return }
+	ready := now_frame - delay
+	if ready < tl.next_frame + u64(AUDIO_FRAMES) { return }
+
+	if ready > tl.next_frame + u64(AUDIO_FRAMES * 8) {
+		target_block := ready / u64(AUDIO_FRAMES)
+		tl.next_frame = target_block > 2 ? (target_block - 2) * u64(AUDIO_FRAMES) : 0
+		min_key := tl.next_frame / u64(AUDIO_FRAMES)
+		stale := make([dynamic]u64, context.temp_allocator)
+		for k in tl.blocks {
+			if k < min_key { append(&stale, k) }
+		}
+		for k in stale {
+			delete_key(&tl.blocks, k)
+		}
+	}
+
+	for ready >= tl.next_frame + u64(AUDIO_FRAMES) {
+		key := tl.next_frame / u64(AUDIO_FRAMES)
+		blk, exists := tl.blocks[key]
+		if exists {
+			delete_key(&tl.blocks, key)
+			for i := 0; i < AUDIO_SAMPLES; i += 1 {
+				blk[i] = clamp(blk[i], -1.0, 1.0)
+			}
+		}
+		append(out_frames, blk)
+		tl.next_frame += u64(AUDIO_FRAMES)
+	}
+}

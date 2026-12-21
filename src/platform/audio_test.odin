@@ -57,3 +57,20 @@ test_select_excluded_pids_filters_discord_and_self :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(sel), 1)
 	testing.expect_value(t, sel[0], u32(20))
 }
+
+@(test)
+test_select_excluded_pids_dedups_child_processes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tree := make(map[u32]Process_Node)
+	defer delete(tree)
+
+	tree[100] = {pid = 100, parent_pid = 1,   exe_lower = "brave.exe", creation_time = 10}
+	tree[101] = {pid = 101, parent_pid = 100, exe_lower = "brave.exe", creation_time = 15}
+	tree[200] = {pid = 200, parent_pid = 1,   exe_lower = "discord.exe", creation_time = 20}
+
+	sel := select_excluded_pids(&tree, {100, 101, 200}, {"discord.exe"}, 999)
+	defer delete(sel)
+	testing.expect_value(t, len(sel), 1)
+	testing.expect_value(t, sel[0], u32(100))
+}

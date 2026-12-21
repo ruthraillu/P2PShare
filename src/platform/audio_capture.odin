@@ -176,12 +176,26 @@ select_excluded_pids :: proc(
 		}
 	}
 
-	selected := make([dynamic]u32, allocator)
+	candidates := make([dynamic]u32, context.temp_allocator)
 	for pid in active_pids {
 		if pid == 0 || pid == self_pid { continue }
 		if is_ancestor(tree, pid, self_pid) || is_ancestor(tree, self_pid, pid) { continue }
 		if subtree_matches_excluded(tree, pid, excl_lower[:]) { continue }
-		append(&selected, pid)
+		append(&candidates, pid)
+	}
+
+	selected := make([dynamic]u32, allocator)
+	for pid in candidates {
+		has_selected_ancestor := false
+		for other in candidates {
+			if other != pid && is_ancestor(tree, pid, other) {
+				has_selected_ancestor = true
+				break
+			}
+		}
+		if !has_selected_ancestor {
+			append(&selected, pid)
+		}
 	}
 	return selected
 }

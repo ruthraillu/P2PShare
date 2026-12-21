@@ -44,8 +44,29 @@ Audio_Runtime :: struct {
 	cap_extra_procs:  [dynamic]string,
 	cap_excl_procs:   [dynamic]string,
 
+	log_fn:       Publisher_Log_Proc,
+	log_userdata: rawptr,
+
 	render_thread: ^thread.Thread,
 	cap_thread:    ^thread.Thread,
+}
+
+audio_runtime_set_logger :: proc(ar: ^Audio_Runtime, fn: Publisher_Log_Proc, userdata: rawptr) {
+	if ar == nil { return }
+	sync.mutex_lock(&ar.mu)
+	ar.log_fn = fn
+	ar.log_userdata = userdata
+	sync.mutex_unlock(&ar.mu)
+}
+
+@(private)
+audio_log :: proc(ar: ^Audio_Runtime, event, detail: string) {
+	if ar == nil { return }
+	sync.mutex_lock(&ar.mu)
+	fn := ar.log_fn
+	ud := ar.log_userdata
+	sync.mutex_unlock(&ar.mu)
+	if fn != nil { fn(ud, event, detail) }
 }
 
 audio_runtime_init :: proc(ar: ^Audio_Runtime, session: ^net.Session, buffer_ms: u32, allocator := context.allocator) {
@@ -261,7 +282,18 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 }
 
 @(private)
+qpc_now_100ns :: proc() -> i64 {
+	freq, count: win.LARGE_INTEGER
+	if !win.QueryPerformanceFrequency(&freq) || freq <= 0 { return 0 }
+	if !win.QueryPerformanceCounter(&count) || count <= 0 { return 0 }
+	return i64((i128(count) * 10_000_000) / i128(freq))
+}
+
+@(private)
 audio_capture_loop :: proc(ar: ^Audio_Runtime) {
+	_ = win.timeBeginPeriod(1)
+	defer _ = win.timeEndPeriod(1)
+
 	handles := make(map[u32]platform.Wasapi_Capture_Handle, 16, ar.allocator)
 	enc: media.Audio_Encoder
 	has_enc := false
@@ -269,7 +301,10 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 	cur_gen := u64(0)
 	last_scan: time.Tick
 	accum := make([dynamic]f32, 0, AUDIO_FRAME_FLOATS * 4, ar.allocator)
-	read_buf: [AUDIO_FRAME_FLOATS * 2]f32
+	read_buf := make([]f32, 4800 * 2, ar.allocator)
+	emitted := make([dynamic][media.AUDIO_SAMPLES]f32, 0, 8, ar.allocator)
+	tl: media.Capture_Timeline
+	media.capture_timeline_init(&tl, ar.allocator)
 	opus_out: [4096]u8
 	cap_pts_us := u64(0)
 
@@ -284,6 +319,9 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 		close_all_handles(&handles)
 		delete(handles)
 		delete(accum)
+		delete(read_buf, ar.allocator)
+		delete(emitted)
+		media.capture_timeline_destroy(&tl)
 		if has_enc { media.audio_encoder_close(&enc) }
 		free_all(context.temp_allocator)
 	}
@@ -314,6 +352,7 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 				has_enc = false
 			}
 			clear(&accum)
+			tl.initialized = false
 			cap_pts_us = 0
 			time.sleep(30 * time.Millisecond)
 			continue
@@ -326,13 +365,18 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 		}
 
 		now := time.tick_now()
-		need_rescan := (gen != cur_gen) || time.tick_diff(last_scan, now) >= time.Second
+		gen_changed := gen != cur_gen
+		need_rescan := gen_changed || time.tick_diff(last_scan, now) >= time.Second
 		if need_rescan {
-			if gen != cur_gen {
+			if gen_changed {
 				close_all_handles(&handles)
+				clear(&accum)
+				tl.initialized = false
 				cur_gen = gen
+				audio_log(ar, "audio_capture_mode", fmt.tprintf("mode=%v target_pid=%d bitrate=%d extra=%d excl=%d", mode, target_pid, bitrate, len(extra), len(excl)))
 			}
 			last_scan = now
+			prev_count := len(handles)
 
 			desired := make(map[u32]bool, 16, context.temp_allocator)
 			switch mode {
@@ -363,19 +407,28 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 				}
 				delete_key(&handles, pid)
 			}
-			include_tree := mode == .Include_Processes || mode == .Single_Process
+			// select_excluded_pids returns allowed PIDs to include, so all process-loopback modes use include_tree = true.
 			for pid, _ in desired {
 				if pid in handles { continue }
 				h: platform.Wasapi_Capture_Handle
+				err_s: string
 				ok: bool
 				if pid == 0 {
-					h, _, ok = platform.wasapi_cap_open_desktop()
+					h, err_s, ok = platform.wasapi_cap_open_desktop()
 				} else {
-					h, _, ok = platform.wasapi_cap_open_process(pid, include_tree)
+					h, err_s, ok = platform.wasapi_cap_open_process(pid, true)
 				}
 				if ok && h != nil {
 					handles[pid] = h
+				} else {
+					audio_log(ar, "audio_capture_open", fmt.tprintf("pid=%d mode=%v ok=false err=%s", pid, mode, err_s))
 				}
+			}
+			if len(handles) != prev_count {
+				audio_log(ar, "audio_capture_open", fmt.tprintf("mode=%v active_handles=%d desired=%d", mode, len(handles), len(desired)))
+			}
+			if (mode == .Exclude_Processes || mode == .Include_Processes) && len(handles) > 0 && (prev_count == 0 || !tl.initialized) {
+				media.capture_timeline_reset(&tl, qpc_now_100ns())
 			}
 		}
 
@@ -384,47 +437,59 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 			continue
 		}
 
-		max_frames_read := 0
-		mixed: [AUDIO_FRAME_FLOATS * 2]f32
+		use_timeline := mode == .Exclude_Processes || mode == .Include_Processes
 		dead := make([dynamic]u32, context.temp_allocator)
 
 		for pid, h in handles {
-			silent: i32
-			qpc: i64
-			n := int(platform.ps_wasapi_cap_read(h, &read_buf[0], AUDIO_FRAME_SAMPLES * 2, &silent, &qpc))
-			if n < 0 {
-				append(&dead, pid)
-				continue
-			}
-			if n > 0 && silent == 0 {
-				floats := n * 2
-				for i := 0; i < floats; i += 1 {
-					mixed[i] = clamp(mixed[i] + read_buf[i], -1.0, 1.0)
+			for pkt_i := 0; pkt_i < 16; pkt_i += 1 {
+				silent: i32
+				qpc: i64
+				n := int(platform.ps_wasapi_cap_read(h, &read_buf[0], 4800, &silent, &qpc))
+				if n < 0 {
+					append(&dead, pid)
+					break
+				}
+				if n == 0 { break }
+				if use_timeline {
+					media.capture_timeline_add(&tl, qpc, read_buf[:n * 2], n, silent != 0)
+				} else if silent == 0 {
+					append(&accum, ..read_buf[:n * 2])
+				} else {
+					start_len := len(accum)
+					resize(&accum, start_len + n * 2)
+					mem.zero(&accum[start_len], n * 2 * size_of(f32))
 				}
 			}
-			if n > max_frames_read { max_frames_read = n }
 		}
 		for pid in dead {
 			if h, ok := handles[pid]; ok && h != nil { platform.ps_wasapi_cap_close(h) }
 			delete_key(&handles, pid)
 		}
 
-		if max_frames_read > 0 {
-			append(&accum, ..mixed[:max_frames_read * 2])
-		}
-
 		if has_enc {
-			for len(accum) >= AUDIO_FRAME_FLOATS {
-				nb, ok := media.audio_encoder_encode(&enc, accum[:AUDIO_FRAME_FLOATS], opus_out[:])
-				if ok && nb > 0 {
-					net.session_send_audio_packet(ar.session, opus_out[:nb], cap_pts_us)
-					cap_pts_us += media.AUDIO_PACKET_US
+			if use_timeline {
+				clear(&emitted)
+				media.capture_timeline_emit(&tl, qpc_now_100ns(), &emitted)
+				for &blk in emitted {
+					nb, ok := media.audio_encoder_encode(&enc, blk[:], opus_out[:])
+					if ok && nb > 0 {
+						net.session_send_audio_packet(ar.session, opus_out[:nb], cap_pts_us)
+						cap_pts_us += media.AUDIO_PACKET_US
+					}
 				}
-				rem := len(accum) - AUDIO_FRAME_FLOATS
-				if rem > 0 {
-					mem.copy(&accum[0], &accum[AUDIO_FRAME_FLOATS], rem * size_of(f32))
+			} else {
+				for len(accum) >= AUDIO_FRAME_FLOATS {
+					nb, ok := media.audio_encoder_encode(&enc, accum[:AUDIO_FRAME_FLOATS], opus_out[:])
+					if ok && nb > 0 {
+						net.session_send_audio_packet(ar.session, opus_out[:nb], cap_pts_us)
+						cap_pts_us += media.AUDIO_PACKET_US
+					}
+					rem := len(accum) - AUDIO_FRAME_FLOATS
+					if rem > 0 {
+						mem.copy(&accum[0], &accum[AUDIO_FRAME_FLOATS], rem * size_of(f32))
+					}
+					resize(&accum, rem)
 				}
-				resize(&accum, rem)
 			}
 		} else {
 			clear(&accum)
@@ -816,6 +881,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	group_state: platform.Active_Group_State
 	cur_gen := u64(0)
 	was_sharing := false
+	logged_first_frame := false
+	logged_fs_fallback := false
 	last_group_scan: time.Tick
 	last_preview_tick: time.Tick
 	start_tick := time.tick_now()
@@ -900,6 +967,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			cur_gen = gen
 			last_preview_tick = {}
 			reset_media(vp, &cap, &enc, &was_sharing)
+			logged_first_frame = false
+			logged_fs_fallback = false
 			platform.active_group_destroy(&group_state, vp.allocator)
 			group_state.group_index = grp_idx
 			last_group_scan = {}
@@ -945,6 +1014,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			switch action {
 			case .Switch_Window:
 				reset_media(vp, &cap, &enc, &was_sharing)
+				logged_first_frame = false
+				logged_fs_fallback = false
 				new_cap, cerr, cok := platform.wgc_open_source(vp.host, target.source, scfg.show_cursor)
 				publisher_log(vp, "share_group_switch", fmt.tprintf("group=%s exe=%s pid=%d size=%dx%d ok=%v err=%s", grp_copy.name, target.exe, target.source.process_id, target.source.width, target.source.height, cok, cerr))
 				sync.mutex_lock(&vp.mu)
@@ -993,6 +1064,10 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		}
 
 		frame, has_frame, target_closed, ok := platform.wgc_poll_frame(&cap)
+		if !logged_fs_fallback && platform.wgc_is_fullscreen_fallback(&cap) {
+			logged_fs_fallback = true
+			publisher_log(vp, "capture_fullscreen_fallback", fmt.tprintf("group=%v", is_group))
+		}
 		if target_closed || !ok {
 			reset_media(vp, &cap, &enc, &was_sharing)
 			if !is_group {
@@ -1008,6 +1083,10 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		}
 
 		if has_frame && frame.texture != nil {
+			if !logged_first_frame {
+				logged_first_frame = true
+				publisher_log(vp, "capture_first_frame", fmt.tprintf("size=%dx%d group=%v", frame.width, frame.height, is_group))
+			}
 			// Update zero-copy local preview texture when enabled (or seed the first frame
 			// while hidden so clicking "Show preview" displays immediately on static sources).
 			sync.mutex_lock(&vp.mu)
@@ -1045,6 +1124,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				if eok {
 					enc = new_enc
 					codec_str := enc.format == .Hevc ? "hevc" : "h264"
+					publisher_log(vp, "video_encoder_open", fmt.tprintf("backend=%s codec=%s size=%dx%d gpu_input=%v ok=true", enc.backend, codec_str, enc.out_w, enc.out_h, enc.gpu_input))
 					net.session_set_sharing(vp.session, true, enc.out_w, enc.out_h, codec_str, scfg.bitrate_kbps)
 					was_sharing = true
 					sync.mutex_lock(&vp.mu)
@@ -1053,6 +1133,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 					vp.out_w = enc.out_w
 					vp.out_h = enc.out_h
 					sync.mutex_unlock(&vp.mu)
+				} else {
+					publisher_log(vp, "video_encoder_open", fmt.tprintf("size=%dx%d ok=false", frame.width, frame.height))
 				}
 			}
 
