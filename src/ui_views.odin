@@ -1310,7 +1310,7 @@ render_stream_tile :: proc(
 					draw_w := max(f32(prev.w) * scale, 16)
 					draw_h := max(f32(prev.h) * scale, 16)
 					_ = ui.image(ctx, fmt.tprintf("##tile_prev_%d_%v", tile_idx, small), prev.tex, draw_w, draw_h)
-					if !small && !item.watching {
+					if !item.watching {
 						if clay.UI()({
 							layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}},
 							floating = {
@@ -1319,13 +1319,25 @@ render_stream_tile :: proc(
 								zIndex     = 8,
 							},
 						}) {
-							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##watch_btn_%d", config.tr(lang, .Watch_Screen), tile_idx), .Primary, ui.ICON_PLAY)) {
+							if small {
+								wsig := ui.icon_button(ctx, fmt.tprintf("##watch_btn_%d_s", tile_idx), ui.ICON_PLAY, .Primary, max(math.round(28 * m.scale), 24))
+								if ui.hovering(wsig) { ui.tooltip(ctx, wsig.key, config.tr(lang, .Watch_Screen)) }
+								if ui.clicked(wsig) {
+									toggle_watch_peer(app_s, item.peer_id, true)
+								}
+							} else if ui.clicked(ui.button(ctx, fmt.tprintf("%s##watch_btn_%d", config.tr(lang, .Watch_Screen), tile_idx), .Primary, ui.ICON_PLAY)) {
 								toggle_watch_peer(app_s, item.peer_id, true)
 							}
 						}
 					}
-				} else if !item.watching && !small {
-					if ui.clicked(ui.button(ctx, fmt.tprintf("%s##watch_btn_%d", config.tr(lang, .Watch_Screen), tile_idx), .Primary, ui.ICON_PLAY)) {
+				} else if !item.watching {
+					if small {
+						wsig := ui.icon_button(ctx, fmt.tprintf("##watch_btn_%d_s", tile_idx), ui.ICON_PLAY, .Primary, max(math.round(28 * m.scale), 24))
+						if ui.hovering(wsig) { ui.tooltip(ctx, wsig.key, config.tr(lang, .Watch_Screen)) }
+						if ui.clicked(wsig) {
+							toggle_watch_peer(app_s, item.peer_id, true)
+						}
+					} else if ui.clicked(ui.button(ctx, fmt.tprintf("%s##watch_btn_%d", config.tr(lang, .Watch_Screen), tile_idx), .Primary, ui.ICON_PLAY)) {
 						toggle_watch_peer(app_s, item.peer_id, true)
 					}
 				} else {
