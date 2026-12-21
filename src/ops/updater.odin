@@ -16,7 +16,7 @@ import "core:time"
 import "../config"
 import net "../net"
 
-APP_VERSION             :: "0.14.2"
+APP_VERSION             :: "0.15.0"
 LATEST_MANIFEST_URL     :: "https://github.com/ruthraillu/P2PShare/releases/latest/download/latest.json"
 GITHUB_API_LATEST_URL   :: "https://api.github.com/repos/ruthraillu/P2PShare/releases/latest"
 RELEASES_BASE_URL       :: "https://github.com/ruthraillu/P2PShare/releases/download"
@@ -279,6 +279,15 @@ parse_github_release_fallback :: proc(body: []u8, allocator := context.allocator
 	ver := strings.trim_prefix(strings.trim_space(rel.tag_name), "v")
 	if _, vok := parse_stable_version(ver); !vok { return {}, false }
 
+	has_sig := false
+	for a in rel.assets {
+		if a.name == UPDATE_SIG_NAME && a.size == 64 {
+			has_sig = true
+			break
+		}
+	}
+	if !has_sig { return {}, false }
+
 	for a in rel.assets {
 		if a.name == UPDATE_ZIP_NAME {
 			trimmed := strings.trim_space(a.digest)
@@ -328,15 +337,20 @@ updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
 
 		resp, ok := net.http_request("GET", LATEST_MANIFEST_URL, hdrs, nil, 15_000, true, context.temp_allocator)
 		if ok && resp.status_code == 200 {
-			tmp: Update_Payload
-			if json.unmarshal(resp.body, &tmp, .JSON, context.temp_allocator) == nil {
-				if _, vok := parse_stable_version(tmp.version); vok && is_lowercase_hex_64(tmp.sha256) && tmp.size > 0 && tmp.size <= MAX_UPDATE_ZIP_BYTES {
-					payload = Update_Payload{
-						version = strings.clone(tmp.version, up.allocator),
-						size    = tmp.size,
-						sha256  = strings.clone(tmp.sha256, up.allocator),
+			if fb, fbok := parse_github_release_fallback(resp.body, up.allocator); fbok {
+				payload = fb
+				got_payload = true
+			} else {
+				tmp: Update_Payload
+				if json.unmarshal(resp.body, &tmp, .JSON, context.temp_allocator) == nil {
+					if _, vok := parse_stable_version(tmp.version); vok && is_lowercase_hex_64(tmp.sha256) && tmp.size > 0 && tmp.size <= MAX_UPDATE_ZIP_BYTES {
+						payload = Update_Payload{
+							version = strings.clone(tmp.version, up.allocator),
+							size    = tmp.size,
+							sha256  = strings.clone(tmp.sha256, up.allocator),
+						}
+						got_payload = true
 					}
-					got_payload = true
 				}
 			}
 		}
@@ -543,6 +557,10 @@ apply_staged_update_cli :: proc(wait_pid: u32, target_dir: string) -> bool {
 	}
 
 	if !copy_tree(files_dir, target_dir) { return false }
+	if marker, merr := filepath.join({base, "installed"}, context.temp_allocator); merr == nil {
+		empty: [0]u8
+		_ = os.write_entire_file(marker, empty[:])
+	}
 	new_exe, _ := filepath.join({target_dir, "P2PShare.exe"}, context.temp_allocator)
 	wcmd := win.utf8_to_wstring(fmt.tprintf(`"%s"`, new_exe), context.temp_allocator)
 	if wcmd != nil {
@@ -554,4 +572,85 @@ apply_staged_update_cli :: proc(wait_pid: u32, target_dir: string) -> bool {
 		}
 	}
 	return true
+}
+
+@(private)
+remove_dir_if_empty :: proc(dir: string) {
+	infos, err := os.read_all_directory_by_path(dir, context.temp_allocator)
+	if err != nil { return }
+	if len(infos) == 0 {
+		_ = os.remove(dir)
+	}
+}
+
+cleanup_legacy_rust_install :: proc(base_dir, data_dir: string, remove_old_themes: bool) {
+	if len(base_dir) > 0 {
+		if p, err := filepath.join({base_dir, "START-HERE.txt"}, context.temp_allocator); err == nil && os.exists(p) {
+			_ = os.remove(p)
+		}
+		if egui_lic, err := filepath.join({base_dir, "licenses", "egui-directx11"}, context.temp_allocator); err == nil && os.is_directory(egui_lic) {
+			_ = os.remove_all(egui_lic)
+		}
+		if lic_dir, err := filepath.join({base_dir, "licenses"}, context.temp_allocator); err == nil && os.is_directory(lic_dir) {
+			remove_dir_if_empty(lic_dir)
+		}
+	}
+
+	if len(data_dir) > 0 {
+		legacy_dirs := [?]string{"legacy", "logs", "firewall"}
+		for d in legacy_dirs {
+			if p, err := filepath.join({data_dir, d}, context.temp_allocator); err == nil && os.is_directory(p) {
+				_ = os.remove_all(p)
+			}
+		}
+
+		legacy_files := [?]string{
+			"firewall-preference.toml",
+			"hardware-capabilities.json",
+			"identity.room.json",
+			"identity.room.presence-clock",
+			"P2PShare-previous.log",
+			"validated-stream-profiles.json",
+			"window-state.toml",
+		}
+		for f in legacy_files {
+			if p, err := filepath.join({data_dir, f}, context.temp_allocator); err == nil && os.exists(p) && !os.is_directory(p) {
+				_ = os.remove(p)
+			}
+		}
+
+		if udir, err := filepath.join({data_dir, "updates"}, context.temp_allocator); err == nil && os.is_directory(udir) {
+			if infos, rerr := os.read_all_directory_by_path(udir, context.temp_allocator); rerr == nil {
+				for info in infos {
+					if info.type != .Directory || !strings.has_prefix(info.name, "stage-") { continue }
+					sdir, serr := filepath.join({udir, info.name}, context.temp_allocator)
+					if serr != nil { continue }
+					marker, merr := filepath.join({sdir, "installed"}, context.temp_allocator)
+					if merr == nil && os.exists(marker) {
+						_ = os.remove_all(sdir)
+					}
+				}
+			}
+		}
+	}
+
+	if remove_old_themes {
+		theme_roots := [?]string{base_dir, data_dir}
+		for root in theme_roots {
+			if len(root) == 0 { continue }
+			tdir, err := filepath.join({root, "themes"}, context.temp_allocator)
+			if err != nil || !os.is_directory(tdir) { continue }
+			if infos, rerr := os.read_all_directory_by_path(tdir, context.temp_allocator); rerr == nil {
+				for info in infos {
+					if info.type == .Directory { continue }
+					if strings.has_suffix(strings.to_lower(info.name, context.temp_allocator), ".toml") {
+						if tp, terr := filepath.join({tdir, info.name}, context.temp_allocator); terr == nil {
+							_ = os.remove(tp)
+						}
+					}
+				}
+			}
+			remove_dir_if_empty(tdir)
+		}
+	}
 }

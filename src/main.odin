@@ -819,6 +819,45 @@ run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
 	return app_s.rtc_ok && max_errors == 0 && glyphs > 0 && missing == 0
 }
 
+foreign import kernel32_rt "system:Kernel32.lib"
+
+@(default_calling_convention = "system")
+foreign kernel32_rt {
+	@(link_name = "SetDllDirectoryW")
+	ps_set_dll_directory_w :: proc(lpPathName: win.LPCWSTR) -> win.BOOL ---
+}
+
+configure_runtime_dll_dir :: proc() {
+	base, ok := config.exe_dir(context.temp_allocator)
+	if !ok { return }
+	codecs_dir, jerr := filepath.join({base, "codecs"}, context.temp_allocator)
+	if jerr != nil { return }
+	if os.is_directory(codecs_dir) {
+		if wdir := win.utf8_to_wstring(codecs_dir, context.temp_allocator); wdir != nil {
+			_ = ps_set_dll_directory_w(wdir)
+		}
+	}
+}
+
+resolve_asset_dir :: proc(base_dir: string, allocator := context.temp_allocator) -> string {
+	if len(base_dir) > 0 {
+		p1, _ := filepath.join({base_dir, "data", "assets", "Inter-Regular.ttf"}, context.temp_allocator)
+		if os.exists(p1) {
+			d1, _ := filepath.join({base_dir, "data", "assets"}, allocator)
+			return d1
+		}
+		p2, _ := filepath.join({base_dir, "assets", "Inter-Regular.ttf"}, context.temp_allocator)
+		if os.exists(p2) {
+			d2, _ := filepath.join({base_dir, "assets"}, allocator)
+			return d2
+		}
+	}
+	if os.exists("data/assets/Inter-Regular.ttf") {
+		return strings.clone("data/assets", allocator)
+	}
+	return strings.clone("assets", allocator)
+}
+
 run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	if !sdl3.Init({.VIDEO, .EVENTS}) {
 		fmt.eprintln("SDL3 Init failed:", sdl3.GetError())
@@ -852,8 +891,9 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		init_exe_dir = strings.clone(base)
 		init_data_dir = config.data_dir_for_base(base)
 		init_cfg_path = config.config_path_for_base(base)
-		cfg, cok := config.load_or_create_config(init_cfg_path)
+		cfg, migrated_legacy, cok := config.load_or_create_config_ex(init_cfg_path)
 		init_cfg = cok ? cfg : config.default_config()
+		ops.cleanup_legacy_rust_install(base, init_data_dir, migrated_legacy)
 		id_path := config.identity_path_for_base(base, context.temp_allocator)
 		id, iok := config.load_or_create_identity(id_path)
 		if iok {
@@ -913,7 +953,8 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	}
 	defer ui.backend_destroy(&backend)
 
-	ctx, ctx_ok := ui.init(&backend, ui.THEME_CUI_DARK, "assets", 2048)
+	asset_dir := resolve_asset_dir(base_ok ? base : "", context.temp_allocator)
+	ctx, ctx_ok := ui.init(&backend, ui.THEME_CUI_DARK, asset_dir, 2048)
 	if !ctx_ok {
 		fmt.eprintln("Failed to initialize CustomUI context")
 		return false
@@ -1335,6 +1376,7 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 
 main :: proc() {
 	_ = runtime.default_context()
+	configure_runtime_dll_dir()
 	smoke := false
 	preview_update := false
 	for arg, idx in os.args {

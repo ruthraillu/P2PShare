@@ -23,7 +23,10 @@ test_config_roundtrip_and_league_upgrade :: proc(t: ^testing.T) {
 	defer destroy_config(&round)
 	testing.expect(t, ok, "roundtrip parse should succeed")
 	testing.expect(t, !upgraded, "new doc already has audio_processes")
-	testing.expect_value(t, round.stream.bitrate_kbps, u32(8000))
+	testing.expect_value(t, round.config_version, CONFIG_VERSION_CURRENT)
+	testing.expect_value(t, round.stream.codec, Codec.Auto)
+	testing.expect_value(t, round.stream.bitrate_kbps, u32(6000))
+	testing.expect_value(t, round.stream.fps, u32(60))
 	testing.expect_value(t, round.audio.playback_buffer_ms, u32(30))
 	testing.expect_value(t, round.share_groups[0].audio_processes[0], "RiotClientServices.exe")
 
@@ -42,6 +45,7 @@ processes = ["League of Legends.exe", "LeagueClientUx.exe"]
 
 	// Explicit empty audio_processes = [] must be respected.
 	explicit_empty := `
+config_version = 2
 [[share_groups]]
 name = "League of Legends"
 processes = ["League of Legends.exe", "LeagueClientUx.exe"]
@@ -96,9 +100,12 @@ test_config_example_toml :: proc(t: ^testing.T) {
 	defer destroy_config(&cfg)
 	testing.expect(t, ok, "config.example.toml should parse cleanly")
 	testing.expect(t, !upgraded, "config without [[share_groups]] should not trigger share_groups upgrade")
+	testing.expect_value(t, cfg.config_version, CONFIG_VERSION_CURRENT)
+	testing.expect_value(t, cfg.stream.codec, Codec.Auto)
+	testing.expect_value(t, cfg.stream.bitrate_kbps, u32(6000))
 	testing.expect_value(t, cfg.stream.width, u32(1920))
 	testing.expect_value(t, cfg.stream.height, u32(1080))
-	testing.expect_value(t, cfg.stream.fps, u32(30))
+	testing.expect_value(t, cfg.stream.fps, u32(60))
 	testing.expect_value(t, cfg.audio.playback_buffer_ms, u32(30))
 	testing.expect_value(t, len(cfg.audio_exclusions.processes), 2)
 }
@@ -141,4 +148,54 @@ test_window_config_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.window.maximized, true)
 	testing.expect_value(t, parsed.window.rail_mode, Rail_Mode.Icon)
 	testing.expect_value(t, parsed.window.rail_width, i32(260))
+}
+
+@(test)
+test_legacy_rust_config_migration :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	rust_toml := `
+language = "en"
+username = "OldRustUser"
+avatar = "data/profile/avatar.jpg"
+signaling_url = "wss://example.com/signal"
+room_name = "My Room"
+profile_setup_complete = true
+
+[stream]
+codec = "avc"
+bitrate_kbps = 8000
+fps = 30
+width = 1920
+height = 1080
+
+[theme]
+background = "#15161C"
+sidebar = "#1C1E27"
+surface = "#252833"
+hover = "#323644"
+border = "#373C4C"
+text = "#F3F4FA"
+muted = "#AFB5C7"
+accent = "#959AFF"
+accent_text = "#15162C"
+success = "#65D9A7"
+danger = "#FF97A4"
+video = "#101117"
+`
+	cfg, upgraded, migrated, ok := parse_toml_ex(rust_toml)
+	defer destroy_config(&cfg)
+	testing.expect(t, ok, "legacy rust config should parse")
+	testing.expect(t, upgraded, "legacy rust config should report upgraded")
+	testing.expect(t, migrated, "legacy rust config should report migrated_legacy")
+	testing.expect_value(t, cfg.config_version, CONFIG_VERSION_CURRENT)
+	testing.expect_value(t, cfg.username, "OldRustUser")
+	testing.expect_value(t, cfg.room_name, "My Room")
+	testing.expect_value(t, cfg.signaling_url, "wss://example.com/signal")
+	testing.expect_value(t, cfg.avatar, "data/profile/avatar.jpg")
+	testing.expect_value(t, cfg.theme.background, "#0D0D0F")
+	testing.expect_value(t, cfg.theme.accent, "#8A8A8A")
+	testing.expect_value(t, cfg.theme.corner_style, "square")
+	testing.expect_value(t, cfg.theme.semantic_outline, true)
+	testing.expect_value(t, cfg.theme.active_theme, "")
 }

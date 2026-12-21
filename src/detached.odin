@@ -84,7 +84,8 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 	}
 	seed := current_theme_seed(app_s)
 	cok: bool
-	dw.ctx, cok = ui.init(&dw.backend, seed, "assets", 512)
+	asset_dir := resolve_asset_dir(app_s.exe_dir_path, context.temp_allocator)
+	dw.ctx, cok = ui.init(&dw.backend, seed, asset_dir, 512)
 	if !cok {
 		ui.backend_destroy(&dw.backend)
 		sc->Release()

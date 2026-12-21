@@ -5,7 +5,10 @@
 vendor/src/
 vendor/build/
 vendor/lib/
-vendor/include/
+vendor/include/opus/
+vendor/include/lz4/
+vendor/include/miniz/
+vendor/include/rtc/
 codecs/*.dll
 SDL3.dll
 datachannel.dll
@@ -14,3 +17,5 @@ config.toml
 window-state.toml
 dist/
 *.lnk
+AGENTS.md
+NVIDIA Corporation/

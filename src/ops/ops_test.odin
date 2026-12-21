@@ -126,3 +126,120 @@ test_updater_semver_ed25519_and_zip_slip :: proc(t: ^testing.T) {
 	testing.expect(t, !is_safe_archive_rel_path("/abs.exe"), "absolute path must fail")
 	testing.expect(t, !is_safe_archive_rel_path("C:drive.exe"), "drive-relative path must fail")
 }
+
+@(test)
+test_github_release_manifest_parsing :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	valid_json := strings.concatenate({
+		`{"tag_name":"v0.15.0","draft":false,"prerelease":false,"body":"notes","assets":[`,
+		`{"name":"P2PShare-Windows-x64.zip","size":123456,"state":"uploaded","digest":"sha256:`, digest, `"},`,
+		`{"name":"P2PShare-Windows-x64.zip.sig","size":64,"state":"uploaded"}]}`,
+	}, context.temp_allocator)
+
+	p, ok := parse_github_release_fallback(transmute([]u8)valid_json, context.temp_allocator)
+	testing.expect(t, ok, "valid github-release manifest should parse")
+	testing.expect_value(t, p.version, "0.15.0")
+	testing.expect_value(t, p.size, u64(123456))
+	testing.expect_value(t, p.sha256, digest)
+
+	missing_sig := strings.concatenate({
+		`{"tag_name":"v0.15.0","draft":false,"prerelease":false,"assets":[`,
+		`{"name":"P2PShare-Windows-x64.zip","size":123456,"digest":"sha256:`, digest, `"}]}`,
+	}, context.temp_allocator)
+	_, ok_nosig := parse_github_release_fallback(transmute([]u8)missing_sig, context.temp_allocator)
+	testing.expect(t, !ok_nosig, "manifest without 64-byte sig must be rejected")
+
+	bad_sig_sz := strings.concatenate({
+		`{"tag_name":"v0.15.0","draft":false,"prerelease":false,"assets":[`,
+		`{"name":"P2PShare-Windows-x64.zip","size":123456,"digest":"sha256:`, digest, `"},`,
+		`{"name":"P2PShare-Windows-x64.zip.sig","size":32}]}`,
+	}, context.temp_allocator)
+	_, ok_badsig := parse_github_release_fallback(transmute([]u8)bad_sig_sz, context.temp_allocator)
+	testing.expect(t, !ok_badsig, "manifest with wrong sig size must be rejected")
+}
+
+@(test)
+test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tmp_base, _ := os.temp_dir(context.temp_allocator)
+	root, _ := filepath.join({tmp_base, "p2pshare_legacy_cleanup_test"}, context.temp_allocator)
+	data_dir, _ := filepath.join({root, "data"}, context.temp_allocator)
+	_ = os.remove_all(root)
+	defer _ = os.remove_all(root)
+
+	make_file :: proc(parts: []string) {
+		p, _ := filepath.join(parts, context.temp_allocator)
+		_ = os.make_directory_all(filepath.dir(p))
+		data := "x"
+		_ = os.write_entire_file(p, transmute([]u8)data)
+	}
+
+	// Deprecated items that must be removed.
+	make_file({root, "START-HERE.txt"})
+	make_file({root, "licenses", "egui-directx11", "LICENSE-MIT"})
+	make_file({data_dir, "legacy", "old.bin"})
+	make_file({data_dir, "logs", "app.log"})
+	make_file({data_dir, "firewall", "state.json"})
+	make_file({data_dir, "firewall-preference.toml"})
+	make_file({data_dir, "hardware-capabilities.json"})
+	make_file({data_dir, "identity.room.json"})
+	make_file({data_dir, "identity.room.presence-clock"})
+	make_file({data_dir, "P2PShare-previous.log"})
+	make_file({data_dir, "validated-stream-profiles.json"})
+	make_file({data_dir, "window-state.toml"})
+	make_file({data_dir, "updates", "stage-42-999", "installed"})
+	make_file({root, "themes", "OldTheme.toml"})
+
+	// Preserved items that must survive.
+	make_file({root, "config.toml"})
+	make_file({data_dir, "identity.key"})
+	make_file({data_dir, "identity.cloudflare-room.json"})
+	make_file({data_dir, "profile", "avatar.jpg"})
+	make_file({data_dir, "diagnostics", "run.jsonl"})
+	make_file({data_dir, "updates", "managed.json"})
+	make_file({data_dir, "assets", "Inter-Regular.ttf"})
+	make_file({root, "codecs", "avcodec-63.dll"})
+
+	cleanup_legacy_rust_install(root, data_dir, true)
+
+	check_gone := [?][]string{
+		{root, "START-HERE.txt"},
+		{root, "licenses", "egui-directx11"},
+		{root, "licenses"},
+		{data_dir, "legacy"},
+		{data_dir, "logs"},
+		{data_dir, "firewall"},
+		{data_dir, "firewall-preference.toml"},
+		{data_dir, "hardware-capabilities.json"},
+		{data_dir, "identity.room.json"},
+		{data_dir, "identity.room.presence-clock"},
+		{data_dir, "P2PShare-previous.log"},
+		{data_dir, "validated-stream-profiles.json"},
+		{data_dir, "window-state.toml"},
+		{data_dir, "updates", "stage-42-999"},
+		{root, "themes", "OldTheme.toml"},
+		{root, "themes"},
+	}
+	for parts in check_gone {
+		p, _ := filepath.join(parts, context.temp_allocator)
+		testing.expect(t, !os.exists(p), p)
+	}
+
+	check_kept := [?][]string{
+		{root, "config.toml"},
+		{data_dir, "identity.key"},
+		{data_dir, "identity.cloudflare-room.json"},
+		{data_dir, "profile", "avatar.jpg"},
+		{data_dir, "diagnostics", "run.jsonl"},
+		{data_dir, "updates", "managed.json"},
+		{data_dir, "assets", "Inter-Regular.ttf"},
+		{root, "codecs", "avcodec-63.dll"},
+	}
+	for parts in check_kept {
+		p, _ := filepath.join(parts, context.temp_allocator)
+		testing.expect(t, os.exists(p), p)
+	}
+}

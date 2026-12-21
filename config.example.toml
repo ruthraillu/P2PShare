@@ -1,4 +1,5 @@
 # P2PShare defaults. Restart the app after manually editing config.toml.
+config_version = 2
 # Optional UI language. Unset until the first-run language choice.
 # language = "en"  # en or pt-BR
 
@@ -27,7 +28,7 @@ volume_step_percent = 2
 
 [stream]
 # Windows video codec. avc, hevc or auto.
-codec = "avc"
+codec = "auto"
 # Encoder backend. auto, nvenc, amf, qsv or software.
 encoder = "auto"
 # Windows software codec threads per stream (1..8 or "auto").
@@ -35,9 +36,9 @@ software_encode_threads = 2
 # Windows software decoder and hardware decoder fallback threads (1..8 or "auto").
 software_decode_threads = "auto"
 # Video bitrate in kilobits per second (100..50000).
-bitrate_kbps = 8000
+bitrate_kbps = 6000
 # Target frame rate (1..120).
-fps = 30
+fps = 60
 # Maximum even output dimensions. Capture aspect ratio is preserved.
 width = 1920
 height = 1080
@@ -70,29 +71,31 @@ processes = ["discord.exe", "serein.exe"]
 # Workspace background.
 background = "#0D0D0F"
 # Room and member sidebar.
-sidebar = "#111114"
+sidebar = "#17171A"
 # Cards and input surfaces.
-surface = "#18181B"
+surface = "#1F1F21"
 # Hovered controls.
-hover = "#232329"
+hover = "#262628"
 # Dividers and outlines.
-border = "#27272A"
+border = "#2E2E31"
 # Primary text.
-text = "#F4F4F5"
+text = "#B1B1B3"
 # Secondary text.
-muted = "#A1A1AA"
+muted = "#9C9C9E"
 # Primary actions and selections.
-accent = "#F4F4F5"
+accent = "#8A8A8A"
 # Text on accent.
-accent_text = "#09090B"
+accent_text = "#0D0D0F"
 # Connected indicators.
-success = "#34D399"
+success = "#64D372"
 # Stop and error indicators.
-danger = "#F43F5E"
+danger = "#ED4952"
 # Video letterbox background.
-video = "#09090B"
+video = "#0D0D0F"
 # Window and control corner roundness (round, slightly_round, square).
-corner_style = "round"
+corner_style = "square"
+compact = true
+semantic_outline = true
 
 # [window]
 # Saved automatically when P2PShare closes.

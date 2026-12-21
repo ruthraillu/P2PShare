@@ -2,10 +2,14 @@ name: Build Windows (Odin + C)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
-    branches: [ main, master ]
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   windows-x64:
@@ -14,21 +18,13 @@ jobs:
       run:
         shell: cmd
     env:
-      CUSTOMUI_REF: main
       ODIN_VERSION: dev-2026-12-nightly
 
     steps:
-      - name: Checkout P2PShareOdin
+      - name: Checkout P2PShare
         uses: actions/checkout@v4
         with:
-          path: P2PShareOdin
-
-      - name: Checkout CustomUI
-        uses: actions/checkout@v4
-        with:
-          repository: ruthraillu/CustomUI
-          ref: ${{ env.CUSTOMUI_REF }}
-          path: CustomUI
+          persist-credentials: false
 
       - name: Cache Odin compiler
         id: cache-odin
@@ -58,14 +54,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            P2PShareOdin/vendor/lib
-            P2PShareOdin/vendor/include
-            P2PShareOdin/datachannel.dll
-          key: windows-vendor-${{ hashFiles('P2PShareOdin/vendor/vendor-versions.json', 'P2PShareOdin/vendor/build_vendor.bat', 'P2PShareOdin/vendor/shims/**') }}
+            vendor/lib
+            vendor/include/opus
+            vendor/include/lz4
+            vendor/include/miniz
+            vendor/include/rtc
+            datachannel.dll
+          key: windows-vendor-${{ hashFiles('vendor/vendor-versions.json', 'vendor/build_vendor.bat', 'vendor/shims/**') }}
 
       - name: Fetch vendor sources & libdatachannel
         if: steps.cache-vendor.outputs.cache-hit != 'true'
-        working-directory: P2PShareOdin
         shell: pwsh
         run: |
           $v = Get-Content vendor/vendor-versions.json -Raw | ConvertFrom-Json
@@ -98,23 +96,20 @@ jobs:
 
       - name: Build vendor libs on cache miss
         if: steps.cache-vendor.outputs.cache-hit != 'true'
-        working-directory: P2PShareOdin
         run: call vendor\build_vendor.bat
 
       - name: Stage SDL3 runtime DLL
-        working-directory: P2PShareOdin
         shell: pwsh
         run: |
-          $sdl = Join-Path $PWD "..\odin-bin\vendor\sdl3\SDL3.dll"
+          $sdl = Join-Path $PWD "odin-bin\vendor\sdl3\SDL3.dll"
           if (-not (Test-Path "SDL3.dll") -and (Test-Path $sdl)) {
             Copy-Item $sdl SDL3.dll -Force
           }
 
       - name: Run Odin unit test suites
-        working-directory: P2PShareOdin
         shell: pwsh
         run: |
-          $cui = (Resolve-Path ..\CustomUI).Path -replace '\\','/'
+          $cui = (Resolve-Path vendor/customui).Path -replace '\\','/'
           odin test src/config -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           odin test src/net -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           odin test src/media -collection:customui=$cui -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -122,24 +117,94 @@ jobs:
           odin test src/ops -linker:lld; if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Build Release & Run Smoke Test
-        working-directory: P2PShareOdin
         shell: pwsh
         run: |
-          $env:CUSTOMUI_DIR = (Resolve-Path ..\CustomUI).Path -replace '\\','/'
+          $env:CUSTOMUI_DIR = (Resolve-Path vendor/customui).Path -replace '\\','/'
           .\build.bat
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\P2PShare.exe --smoke-test | Out-Host
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Package release archive
-        working-directory: P2PShareOdin
-        shell: pwsh
-        env:
-          P2PSHARE_UPDATE_SIGNING_KEY_HEX: ${{ secrets.P2PSHARE_UPDATE_SIGNING_KEY_HEX }}
-        run: python tools/package-windows-release.py --out-dir dist
-
-      - name: Upload release artifacts
+      - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
         with:
-          name: P2PShare-Windows-x64
-          path: P2PShareOdin/dist/*
+          name: windows-x64
+          path: |
+            P2PShare.exe
+            SDL3.dll
+            datachannel.dll
+          if-no-files-found: error
+
+  publish-release:
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-x64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: release-out
+
+      - name: Assemble portable Windows ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          seed_tag="$(python3 -c 'import json; print(json.load(open("codecs/codec-seed.json"))["tag"])')"
+          gh release download "$seed_tag" --pattern P2PShare-Windows-x64.zip --dir release-out/codec-seed
+          python3 tools/package-windows-release.py \
+            --exe release-out/P2PShare.exe \
+            --sdl-dll release-out/SDL3.dll \
+            --datachannel-dll release-out/datachannel.dll \
+            --seed-zip release-out/codec-seed/P2PShare-Windows-x64.zip \
+            --out-dir release-out/pkg
+
+      - name: Sign and publish Windows release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          P2PSHARE_WINDOWS_SIGNING_KEY: ${{ secrets.P2PSHARE_WINDOWS_SIGNING_KEY }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import re; print(re.search(r"APP_VERSION\s*::\s*\"([^\"]+)\"", open("src/ops/updater.odin").read()).group(1))')"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$TAG" == "v$version" ]] || {
+            echo "Release tag '$TAG' must match APP_VERSION 'v$version'." >&2
+            exit 1
+          }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Check its assets before retrying." >&2
+            exit 1
+          fi
+          [[ -n "$P2PSHARE_WINDOWS_SIGNING_KEY" ]] || {
+            echo "Missing Windows release signing secret." >&2
+            exit 1
+          }
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/p2pshare-key.XXXXXX")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$P2PSHARE_WINDOWS_SIGNING_KEY" | base64 --decode > "$key"
+          unset P2PSHARE_WINDOWS_SIGNING_KEY
+
+          zip=release-out/pkg/P2PShare-Windows-x64.zip
+          manifest=release-out/pkg/latest.json
+          read -r zip_hash _ < <(sha256sum "$zip")
+          zip_size="$(stat -c '%s' "$zip")"
+          printf '%s\n%s\n%s\n%s\n' 'P2PShare Windows x64 ZIP update v2' "$version" "$zip_hash" "$zip_size" > release-out/signing-message
+          openssl pkeyutl -sign -rawin -inkey "$key" -in release-out/signing-message -out "$zip.sig"
+          [[ "$(stat -c '%s' "$zip.sig")" == "64" ]]
+
+          gh release create "$TAG" "$zip" "$zip.sig" "$manifest" --verify-tag --title "P2PShare $TAG" --generate-notes --latest
+          body="$(gh release view "$TAG" --json body --jq .body || true)"
+          if [[ -n "$body" ]]; then
+            jq --arg body "$body" '.body = $body' "$manifest" > "$manifest.tmp"
+            mv "$manifest.tmp" "$manifest"
+            gh release upload "$TAG" "$manifest" --clobber
+          fi

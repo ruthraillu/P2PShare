@@ -3,7 +3,13 @@ setlocal
 
 cd /d "%~dp0"
 
-if "%CUSTOMUI_DIR%"=="" set "CUSTOMUI_DIR=F:/Software/AI-Projects/UI/CustomUI"
+if "%CUSTOMUI_DIR%"=="" (
+    if exist "F:\Software\AI-Projects\UI\CustomUI\ui\ui_core.odin" (
+        set "CUSTOMUI_DIR=F:/Software/AI-Projects/UI/CustomUI"
+    ) else (
+        set "CUSTOMUI_DIR=vendor/customui"
+    )
+)
 
 set "BUILD_FLAGS=-o:speed -linker:lld -subsystem:windows"
 if /I "%~1"=="debug" (
@@ -24,7 +30,7 @@ if exist assets\app.rc (
 )
 
 echo [Build] odin build src -collection:customui=%CUSTOMUI_DIR% %BUILD_FLAGS% %RES_FLAG% -out:P2PShare.exe
-odin build src -collection:customui=%CUSTOMUI_DIR% %BUILD_FLAGS% %RES_FLAG% -out:P2PShare.exe
+odin build src -collection:customui=%CUSTOMUI_DIR% %BUILD_FLAGS% -extra-linker-flags:"/DELAYLOAD:SDL3.dll /DELAYLOAD:datachannel.dll delayimp.lib" %RES_FLAG% -out:P2PShare.exe
 if %errorlevel% neq 0 (
     echo [Build] FAILED
     exit /b 1

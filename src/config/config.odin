@@ -124,7 +124,10 @@ rail_mode_to_str :: proc(m: Rail_Mode) -> string {
 	return "hidden"
 }
 
+CONFIG_VERSION_CURRENT :: u32(2)
+
 App_Config :: struct {
+	config_version:           u32,
 	language:                 Language,
 	logging_enabled:          bool,
 	allow_remote_diagnostics: bool,
@@ -198,6 +201,7 @@ default_config :: proc(allocator := context.allocator) -> App_Config {
 	append(&ex.processes, strings.clone("serein.exe", allocator))
 
 	return App_Config{
+		config_version           = CONFIG_VERSION_CURRENT,
 		language                 = .Unset,
 		logging_enabled          = true,
 		allow_remote_diagnostics = true,
@@ -211,12 +215,12 @@ default_config :: proc(allocator := context.allocator) -> App_Config {
 		room_name                = strings.clone("", allocator),
 		theme                    = default_theme(allocator),
 		stream = {
-			codec                   = .Avc,
+			codec                   = .Auto,
 			encoder                 = .Auto,
 			software_encode_threads = 2,
 			software_decode_threads = 0,
-			bitrate_kbps            = 8000,
-			fps                     = 30,
+			bitrate_kbps            = 6000,
+			fps                     = 60,
 			width                   = 1920,
 			height                  = 1080,
 			show_cursor             = true,
@@ -505,10 +509,17 @@ parse_thread_count :: proc(raw: string) -> (int, bool) {
 }
 
 parse_toml :: proc(text: string, allocator := context.allocator) -> (cfg: App_Config, upgraded: bool, ok: bool) {
+	cfg, upgraded, _, ok = parse_toml_ex(text, allocator)
+	return cfg, upgraded, ok
+}
+
+@(private)
+parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App_Config, upgraded: bool, migrated_legacy: bool, ok: bool) {
 	cfg = default_config(allocator)
+	cfg.config_version = 0
 	if len(text) > 32768 {
 		destroy_config(&cfg, allocator)
-		return {}, false, false
+		return {}, false, false, false
 	}
 
 	body := text
@@ -598,6 +609,8 @@ parse_toml :: proc(text: string, allocator := context.allocator) -> (cfg: App_Co
 		switch section {
 		case .Root:
 			switch key {
+			case "config_version":
+				if n, nok := strconv.parse_u64(val_str); nok { cfg.config_version = u32(n) }
 			case "language":
 				if v, vok := parse_toml_string(val_str, context.temp_allocator); vok {
 					if v == "pt-BR" { cfg.language = .Pt_Br } else if v == "en" { cfg.language = .English }
@@ -777,7 +790,15 @@ parse_toml :: proc(text: string, allocator := context.allocator) -> (cfg: App_Co
 		}
 	}
 
-	return cfg, upgraded, true
+	if cfg.config_version < CONFIG_VERSION_CURRENT {
+		destroy_theme(&cfg.theme, allocator)
+		cfg.theme = default_theme(allocator)
+		cfg.config_version = CONFIG_VERSION_CURRENT
+		upgraded = true
+		migrated_legacy = true
+	}
+
+	return cfg, upgraded, migrated_legacy, true
 }
 
 @(private)
@@ -808,6 +829,8 @@ write_toml_array :: proc(b: ^strings.Builder, items: []string) {
 
 serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string {
 	b := strings.builder_make(0, 2048, allocator)
+	ver := c.config_version == 0 ? CONFIG_VERSION_CURRENT : c.config_version
+	fmt.sbprintf(&b, "config_version = %d\n", ver)
 	if c.language == .Pt_Br {
 		strings.write_string(&b, "language = \"pt-BR\"\n")
 	} else if c.language == .English {
@@ -916,17 +939,22 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 }
 
 load_or_create_config :: proc(path: string, allocator := context.allocator) -> (cfg: App_Config, ok: bool) {
+	cfg, _, ok = load_or_create_config_ex(path, allocator)
+	return cfg, ok
+}
+
+load_or_create_config_ex :: proc(path: string, allocator := context.allocator) -> (cfg: App_Config, migrated_legacy: bool, ok: bool) {
 	bytes, err := os.read_entire_file(path, context.temp_allocator)
 	if err == nil {
-		parsed, upgraded, pok := parse_toml(string(bytes), allocator)
+		parsed, upgraded, migrated, pok := parse_toml_ex(string(bytes), allocator)
 		if !pok {
-			return {}, false
+			return {}, false, false
 		}
 		if upgraded {
 			doc := serialize_toml(&parsed, context.temp_allocator)
 			_ = os.write_entire_file(path, transmute([]u8)doc)
 		}
-		return parsed, true
+		return parsed, migrated, true
 	}
 
 	cfg = default_config(allocator)
@@ -936,5 +964,5 @@ load_or_create_config :: proc(path: string, allocator := context.allocator) -> (
 		_ = os.make_directory_all(parent)
 	}
 	_ = os.write_entire_file(path, transmute([]u8)doc)
-	return cfg, true
+	return cfg, false, true
 }
