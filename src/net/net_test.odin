@@ -1185,3 +1185,51 @@ test_session_all_viewers_support_hevc :: proc(t: ^testing.T) {
 	peer_ptr.tx_h265_pt = 102
 	testing.expect(t, session_all_viewers_support_hevc(&s), "HEVC allowed when all resolved viewers negotiate H265")
 }
+
+@(test)
+test_reconcile_roster_clears_stale_watching :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	s: Session
+	s.allocator = context.allocator
+	s.generation = 1
+	s.local_id = strings.clone("self", context.allocator)
+	s.members = make([dynamic]Remote_Member_Wire, context.allocator)
+	s.peers = make(map[string]Peer_Conn, 4, context.allocator)
+	s.watching = make(map[string]bool, 4, context.allocator)
+	s.viewers = make(map[string]bool, 4, context.allocator)
+	defer {
+		delete(s.local_id, context.allocator)
+		for m in s.members {
+			delete(m.id, context.allocator)
+			delete(m.session, context.allocator)
+			delete(m.name, context.allocator)
+			delete(m.codec, context.allocator)
+		}
+		delete(s.members)
+		for k, &p in s.peers {
+			destroy_peer_conn_fields(&p, context.allocator)
+			delete(k, context.allocator)
+		}
+		delete(s.peers)
+		for k in s.watching { delete(k, context.allocator) }
+		delete(s.watching)
+		for k in s.viewers { delete(k, context.allocator) }
+		delete(s.viewers)
+	}
+
+	p := Peer_Conn{
+		peer_id        = strings.clone("peer1", context.allocator),
+		remote_session = strings.clone("sess1", context.allocator),
+		connected      = true,
+	}
+	video_rtp_receiver_init(&p.rtp_rx, 1, context.allocator)
+	s.peers[strings.clone("peer1", context.allocator)] = p
+	s.watching[strings.clone("peer1", context.allocator)] = true
+
+	// Stopping share in roster must clear stale watching state so next share starts clean.
+	reconcile_roster(&s, 1, []Remote_Member_Wire{
+		{id = "peer1", session = "sess1", name = "Peer 1", sharing = false},
+	})
+	testing.expect(t, !("peer1" in s.watching), "stopping share clears peer from s.watching")
+}

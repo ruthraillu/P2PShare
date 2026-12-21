@@ -1304,7 +1304,7 @@ render_stream_tile :: proc(
 					draw_w := max(f32(prev.w) * scale, 16)
 					draw_h := max(f32(prev.h) * scale, 16)
 					_ = ui.image(ctx, fmt.tprintf("##tile_prev_%d_%v", tile_idx, small), prev.tex, draw_w, draw_h)
-					if !small {
+					if !small && !item.watching {
 						if clay.UI()({
 							layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}},
 							floating = {

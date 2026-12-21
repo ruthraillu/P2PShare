@@ -996,6 +996,11 @@ on_pc_state :: proc "c" (pc: c.int, state: Rtc_State, ptr: rawptr) {
 @(private)
 remove_peer_cached_state_locked :: proc(s: ^Session, peer_id: string) {
 	alloc := s.allocator
+	if peer_id in s.watching {
+		k, _ := delete_key(&s.watching, peer_id)
+		delete(k, alloc)
+	}
+	clear_peer_video_queue_locked(s, peer_id)
 	if peer_id in s.stream_info {
 		k, info := delete_key(&s.stream_info, peer_id)
 		delete(k, alloc)
@@ -2459,6 +2464,15 @@ reconcile_roster :: proc(s: ^Session, gen: u64, members: []Remote_Member_Wire) {
 				delete(p.remote_session, alloc)
 				p.remote_session = strings.clone(m.session, alloc)
 				keep = true
+			}
+			if keep && !m.sharing {
+				if peer_id in s.watching {
+					kw, _ := delete_key(&s.watching, peer_id)
+					delete(kw, alloc)
+				}
+				clear_peer_video_queue_locked(s, peer_id)
+				video_rtp_receiver_reset(&p.rtp_rx)
+				p.waiting_for_keyframe = true
 			}
 		} else if p.connected {
 			if p.absent_since._nsec == 0 {
