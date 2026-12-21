@@ -155,6 +155,8 @@ App_State :: struct {
 	users_popover_open:   bool,
 	users_anchor_key:     ui.Key,
 	peer_audio:          map[string]Peer_Audio_Pref,
+	peer_volumes_path:   string,
+	peer_volumes_dirty:  bool,
 	peer_avatars:        map[string]Peer_Texture,
 	peer_previews:       map[string]Peer_Texture,
 
@@ -637,6 +639,10 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 	}
 	defer if app_s.cfg.theme.compact { ui.pop_metrics(ctx) }
 
+	if app_s.peer_volumes_dirty && !ctx.input.mouse_down[0] {
+		save_peer_volumes_now(app_s)
+	}
+
 	if app_s.fullscreen {
 		app_s.top_drag_rect = {}
 		app_s.win_btns_rect = {}
@@ -980,6 +986,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		delete(app_s.viewers_popover_peer)
 		for k, _ in app_s.peer_audio { delete(k) }
 		delete(app_s.peer_audio)
+		delete(app_s.peer_volumes_path)
 		destroy_saved_themes(&app_s)
 		delete(app_s.saved_themes)
 		destroy_peer_texture_map(app_s.backend, &app_s.peer_avatars)
@@ -1039,6 +1046,15 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	app_s.profile_history_path = config.profile_history_path_for_data(app_s.data_dir)
 	app_s.profile_history = config.profile_history_load(app_s.profile_history_path)
 	config.load_all_nicknames(app_s.data_dir, &app_s.peer_nicknames)
+	app_s.peer_volumes_path = config.peer_volumes_path_for_data(app_s.data_dir)
+	{
+		saved_vols := make(map[string]config.Saved_Peer_Volume, 16, context.temp_allocator)
+		config.load_peer_volumes(app_s.peer_volumes_path, &saved_vols, context.temp_allocator)
+		for pid, sv in saved_vols {
+			app_s.peer_audio[strings.clone(pid)] = Peer_Audio_Pref{volume = sv.volume, muted = sv.muted}
+			app.audio_runtime_set_peer_gain(&app_s.audio_rt, pid, sv.volume, sv.muted)
+		}
+	}
 	if len(strings.trim_space(app_s.cfg.username)) > 0 {
 		if config.profile_history_observe(&app_s.profile_history, app_s.identity.peer_id, app_s.cfg.username) {
 			_ = config.profile_history_save(&app_s.profile_history, app_s.profile_history_path)
@@ -1254,6 +1270,9 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 		} else {
 			app_s.idle_frames += 1
 		}
+	}
+	if app_s.peer_volumes_dirty {
+		save_peer_volumes_now(&app_s)
 	}
 	if !smoke {
 		// Hide windows immediately on close so teardown never looks frozen on screen.

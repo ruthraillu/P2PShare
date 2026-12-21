@@ -5,6 +5,33 @@ import "core:strings"
 import "core:testing"
 
 @(test)
+test_peer_volumes_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	dir, err := os.make_directory_temp("", "p2pshare_vol_test", context.temp_allocator)
+	testing.expect(t, err == nil, "temp dir")
+	defer os.remove_all(dir)
+
+	path := peer_volumes_path_for_data(dir, context.temp_allocator)
+	src := make(map[string]Saved_Peer_Volume, 4, context.temp_allocator)
+	src["peer_a"] = Saved_Peer_Volume{volume = 46.0, muted = false}
+	src["peer_b"] = Saved_Peer_Volume{volume = 135.0, muted = true}
+	testing.expect(t, save_peer_volumes(path, src), "save volumes")
+
+	dst := make(map[string]Saved_Peer_Volume, 4)
+	defer {
+		for k in dst { delete(k) }
+		delete(dst)
+	}
+	load_peer_volumes(path, &dst)
+	testing.expect_value(t, len(dst), 2)
+	testing.expect_value(t, dst["peer_a"].volume, f32(46.0))
+	testing.expect_value(t, dst["peer_a"].muted, false)
+	testing.expect_value(t, dst["peer_b"].volume, f32(135.0))
+	testing.expect_value(t, dst["peer_b"].muted, true)
+}
+
+@(test)
 test_nickname_validation_and_persistence :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 

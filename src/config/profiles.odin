@@ -21,6 +21,49 @@ Profile_History :: struct {
 	dirty: bool,
 }
 
+Saved_Peer_Volume :: struct {
+	volume: f32  `json:"volume"`,
+	muted:  bool `json:"muted"`,
+}
+
+peer_volumes_path_for_data :: proc(data_dir: string, allocator := context.allocator) -> string {
+	dir, _ := filepath.join({data_dir, "profile"}, context.temp_allocator)
+	p, _ := filepath.join({dir, "volumes.json"}, allocator)
+	return p
+}
+
+load_peer_volumes :: proc(path: string, out: ^map[string]Saved_Peer_Volume, allocator := context.allocator) {
+	if len(path) == 0 || out == nil { return }
+	raw, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil || len(raw) == 0 { return }
+	parsed: map[string]Saved_Peer_Volume
+	if json.unmarshal(raw, &parsed, allocator = context.temp_allocator) != nil { return }
+	for k, v in parsed {
+		if len(k) == 0 { continue }
+		clamped := Saved_Peer_Volume{
+			volume = clamp(v.volume, 0.0, 200.0),
+			muted  = v.muted,
+		}
+		if existing, ok := out[k]; ok {
+			_ = existing
+			out[k] = clamped
+		} else {
+			out[strings.clone(k, allocator)] = clamped
+		}
+	}
+}
+
+save_peer_volumes :: proc(path: string, vols: map[string]Saved_Peer_Volume) -> bool {
+	if len(path) == 0 { return false }
+	parent := filepath.dir(path)
+	if len(parent) > 0 && parent != "." {
+		_ = os.make_directory_all(parent)
+	}
+	encoded, err := json.marshal(vols, allocator = context.temp_allocator)
+	if err != nil { return false }
+	return os.write_entire_file(path, encoded) == nil
+}
+
 is_valid_peer_id :: proc(id: string) -> bool {
 	if len(id) != 64 { return false }
 	for i := 0; i < len(id); i += 1 {

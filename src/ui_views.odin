@@ -320,6 +320,19 @@ open_settings_dialog :: proc(app_s: ^App_State) {
 	app_s.active_dialog = .Settings
 }
 
+save_peer_volumes_now :: proc(app_s: ^App_State) {
+	if app_s.smoke_test || len(app_s.peer_volumes_path) == 0 {
+		app_s.peer_volumes_dirty = false
+		return
+	}
+	tmp := make(map[string]config.Saved_Peer_Volume, len(app_s.peer_audio), context.temp_allocator)
+	for k, v in app_s.peer_audio {
+		tmp[k] = config.Saved_Peer_Volume{volume = clamp(v.volume, 0.0, 200.0), muted = v.muted}
+	}
+	_ = config.save_peer_volumes(app_s.peer_volumes_path, tmp)
+	app_s.peer_volumes_dirty = false
+}
+
 get_or_create_peer_audio :: proc(app_s: ^App_State, peer_id: string) -> ^Peer_Audio_Pref {
 	if p, ok := &app_s.peer_audio[peer_id]; ok { return p }
 	app_s.peer_audio[strings.clone(peer_id)] = Peer_Audio_Pref{volume = 100.0, muted = false}
@@ -1119,7 +1132,7 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					wrapMode  = .None,
 				})
 				if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
-				if ui.clicked(ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Ghost, 26)) {
+				if ui.clicked(ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Ghost, 32)) {
 					open_settings_dialog(app_s)
 				}
 			}
@@ -1182,7 +1195,7 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}
 				}
 
-				set_sig := ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Ghost, 28)
+				set_sig := ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Ghost, 32)
 				if ui.hovering(set_sig) {
 					ui.tooltip(ctx, set_sig.key, config.tr(lang, .Settings))
 				}
@@ -1213,7 +1226,7 @@ render_stream_tile :: proc(
 
 	meta_h: f32 = small ? max(math.round(22 * m.scale), 20) : max(math.round(28 * m.scale), 26)
 	video_h := max(tile_h - meta_h, 24)
-	brd_col := focused ? p.border_hover : p.border_subtle
+	brd_col := p.border_subtle
 	brd_w := u16(1)
 	tile_rad := m.radius_sm
 
@@ -1345,12 +1358,6 @@ render_stream_tile :: proc(
 				ui.push_metrics(ctx, bm)
 				defer ui.pop_metrics(ctx)
 
-				av_tex, av_uv := peer_avatar_tex(app_s, item.peer_id, item.is_local)
-				av_sig := ui.avatar(ctx, fmt.tprintf("##sf_av_%d", tile_idx), av_tex, initials_for(item.name), math.round(18 * m.scale), av_uv)
-				if ui.clicked(av_sig) {
-					open_profile_viewer(app_s, item.peer_id, item.name, true)
-				}
-
 				if clay.UI()({
 					layout = {
 						sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
@@ -1362,7 +1369,7 @@ render_stream_tile :: proc(
 				}) {
 					clay.TextDynamic(disp_name, clay.TextElementConfig{
 						textColor = p.text_primary,
-						fontSize  = m.font_size_sm,
+						fontSize  = m.font_size_md,
 						wrapMode  = .None,
 					})
 					if len(item.stats) > 0 && tile_w >= 440 {
@@ -1400,13 +1407,18 @@ render_stream_tile :: proc(
 				} else {
 					if !item.is_local && item.watching {
 						pa := get_or_create_peer_audio(app_s, item.peer_id)
-						fader_w: f32 = tile_w < 380 ? 28 * m.scale : (tile_w < 540 ? 112 * m.scale : 158 * m.scale)
+						fader_w: f32 = tile_w < 380 ? 28 * m.scale : (tile_w < 540 ? 120 * m.scale : 168 * m.scale)
 						wheel_step := f32(max(app_s.cfg.volume_step_percent, 1))
+						fm := bm
+						fm.font_size_xs = m.font_size_sm
+						ui.push_metrics(ctx, fm)
 						if clay.UI()({layout = {sizing = {width = clay.SizingFixed(fader_w), height = clay.SizingFit()}}}) {
 							if ui.audio_fader(ctx, fmt.tprintf("##sf_fader_%d", tile_idx), &pa.volume, &pa.muted, 0, 200, wheel_step) {
 								app.audio_runtime_set_peer_gain(&app_s.audio_rt, item.peer_id, pa.volume, pa.muted)
+								app_s.peer_volumes_dirty = true
 							}
 						}
+						ui.pop_metrics(ctx)
 						stop_sig := ui.icon_button(ctx, fmt.tprintf("##sf_stop_%d", tile_idx), ui.ICON_X, .Ghost, btn_sz)
 						if ui.hovering(stop_sig) {
 							ui.tooltip(ctx, stop_sig.key, config.tr(lang, .Stop_Watching))
@@ -1610,6 +1622,7 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						pa := get_or_create_peer_audio(app_s, mem.id)
 						pa.muted = target
 						app.audio_runtime_set_peer_gain(&app_s.audio_rt, mem.id, pa.volume, pa.muted)
+						app_s.peer_volumes_dirty = true
 					}
 				}
 			}
@@ -1995,12 +2008,13 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						rkey, _ := ui.key_from_string(fmt.tprintf("##vp_row_%d", vi))
 						rsig := ui.signal_from_key(ctx, rkey)
 						if clay.UI(ui.clay_id(rkey))({
-							layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(36)}, padding = {left = 6, right = 6}, childGap = 8, childAlignment = {y = .Center}, layoutDirection = .LeftToRight},
+							layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(44 * m.scale))}, padding = {left = 6, right = 6}, childGap = 8, childAlignment = {y = .Center}, layoutDirection = .LeftToRight},
 							backgroundColor = ui.hovering(rsig) ? p.bg_3 : [4]f32{0, 0, 0, 0},
 							cornerRadius = clay.CornerRadiusAll(m.radius_sm),
 						}) {
 							vat, vuv := peer_avatar_tex(app_s, vid, vid == app_s.snap.local_id)
-							_ = ui.avatar(ctx, fmt.tprintf("##vp_av_%d", vi), vat, initials_for(v_raw), 26, vuv)
+							v_dot := v_sharing ? p.success : [4]f32{0, 0, 0, 0}
+							_ = ui.avatar(ctx, fmt.tprintf("##vp_av_%d", vi), vat, initials_for(v_raw), math.round(34 * m.scale), vuv, v_dot)
 							clay.TextDynamic(v_disp, clay.TextElementConfig{textColor = p.text_primary, fontSize = m.font_size_sm, wrapMode = .None})
 						}
 						if ui.clicked(rsig) {
@@ -2143,6 +2157,7 @@ render_fullscreen_view :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, layoutDirection = .LeftToRight, childAlignment = {y = .Center}}}) {
 						if ui.audio_fader(ctx, "##fs_fader", &pa.volume, &pa.muted, 0, 200, f32(max(app_s.cfg.volume_step_percent, 1))) {
 							app.audio_runtime_set_peer_gain(&app_s.audio_rt, app_s.focus_peer, pa.volume, pa.muted)
+							app_s.peer_volumes_dirty = true
 						}
 					}
 				}

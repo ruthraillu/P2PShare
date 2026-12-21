@@ -94,6 +94,7 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 	shape := current_shape_preset(app_s)
 	ui.set_shape(&dw.ctx, shape)
 	ui.set_surface_style(&dw.ctx, shape == .Square ? .Flush : .Surface)
+	ui.sync_window_theme(win_ptr, dw.ctx.base_palette, ui.is_flush(&dw.ctx), shape)
 	ui.update_window_metrics(&dw.ctx, win_ptr)
 
 	append(&app_s.detached, dw)
@@ -227,12 +228,10 @@ render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
 		view, has_view := app.video_receiver_get_view(&app_s.receiver, dw.peer_id)
 		sync_detached_avatar(app_s, dw)
 
-		raw_name := dw.peer_name
 		peer_codec := ""
 		peer_kbps: u32 = 0
 		for m in app_s.snap.members {
 			if m.id == dw.peer_id {
-				raw_name = m.name
 				peer_codec = m.has_stream_info && len(m.stream_info.codec) > 0 ? m.stream_info.codec : m.codec
 				peer_kbps = m.has_stream_info ? m.stream_info.bitrate_kbps : u32(0)
 				disp := format_peer_label(app_s, dw.peer_id, m.name, false)
@@ -319,22 +318,27 @@ render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
 						},
 						floating        = {attachTo = .Root, offset = {bar_x, bar_y}, pointerCaptureMode = .Capture, zIndex = 80},
 						backgroundColor = p.bg_1,
-						cornerRadius    = clay.CornerRadiusAll(m.radius_pill > 900 ? bar_h * 0.5 : m.radius_lg),
-						border          = {color = p.border_default, width = clay.BorderOutside(1)},
+						cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
+						border          = {color = p.border_subtle, width = clay.BorderOutside(1)},
 					}) {
 						if ui.clicked(ui.button(&dw.ctx, fmt.tprintf("%s [Esc]##det_fs_exit", config.tr(lang, .Exit_Fullscreen)), .Secondary, ui.ICON_MINIMIZE_2)) {
 							dw.fullscreen = false
 						}
+						fm := m
+						fm.font_size_xs = m.font_size_sm
+						ui.push_metrics(&dw.ctx, fm)
 						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, layoutDirection = .LeftToRight, childAlignment = {y = .Center}}}) {
 							if ui.audio_fader(&dw.ctx, "##det_fs_fader", &pa.volume, &pa.muted, 0, 200, f32(max(app_s.cfg.volume_step_percent, 1))) {
 								app.audio_runtime_set_peer_gain(&app_s.audio_rt, dw.peer_id, pa.volume, pa.muted)
+								app_s.peer_volumes_dirty = true
 							}
 						}
+						ui.pop_metrics(&dw.ctx)
 					}
 				}
 			}
 		} else {
-			meta_h: f32 = 44
+			meta_h := max(math.round(28 * m.scale), 26)
 			avail_w := max(dw.ctx.window_w, 1)
 			avail_h := max(dw.ctx.window_h - meta_h, 1)
 
@@ -368,40 +372,57 @@ render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
 					}
 				}
 
-				// 44px Rust-matched bottom stream footer
+				// Slim single-row stream bar matching main window
 				if clay.UI()({
 					layout = {
 						sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(meta_h)},
-						padding         = {left = 10, right = 10},
-						childGap        = 8,
+						padding         = {left = 8, right = 6},
+						childGap        = 6,
 						childAlignment  = {y = .Center},
 						layoutDirection = .LeftToRight,
 					},
-					backgroundColor = p.bg_2,
+					backgroundColor = p.bg_1,
 					border          = {color = p.border_subtle, width = {top = 1}},
 				}) {
-					_ = ui.avatar(&dw.ctx, "##det_av", dw.avatar_tex, initials_for(raw_name), 30)
+					bm := compact_bar_metrics(&dw.ctx)
+					bm.control_h = max(meta_h - 6, 20)
+					ui.push_metrics(&dw.ctx, bm)
+					defer ui.pop_metrics(&dw.ctx)
+
 					if clay.UI()({
 						layout = {
 							sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-							layoutDirection = .TopToBottom,
+							childGap        = 8,
+							childAlignment  = {y = .Center},
+							layoutDirection = .LeftToRight,
 						},
+						clip = {horizontal = true},
 					}) {
-						clay.TextDynamic(dw.peer_name, clay.TextElementConfig{textColor = p.text_primary, fontSize = m.font_size_sm, wrapMode = .None})
+						clay.TextDynamic(dw.peer_name, clay.TextElementConfig{textColor = p.text_primary, fontSize = m.font_size_md, wrapMode = .None})
 						if dw.last_w > 0 && dw.last_h > 0 {
 							stats_txt := format_stream_stats(dw.last_w, dw.last_h, peer_codec, peer_kbps)
-							clay.TextDynamic(stats_txt, clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs, wrapMode = .None})
+							clay.TextDynamic(stats_txt, clay.TextElementConfig{textColor = p.text_secondary, fontId = ui.FONT_ID_MONO, fontSize = m.font_size_sm, wrapMode = .None})
 						}
 					}
 
-					fader_w: f32 = dw.ctx.window_w < 480 ? 34 * m.scale : (dw.ctx.window_w < 600 ? 120 * m.scale : 172 * m.scale)
+					fader_w: f32 = dw.ctx.window_w < 380 ? 28 * m.scale : (dw.ctx.window_w < 540 ? 120 * m.scale : 168 * m.scale)
+					fm := bm
+					fm.font_size_xs = m.font_size_sm
+					ui.push_metrics(&dw.ctx, fm)
 					if clay.UI()({layout = {sizing = {width = clay.SizingFixed(fader_w), height = clay.SizingFit()}}}) {
 						if ui.audio_fader(&dw.ctx, "##det_fader", &pa.volume, &pa.muted, 0, 200, f32(max(app_s.cfg.volume_step_percent, 1))) {
 							app.audio_runtime_set_peer_gain(&app_s.audio_rt, dw.peer_id, pa.volume, pa.muted)
+							app_s.peer_volumes_dirty = true
 						}
 					}
+					ui.pop_metrics(&dw.ctx)
 
-					if ui.clicked(ui.button(&dw.ctx, fmt.tprintf("%s##det_stop_watch", config.tr(lang, .Stop_Watching)), .Secondary)) {
+					btn_sz := max(meta_h - 6, 20)
+					stop_sig := ui.icon_button(&dw.ctx, "##det_stop_watch", ui.ICON_X, .Ghost, btn_sz)
+					if ui.hovering(stop_sig) {
+						ui.tooltip(&dw.ctx, stop_sig.key, config.tr(lang, .Stop_Watching))
+					}
+					if ui.clicked(stop_sig) {
 						toggle_watch_peer(app_s, dw.peer_id, false)
 						should_close = true
 					}
@@ -410,8 +431,8 @@ render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
 						&dw.ctx,
 						"##det_pin",
 						dw.always_on_top ? ui.ICON_PIN_OFF : ui.ICON_PIN,
-						dw.always_on_top ? .Primary : .Secondary,
-						32,
+						dw.always_on_top ? .Secondary : .Ghost,
+						btn_sz,
 					)
 					if ui.hovering(pin_sig) {
 						ui.tooltip(&dw.ctx, pin_sig.key, dw.always_on_top ? config.tr(lang, .Unpin_Top) : config.tr(lang, .Always_On_Top))
@@ -420,7 +441,7 @@ render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
 						dw.always_on_top = !dw.always_on_top
 					}
 
-					full_sig := ui.icon_button(&dw.ctx, "##det_full", ui.ICON_MAXIMIZE_2, .Secondary, 32)
+					full_sig := ui.icon_button(&dw.ctx, "##det_full", ui.ICON_MAXIMIZE_2, .Ghost, btn_sz)
 					if ui.hovering(full_sig) {
 						ui.tooltip(&dw.ctx, full_sig.key, config.tr(lang, .Fullscreen))
 					}
