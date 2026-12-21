@@ -106,6 +106,30 @@ jobs:
             Copy-Item $sdl SDL3.dll -Force
           }
 
+      - name: Cache FFmpeg runtime DLLs
+        id: cache-codecs
+        uses: actions/cache@v4
+        with:
+          path: codecs/*.dll
+          key: windows-codecs-${{ hashFiles('codecs/codec-seed.json', 'codecs/build-info.json') }}
+
+      - name: Stage FFmpeg runtime DLLs on cache miss
+        if: steps.cache-codecs.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $seed = Get-Content codecs/codec-seed.json -Raw | ConvertFrom-Json
+          gh release download $seed.tag --pattern P2PShare-Windows-x64.zip --dir codec-seed
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $actual = (Get-FileHash -Algorithm SHA256 codec-seed/P2PShare-Windows-x64.zip).Hash.ToLowerInvariant()
+          if ($actual -ne $seed.sha256.ToLowerInvariant()) {
+            throw "Codec seed SHA-256 mismatch: expected $($seed.sha256), got $actual"
+          }
+          Expand-Archive -Path codec-seed/P2PShare-Windows-x64.zip -DestinationPath codec-seed-extract -Force
+          Copy-Item codec-seed-extract/codecs/*.dll codecs/ -Force
+          Remove-Item codec-seed, codec-seed-extract -Recurse -Force
+
       - name: Run Odin unit test suites
         shell: pwsh
         run: |
