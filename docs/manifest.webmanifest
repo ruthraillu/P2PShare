@@ -1,0 +1,19 @@
+{
+  "name": "P2PShare Viewer",
+  "short_name": "P2PShare",
+  "description": "Watch peer-to-peer P2PShare screen streams directly in the browser.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#15161C",
+  "theme_color": "#15161C",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

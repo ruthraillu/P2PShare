@@ -27,6 +27,7 @@ if not exist vendor\build mkdir vendor\build
 
 echo [1/3] Building static opus.lib (v1.5.2, /MT)...
 "%VS_CMAKE%" -S vendor\src\opus -B vendor\build\opus -G Ninja ^
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DBUILD_SHARED_LIBS=OFF ^
   -DOPUS_BUILD_TESTING=OFF ^
@@ -54,6 +55,7 @@ copy /Y vendor\src\lz4\lib\lz4frame.h vendor\include\lz4\ >nul || exit /b 1
 
 echo [3/3] Building static miniz.lib (3.0.2, /MT)...
 "%VS_CMAKE%" -S vendor\src\miniz -B vendor\build\miniz -G Ninja ^
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DBUILD_SHARED_LIBS=OFF ^
   -DBUILD_EXAMPLES=OFF ^
