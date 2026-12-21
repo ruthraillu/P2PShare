@@ -360,6 +360,7 @@ toggle_watch_peer :: proc(app_s: ^App_State, peer_id: string, watch: bool) {
 	} else if app_s.focus_peer == peer_id {
 		delete(app_s.focus_peer)
 		app_s.focus_peer = ""
+		app_s.solo_mode = false
 		if app_s.fullscreen { app_s.fullscreen = false }
 	}
 }
@@ -973,7 +974,7 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					is_local := member.id == app_s.snap.local_id
 					row_key, _ := ui.key_from_string(fmt.tprintf("##member_row_%d", idx))
 					row_sig := ui.signal_from_key(ctx, row_key)
-					row_bg := ui.hovering(row_sig) ? p.bg_3 : [4]f32{0, 0, 0, 0}
+					row_bg := ui.hovering(row_sig) ? p.bg_3 : (app_s.solo_mode && member.id == app_s.focus_peer ? p.bg_2 : [4]f32{0, 0, 0, 0})
 
 					raw_name := member.name
 					if is_local {
@@ -1070,7 +1071,15 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}
 
 					if ui.clicked(row_sig) {
-						open_profile_viewer(app_s, member.id, raw_name, member.sharing)
+						if app_s.solo_mode && member.sharing && member.id != app_s.focus_peer {
+							delete(app_s.focus_peer)
+							app_s.focus_peer = strings.clone(member.id)
+							if !is_local {
+								net.session_set_watching(&app_s.session, member.id, true)
+							}
+						} else {
+							open_profile_viewer(app_s, member.id, raw_name, member.sharing)
+						}
 					}
 				}
 			}
@@ -1560,15 +1569,28 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			ui.separator(ctx, .Vertical, 6)
 
 			tiles := collect_stream_tiles(app_s, context.temp_allocator)
-			in_focus := len(app_s.focus_peer) > 0
-			view_idx := in_focus ? 1 : 0
-			mode_labels := []string{config.tr(lang, .Grid_View), config.tr(lang, .Focus_View)}
+			view_idx := 0
+			if app_s.solo_mode {
+				view_idx = 2
+			} else if len(app_s.focus_peer) > 0 {
+				view_idx = 1
+			}
+			mode_labels := []string{config.tr(lang, .Grid_View), config.tr(lang, .Focus_View), config.tr(lang, .Solo_View)}
 			if ui.segmented_control(ctx, "##top_view_mode", mode_labels, &view_idx) {
 				if view_idx == 0 {
 					delete(app_s.focus_peer)
 					app_s.focus_peer = ""
-				} else if len(tiles) > 0 && len(app_s.focus_peer) == 0 {
-					app_s.focus_peer = strings.clone(tiles[0].peer_id)
+					app_s.solo_mode = false
+				} else if view_idx == 1 {
+					app_s.solo_mode = false
+					if len(tiles) > 0 && len(app_s.focus_peer) == 0 {
+						app_s.focus_peer = strings.clone(tiles[0].peer_id)
+					}
+				} else {
+					app_s.solo_mode = true
+					if len(tiles) > 0 && len(app_s.focus_peer) == 0 {
+						app_s.focus_peer = strings.clone(tiles[0].peer_id)
+					}
 				}
 			}
 		}
@@ -1668,6 +1690,7 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				net.session_leave(&app_s.session)
 				delete(app_s.focus_peer)
 				app_s.focus_peer = ""
+				app_s.solo_mode = false
 			}
 		}
 
@@ -1772,7 +1795,7 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							childAlignment  = {y = .Center},
 							layoutDirection = .LeftToRight,
 						},
-						backgroundColor = ui.hovering(rsig) ? p.bg_3 : [4]f32{0, 0, 0, 0},
+						backgroundColor = ui.hovering(rsig) ? p.bg_3 : (app_s.solo_mode && member.id == app_s.focus_peer ? p.bg_2 : [4]f32{0, 0, 0, 0}),
 						cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
 					}) {
 						av_tex, av_uv := peer_avatar_tex(app_s, member.id, is_local)
@@ -1803,7 +1826,15 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}
 					if ui.clicked(rsig) {
 						app_s.users_popover_open = false
-						open_profile_viewer(app_s, member.id, raw_name, member.sharing)
+						if app_s.solo_mode && member.sharing && member.id != app_s.focus_peer {
+							delete(app_s.focus_peer)
+							app_s.focus_peer = strings.clone(member.id)
+							if !is_local {
+								net.session_set_watching(&app_s.session, member.id, true)
+							}
+						} else {
+							open_profile_viewer(app_s, member.id, raw_name, member.sharing)
+						}
 					}
 				}
 			}
@@ -1920,31 +1951,44 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}
 					if focus_idx < 0 {
 						delete(app_s.focus_peer)
-						app_s.focus_peer = ""
+						if app_s.solo_mode && n > 0 {
+							app_s.focus_peer = strings.clone(tiles[0].peer_id)
+							focus_idx = 0
+						} else {
+							app_s.focus_peer = ""
+							app_s.solo_mode = false
+						}
 					}
+				} else if app_s.solo_mode && n > 0 {
+					app_s.focus_peer = strings.clone(tiles[0].peer_id)
+					focus_idx = 0
 				}
 
 				gap: f32 = 4
 				if focus_idx >= 0 {
-					others := make([dynamic]int, context.temp_allocator)
-					for idx := 0; idx < n; idx += 1 {
-						if idx != focus_idx { append(&others, idx) }
-					}
-					mini_h: f32 = min(math.round(96 * m.scale), max(avail_h * 0.25, 64))
-					strip_h: f32 = len(others) > 0 ? mini_h + gap : 0
-					main_h := max(avail_h - strip_h, 56)
-					render_stream_tile(app_s, ctx, tiles[focus_idx], focus_idx, avail_w, main_h, false, true)
-					if len(others) > 0 {
-						mini_w := min((avail_w - gap * f32(len(others) - 1)) / f32(len(others)), 190)
-						if clay.UI()({
-							layout = {
-								sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(mini_h)},
-								childGap        = u16(gap),
-								layoutDirection = .LeftToRight,
-							},
-						}) {
-							for oi in others {
-								render_stream_tile(app_s, ctx, tiles[oi], oi, max(mini_w, 90), mini_h, true, false)
+					if app_s.solo_mode {
+						render_stream_tile(app_s, ctx, tiles[focus_idx], focus_idx, avail_w, avail_h, false, true)
+					} else {
+						others := make([dynamic]int, context.temp_allocator)
+						for idx := 0; idx < n; idx += 1 {
+							if idx != focus_idx { append(&others, idx) }
+						}
+						mini_h: f32 = min(math.round(96 * m.scale), max(avail_h * 0.25, 64))
+						strip_h: f32 = len(others) > 0 ? mini_h + gap : 0
+						main_h := max(avail_h - strip_h, 56)
+						render_stream_tile(app_s, ctx, tiles[focus_idx], focus_idx, avail_w, main_h, false, true)
+						if len(others) > 0 {
+							mini_w := min((avail_w - gap * f32(len(others) - 1)) / f32(len(others)), 190)
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(mini_h)},
+									childGap        = u16(gap),
+									layoutDirection = .LeftToRight,
+								},
+							}) {
+								for oi in others {
+									render_stream_tile(app_s, ctx, tiles[oi], oi, max(mini_w, 90), mini_h, true, false)
+								}
 							}
 						}
 					}

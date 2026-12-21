@@ -32,6 +32,7 @@ Tr_Key :: enum {
 	Join_Room,
 	Grid_View,
 	Focus_View,
+	Solo_View,
 	Quality_Short,
 	Share_Short,
 	Stop_Short,
@@ -295,6 +296,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Join_Room:               return pt ? "Entrar na sala" : "Join room"
 	case .Grid_View:               return pt ? "Grade" : "Grid"
 	case .Focus_View:              return pt ? "Foco" : "Focus"
+	case .Solo_View:               return pt ? "Solo" : "Solo"
 	case .Quality_Short:           return pt ? "Qualidade" : "Quality"
 	case .Share_Short:             return pt ? "Compartilhar" : "Share"
 	case .Stop_Short:              return pt ? "Parar" : "Stop"

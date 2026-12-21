@@ -135,6 +135,7 @@ App_State :: struct {
 	picker_sources:      [dynamic]platform.Capture_Source,
 	source_thumbs:       map[u64]ui.Texture_Handle,
 	focus_peer:          string,
+	solo_mode:           bool,
 	notice:              string,
 	detached:            [dynamic]^Detached_Window,
 
@@ -734,9 +735,12 @@ run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
 	app_s.cfg.window.rail_mode = .Hidden
 	app_s.focus_peer = strings.clone("peer_b")
 	pump(app_s, ctx, &max_errors, &step) // Focus view + bottom strip
+	app_s.solo_mode = true
+	pump(app_s, ctx, &max_errors, &step) // Solo view (single stream, no strip)
 	app_s.fullscreen = true
 	pump(app_s, ctx, &max_errors, &step) // Immersive fullscreen
 	app_s.fullscreen = false
+	app_s.solo_mode = false
 	delete(app_s.focus_peer)
 	app_s.focus_peer = ""
 	clear(&app_s.snap.members)
@@ -1221,9 +1225,10 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 				} else if event.key.windowID == main_wid && event.key.key == sdl3.K_ESCAPE && !app_s.cmd_pal.open && app_s.active_dialog == .None && !app_s.viewers_popover_open && !app_s.users_popover_open {
 					if app_s.fullscreen {
 						app_s.fullscreen = false
-					} else if len(app_s.focus_peer) > 0 {
+					} else if len(app_s.focus_peer) > 0 || app_s.solo_mode {
 						delete(app_s.focus_peer)
 						app_s.focus_peer = ""
+						app_s.solo_mode = false
 					}
 				} else {
 					ui.process_sdl_event(&ctx, &event)
