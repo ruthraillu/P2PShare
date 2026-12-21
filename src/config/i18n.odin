@@ -207,6 +207,8 @@ Tr_Key :: enum {
 	Exclusions_Placeholder,
 	Custom_Group_Default,
 	Processes_Count_Fmt,
+	Add_Label,
+	No_Processes,
 	// Quality / Codec options
 	Res_Native,
 	Codec_Avc_Compat,
@@ -466,6 +468,8 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Exclusions_Placeholder:  return pt ? "ex.: Discord.exe" : "e.g. Discord.exe"
 	case .Custom_Group_Default:    return pt ? "Grupo personalizado" : "Custom Group"
 	case .Processes_Count_Fmt:     return pt ? "%d processos" : "%d processes"
+	case .Add_Label:               return pt ? "Adicionar" : "Add"
+	case .No_Processes:            return pt ? "Nenhum processo" : "No processes"
 	case .Res_Native:              return pt ? "Nativa" : "Native"
 	case .Codec_Avc_Compat:        return pt ? "AVC · Compatível" : "AVC · Compatible"
 	case .Codec_Hevc_Eff:          return pt ? "HEVC · Eficiente" : "HEVC · Efficient"

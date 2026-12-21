@@ -3051,19 +3051,50 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 								}
 							}
 							ui.section_label(ctx, config.tr(lang, .Priority_Procs_Upper))
-							sub_p, rem_p := ui.tag_input(ctx, "##grp_procs_ti", cur_g.processes[:], &app_s.grp_proc_input, config.tr(lang, .Procs_Placeholder))
-							if sub_p {
-								val := strings.trim_space(ui.line_edit_str(&app_s.grp_proc_input))
-								if len(val) > 0 {
-									append(&cur_g.processes, strings.clone(val))
-									ui.line_edit_set(&app_s.grp_proc_input, "")
-									persist_config_now(app_s)
+							rl_res := ui.reorderable_list_ex(ctx, "##grp_procs_rl", cur_g.processes[:], ui.Reorderable_List_Options{
+								show_index        = true,
+								show_move_buttons = true,
+								show_remove       = true,
+								empty_text        = config.tr(lang, .No_Processes),
+							})
+							if rl_res.moved_from >= 0 && rl_res.moved_to >= 0 && rl_res.moved_from != rl_res.moved_to &&
+							   rl_res.moved_from < len(cur_g.processes) && rl_res.moved_to < len(cur_g.processes) {
+								tmp := cur_g.processes[rl_res.moved_from]
+								if rl_res.moved_to > rl_res.moved_from {
+									for k := rl_res.moved_from; k < rl_res.moved_to; k += 1 {
+										cur_g.processes[k] = cur_g.processes[k + 1]
+									}
+								} else {
+									for k := rl_res.moved_from; k > rl_res.moved_to; k -= 1 {
+										cur_g.processes[k] = cur_g.processes[k - 1]
+									}
 								}
-							}
-							if rem_p >= 0 && rem_p < len(cur_g.processes) {
-								delete(cur_g.processes[rem_p])
-								ordered_remove(&cur_g.processes, rem_p)
+								cur_g.processes[rl_res.moved_to] = tmp
 								persist_config_now(app_s)
+							}
+							if rl_res.removed_idx >= 0 && rl_res.removed_idx < len(cur_g.processes) {
+								delete(cur_g.processes[rl_res.removed_idx])
+								ordered_remove(&cur_g.processes, rl_res.removed_idx)
+								persist_config_now(app_s)
+							}
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+									childGap        = u16(m.gap),
+									childAlignment  = {y = .Center},
+									layoutDirection = .LeftToRight,
+								},
+							}) {
+								le_sig := ui.line_edit(ctx, "##grp_procs_add", &app_s.grp_proc_input, config.tr(lang, .Procs_Placeholder))
+								add_sig := ui.button(ctx, fmt.tprintf("%s##grp_procs_add_btn", config.tr(lang, .Add_Label)), .Secondary, ui.ICON_PLUS, "+")
+								if (.Commit in le_sig.flags) || ui.clicked(add_sig) {
+									val := strings.trim_space(ui.line_edit_str(&app_s.grp_proc_input))
+									if len(val) > 0 {
+										append(&cur_g.processes, strings.clone(val))
+										ui.line_edit_set(&app_s.grp_proc_input, "")
+										persist_config_now(app_s)
+									}
+								}
 							}
 
 							lbl_key, _ := ui.key_from_string("##extra_audio_lbl")
