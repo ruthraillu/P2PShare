@@ -181,6 +181,8 @@ App_State :: struct {
 	bitrate_f:           f32,
 	audio_bitrate_f:     f32,
 	buffer_ms_f:         f32,
+	stream_bitrate_dirty:     bool,
+	stream_bitrate_change_ms: u64,
 
 	theme_base_hex:      u32,
 	theme_accent_hex:    u32,
@@ -439,6 +441,9 @@ poll_app_state :: proc(app_s: ^App_State) {
 	}
 	if app_s.ffmpeg_ok {
 		app.video_receiver_tick(&app_s.receiver, &app_s.session, app_s.host, app_s.backend, &app_s.snap, int(app_s.cfg.stream.software_decode_threads))
+	}
+	if app_s.stream_bitrate_dirty && sdl3.GetTicks() - app_s.stream_bitrate_change_ms >= 180 {
+		apply_live_stream_settings(app_s)
 	}
 	app.video_publisher_sync_preview(&app_s.publisher, &app_s.local_preview_tex, &app_s.local_preview_seq, app_s.host, app_s.backend)
 	sync_peer_media_textures(app_s)

@@ -189,6 +189,12 @@ persist_config_now :: proc(app_s: ^App_State) {
 	}
 }
 
+apply_live_stream_settings :: proc(app_s: ^App_State) {
+	app_s.stream_bitrate_dirty = false
+	excl := app_s.cfg.audio_exclusions.enabled ? app_s.cfg.audio_exclusions.processes[:] : nil
+	app.video_publisher_update_stream(&app_s.publisher, app_s.cfg.stream, app_s.cfg.audio, excl)
+}
+
 observe_local_profile_name :: proc(app_s: ^App_State, name: string) {
 	if app_s.smoke_test || len(app_s.identity.peer_id) == 0 { return }
 	if config.profile_history_observe(&app_s.profile_history, app_s.identity.peer_id, name) {
@@ -2718,17 +2724,21 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						case 2: app_s.cfg.stream.width = 1920; app_s.cfg.stream.height = 1080
 						case 3: app_s.cfg.stream.width = 2560; app_s.cfg.stream.height = 1440
 						}
+						apply_live_stream_settings(app_s)
 					}
 
 					ui.section_label(ctx, config.tr(lang, .Fps_Upper))
 					if ui.select(ctx, "##sh_fps", []string{"24 FPS", "30 FPS", "60 FPS", "90 FPS", "120 FPS"}, &app_s.fps_idx, &app_s.open_select_key) {
 						fps_vals := [5]u32{24, 30, 60, 90, 120}
 						app_s.cfg.stream.fps = fps_vals[app_s.fps_idx]
+						apply_live_stream_settings(app_s)
 					}
 
 					ui.section_label(ctx, config.tr(lang, .Bitrate_Upper))
 					if ui.slider(ctx, "##sh_btr", "", &app_s.bitrate_f, 500, 50000, " kbps") {
 						app_s.cfg.stream.bitrate_kbps = u32(app_s.bitrate_f)
+						app_s.stream_bitrate_dirty = true
+						app_s.stream_bitrate_change_ms = sdl3.GetTicks()
 					}
 
 					ui.section_label(ctx, config.tr(lang, .Codec_Upper))
@@ -2739,6 +2749,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						case 1: app_s.cfg.stream.codec = .Hevc
 						case 2: app_s.cfg.stream.codec = .Auto
 						}
+						apply_live_stream_settings(app_s)
 					}
 
 					ui.section_label(ctx, config.tr(lang, .Encoder_Upper))
@@ -2750,6 +2761,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						case 3: app_s.cfg.stream.encoder = .Qsv
 						case 4: app_s.cfg.stream.encoder = .Software
 						}
+						apply_live_stream_settings(app_s)
 					}
 
 					ui.section_label(ctx, config.tr(lang, .Playback_Buffer_Upper))
@@ -2771,9 +2783,15 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}
 					clay.TextDynamic(config.tr(lang, .Playback_Buffer_Hint), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
 
-					_ = ui.checkbox(ctx, fmt.tprintf("%s##sh_aud", config.tr(lang, .Share_Audio_Label)), &app_s.cfg.audio.enabled)
-					_ = ui.checkbox(ctx, fmt.tprintf("%s##sh_cur", config.tr(lang, .Show_Cursor_Label)), &app_s.cfg.stream.show_cursor)
-					_ = ui.checkbox(ctx, fmt.tprintf("%s##sh_excl", config.tr(lang, .Exclude_App_Audio_Label)), &app_s.cfg.audio_exclusions.enabled)
+					if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_aud", config.tr(lang, .Share_Audio_Label)), &app_s.cfg.audio.enabled).flags {
+						apply_live_stream_settings(app_s)
+					}
+					if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_cur", config.tr(lang, .Show_Cursor_Label)), &app_s.cfg.stream.show_cursor).flags {
+						apply_live_stream_settings(app_s)
+					}
+					if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_excl", config.tr(lang, .Exclude_App_Audio_Label)), &app_s.cfg.audio_exclusions.enabled).flags {
+						apply_live_stream_settings(app_s)
+					}
 				}
 			}
 		}
@@ -2788,6 +2806,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_go", btn_lbl), .Primary)) {
 				persist_config_now(app_s)
 				if !app_s.share_settings_only {
+					app_s.stream_bitrate_dirty = false
 					excl := app_s.cfg.audio_exclusions.enabled ? app_s.cfg.audio_exclusions.processes[:] : nil
 					if app_s.picker_tab == 2 {
 						gi := clamp(app_s.selected_source_idx, 0, len(app_s.cfg.share_groups) - 1)
@@ -2806,12 +2825,16 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						app_s.active_dialog = .None
 					}
 				} else {
+					apply_live_stream_settings(app_s)
 					app_s.active_dialog = .None
 				}
 			}
 		}
 	}
-	if !open && app_s.active_dialog == .Share { app_s.active_dialog = .None }
+	if !open && app_s.active_dialog == .Share {
+		if app_s.stream_bitrate_dirty { apply_live_stream_settings(app_s) }
+		app_s.active_dialog = .None
+	}
 }
 
 render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {

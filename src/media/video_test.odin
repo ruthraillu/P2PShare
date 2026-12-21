@@ -74,3 +74,24 @@ test_ffmpeg_init_and_h264_roundtrip :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, got_frame, "encoded H264 stream decoded at least 1 frame")
 }
+
+@(test)
+test_compute_output_size :: proc(t: ^testing.T) {
+	// Native (0x0) preserves even source dimensions instead of collapsing to 2x2.
+	w, h := compute_output_size(1920, 1080, 0, 0)
+	testing.expect_value(t, w, u32(1920))
+	testing.expect_value(t, h, u32(1080))
+
+	w, h = compute_output_size(1921, 1081, 0, 0)
+	testing.expect_value(t, w, u32(1920))
+	testing.expect_value(t, h, u32(1080))
+
+	w, h = compute_output_size(2560, 1440, 1280, 720)
+	testing.expect_value(t, w, u32(1280))
+	testing.expect_value(t, h, u32(720))
+
+	// Never upscale beyond source size.
+	w, h = compute_output_size(1280, 720, 2560, 1440)
+	testing.expect_value(t, w, u32(1280))
+	testing.expect_value(t, h, u32(720))
+}

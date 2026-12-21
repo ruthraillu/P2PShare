@@ -217,6 +217,10 @@ Video_Encoder :: struct {
 
 compute_output_size :: proc(src_w, src_h, max_w, max_h: u32) -> (u32, u32) {
 	if src_w == 0 || src_h == 0 { return 2, 2 }
+	// 0x0 means native resolution (no downscale cap).
+	if max_w == 0 || max_h == 0 {
+		return max(src_w & ~u32(1), 2), max(src_h & ~u32(1), 2)
+	}
 	r1 := f64(max(max_w, max_h)) / f64(max(src_w, src_h))
 	r2 := f64(min(max_w, max_h)) / f64(min(src_w, src_h))
 	ratio := min(min(r1, r2), 1.0)

@@ -959,12 +959,48 @@ video_publisher_stop :: proc(vp: ^Video_Publisher) {
 	sync.mutex_unlock(&vp.mu)
 }
 
+video_publisher_update_stream :: proc(
+	vp: ^Video_Publisher,
+	stream: config.Stream_Config,
+	audio: config.Audio_Config,
+	excl_procs: []string,
+) {
+	if vp == nil { return }
+	sync.mutex_lock(&vp.mu)
+	if vp.active {
+		vp.stream_cfg = stream
+		vp.audio_cfg = audio
+		for s in vp.excl_procs { delete(s, vp.allocator) }
+		clear(&vp.excl_procs)
+		for s in excl_procs { append(&vp.excl_procs, strings.clone(s, vp.allocator)) }
+	}
+	sync.mutex_unlock(&vp.mu)
+}
+
 video_publisher_set_cursor :: proc(vp: ^Video_Publisher, show: bool) {
 	if vp == nil { return }
 	sync.mutex_lock(&vp.mu)
 	vp.stream_cfg.show_cursor = show
-	vp.generation += 1
 	sync.mutex_unlock(&vp.mu)
+}
+
+encoder_cfg_changed :: proc(a, b: config.Stream_Config) -> bool {
+	return a.codec != b.codec ||
+		a.encoder != b.encoder ||
+		a.width != b.width ||
+		a.height != b.height ||
+		a.fps != b.fps ||
+		a.bitrate_kbps != b.bitrate_kbps ||
+		a.software_encode_threads != b.software_encode_threads
+}
+
+@(private)
+string_slices_equal :: proc(a, b: []string) -> bool {
+	if len(a) != len(b) { return false }
+	for s, i in a {
+		if s != b[i] { return false }
+	}
+	return true
 }
 
 video_publisher_stats :: proc(vp: ^Video_Publisher, allocator := context.allocator) -> Publisher_Stats {
@@ -1118,6 +1154,19 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	start_tick := time.tick_now()
 	pkts := make([dynamic]media.Encoded_Packet, 0, 4, vp.allocator)
 	enc_downgraded_for_viewer := false
+	enc_cfg: config.Stream_Config
+	enc_open_failed := false
+	enc_failed_cfg: config.Stream_Config
+	enc_failed_w: u32
+	enc_failed_h: u32
+	enc_failed_viewers_hevc := false
+	applied_cursor := false
+	audio_applied := false
+	audio_target_is_monitor := false
+	audio_target_pid: u32
+	audio_in_standby := false
+	applied_acfg: config.Audio_Config
+	applied_excl := make([dynamic]string, vp.allocator)
 	tx_frames_enc := u64(0)
 	tx_frames_sent := u64(0)
 	tx_skipped_codec := u64(0)
@@ -1125,6 +1174,46 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	last_frame_tex: ^d3d11.ITexture2D
 	last_frame_w: u32
 	last_frame_h: u32
+
+	apply_audio_capture :: proc(
+		vp: ^Video_Publisher,
+		is_group: bool,
+		in_standby: bool,
+		is_monitor: bool,
+		target_pid: u32,
+		grp_audio_procs: []string,
+		acfg: config.Audio_Config,
+		excl: []string,
+		applied_acfg: ^config.Audio_Config,
+		applied_excl: ^[dynamic]string,
+		audio_applied: ^bool,
+	) {
+		if !acfg.enabled {
+			audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
+		} else if is_group {
+			if in_standby {
+				if len(grp_audio_procs) > 0 {
+					audio_runtime_set_capture(vp.audio_runtime, true, .Include_Processes, 0, grp_audio_procs, nil, acfg.bitrate_kbps)
+				} else {
+					audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
+				}
+			} else if len(grp_audio_procs) > 0 {
+				audio_runtime_set_capture(vp.audio_runtime, true, .Include_Processes, target_pid, grp_audio_procs, nil, acfg.bitrate_kbps)
+			} else {
+				audio_runtime_set_capture(vp.audio_runtime, true, .Single_Process, target_pid, nil, nil, acfg.bitrate_kbps)
+			}
+		} else if is_monitor {
+			mode: platform.Audio_Filter_Mode = len(excl) > 0 ? .Exclude_Processes : .Plain_Desktop
+			audio_runtime_set_capture(vp.audio_runtime, true, mode, 0, nil, excl, acfg.bitrate_kbps)
+		} else {
+			audio_runtime_set_capture(vp.audio_runtime, true, .Single_Process, target_pid, nil, nil, acfg.bitrate_kbps)
+		}
+		applied_acfg^ = acfg
+		for s in applied_excl^ { delete(s, vp.allocator) }
+		clear(applied_excl)
+		for s in excl { append(applied_excl, strings.clone(s, vp.allocator)) }
+		audio_applied^ = true
+	}
 
 	reset_media :: proc(
 		vp: ^Video_Publisher,
@@ -1169,6 +1258,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		staging_readback_destroy(&sr)
 		for &p in pkts { delete(p.data, vp.allocator) }
 		delete(pkts)
+		for s in applied_excl { delete(s, vp.allocator) }
+		delete(applied_excl)
 		free_all(context.temp_allocator)
 	}
 
@@ -1203,6 +1294,10 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				cur_gen = gen
 				last_preview_tick = {}
 				enc_downgraded_for_viewer = false
+				enc_cfg = {}
+				enc_open_failed = false
+				applied_cursor = false
+				audio_applied = false
 				tx_frames_enc = 0
 				tx_frames_sent = 0
 				tx_skipped_codec = 0
@@ -1219,6 +1314,13 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			cur_gen = gen
 			last_preview_tick = {}
 			enc_downgraded_for_viewer = false
+			enc_cfg = {}
+			enc_open_failed = false
+			applied_cursor = false
+			audio_applied = false
+			audio_target_is_monitor = false
+			audio_target_pid = 0
+			audio_in_standby = false
 			tx_frames_enc = 0
 			tx_frames_sent = 0
 			tx_skipped_codec = 0
@@ -1242,16 +1344,11 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 					continue
 				}
 				cap = new_cap
-				if acfg.enabled {
-					if single_src.kind == .Monitor {
-						mode: platform.Audio_Filter_Mode = len(excl) > 0 ? .Exclude_Processes : .Plain_Desktop
-						audio_runtime_set_capture(vp.audio_runtime, true, mode, 0, nil, excl, acfg.bitrate_kbps)
-					} else {
-						audio_runtime_set_capture(vp.audio_runtime, true, .Single_Process, single_src.process_id, nil, nil, acfg.bitrate_kbps)
-					}
-				} else {
-					audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
-				}
+				applied_cursor = scfg.show_cursor
+				audio_target_is_monitor = single_src.kind == .Monitor
+				audio_target_pid = single_src.process_id
+				audio_in_standby = false
+				apply_audio_capture(vp, false, false, audio_target_is_monitor, audio_target_pid, nil, acfg, excl, &applied_acfg, &applied_excl, &audio_applied)
 			} else {
 				publisher_log(vp, "share_start_group", fmt.tprintf("group=%s procs=%d", grp_copy.name, len(grp_copy.processes)))
 			}
@@ -1271,6 +1368,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			switch action {
 			case .Switch_Window:
 				reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+				enc_cfg = {}
+				enc_open_failed = false
 				logged_first_frame = false
 				logged_fs_fallback = false
 				new_cap, cerr, cok := platform.wgc_open_source(vp.host, target.source, scfg.show_cursor)
@@ -1287,37 +1386,43 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 					delete(vp.last_error, vp.allocator)
 					vp.last_error = ""
 					cap = new_cap
+					applied_cursor = scfg.show_cursor
 				}
 				sync.mutex_unlock(&vp.mu)
-				if acfg.enabled {
-					if len(grp_copy.audio_processes) > 0 {
-						audio_runtime_set_capture(vp.audio_runtime, true, .Include_Processes, target.source.process_id, grp_copy.audio_processes[:], nil, acfg.bitrate_kbps)
-					} else {
-						audio_runtime_set_capture(vp.audio_runtime, true, .Single_Process, target.source.process_id, nil, nil, acfg.bitrate_kbps)
-					}
-				} else {
-					audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
-				}
+				audio_target_is_monitor = false
+				audio_target_pid = target.source.process_id
+				audio_in_standby = false
+				apply_audio_capture(vp, true, false, false, audio_target_pid, grp_copy.audio_processes[:], acfg, excl, &applied_acfg, &applied_excl, &audio_applied)
 
 			case .Enter_Standby:
 				reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+				enc_cfg = {}
+				enc_open_failed = false
 				sync.mutex_lock(&vp.mu)
 				vp.in_standby = true
 				sync.mutex_unlock(&vp.mu)
-				if acfg.enabled && len(grp_copy.audio_processes) > 0 {
-					audio_runtime_set_capture(vp.audio_runtime, true, .Include_Processes, 0, grp_copy.audio_processes[:], nil, acfg.bitrate_kbps)
-				} else {
-					audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
-				}
+				audio_target_is_monitor = false
+				audio_target_pid = 0
+				audio_in_standby = true
+				apply_audio_capture(vp, true, true, false, 0, grp_copy.audio_processes[:], acfg, excl, &applied_acfg, &applied_excl, &audio_applied)
 
 			case .Unchanged:
 			}
 			platform.destroy_window_entries(&windows, context.temp_allocator)
 		}
 
+		if audio_applied && (applied_acfg != acfg || !string_slices_equal(applied_excl[:], excl)) {
+			apply_audio_capture(vp, is_group, audio_in_standby, audio_target_is_monitor, audio_target_pid, grp_copy.audio_processes[:], acfg, excl, &applied_acfg, &applied_excl, &audio_applied)
+		}
+
 		if cap.handle == nil {
 			time.sleep(30 * time.Millisecond)
 			continue
+		}
+
+		if applied_cursor != scfg.show_cursor {
+			platform.wgc_set_cursor(&cap, scfg.show_cursor)
+			applied_cursor = scfg.show_cursor
 		}
 
 		frame, has_frame, target_closed, ok := platform.wgc_poll_frame(&cap)
@@ -1401,9 +1506,18 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 
 		if work_tex != nil {
 			viewers_hevc := scfg.codec != .Auto || net.session_all_viewers_support_hevc(vp.session)
+			cfg_changed := enc.handle != nil && encoder_cfg_changed(enc_cfg, scfg)
 			need_enc_reopen := enc.handle == nil || enc.src_w != work_w || enc.src_h != work_h ||
+				cfg_changed ||
 				(scfg.codec == .Auto && enc.format == .Hevc && !viewers_hevc) ||
 				(scfg.codec == .Auto && enc.format == .H264 && enc_downgraded_for_viewer && viewers_hevc)
+			if need_enc_reopen && enc_open_failed &&
+				!encoder_cfg_changed(enc_failed_cfg, scfg) &&
+				enc_failed_w == work_w &&
+				enc_failed_h == work_h &&
+				enc_failed_viewers_hevc == viewers_hevc {
+				need_enc_reopen = false
+			}
 			if need_enc_reopen {
 				if enc.handle != nil { media.video_encoder_close(&enc, vp.allocator) }
 				eff_cfg := scfg
@@ -1413,9 +1527,11 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				new_enc, eok := media.video_encoder_open(work_w, work_h, eff_cfg, vp.host.device, vp.host.ctx, vp.allocator)
 				if eok {
 					enc = new_enc
+					enc_cfg = scfg
+					enc_open_failed = false
 					enc_downgraded_for_viewer = scfg.codec == .Auto && !viewers_hevc
 					codec_str := enc.format == .Hevc ? "hevc" : "h264"
-					publisher_log(vp, "video_encoder_open", fmt.tprintf("backend=%s codec=%s size=%dx%d gpu_input=%v downgraded_h264=%v ok=true", enc.backend, codec_str, enc.out_w, enc.out_h, enc.gpu_input, enc_downgraded_for_viewer))
+					publisher_log(vp, "video_encoder_open", fmt.tprintf("backend=%s codec=%s size=%dx%d fps=%d bitrate_kbps=%d gpu_input=%v downgraded_h264=%v ok=true", enc.backend, codec_str, enc.out_w, enc.out_h, scfg.fps, scfg.bitrate_kbps, enc.gpu_input, enc_downgraded_for_viewer))
 					net.session_set_sharing(vp.session, true, enc.out_w, enc.out_h, codec_str, scfg.bitrate_kbps)
 					was_sharing = true
 					sync.mutex_lock(&vp.mu)
@@ -1423,9 +1539,25 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 					vp.encoder_backend = strings.clone(enc.backend, vp.allocator)
 					vp.out_w = enc.out_w
 					vp.out_h = enc.out_h
+					delete(vp.last_error, vp.allocator)
+					vp.last_error = ""
 					sync.mutex_unlock(&vp.mu)
 				} else {
-					publisher_log(vp, "video_encoder_open", fmt.tprintf("size=%dx%d ok=false", work_w, work_h))
+					enc_cfg = {}
+					enc_open_failed = true
+					enc_failed_cfg = scfg
+					enc_failed_w = work_w
+					enc_failed_h = work_h
+					enc_failed_viewers_hevc = viewers_hevc
+					publisher_log(vp, "video_encoder_open", fmt.tprintf("size=%dx%d codec=%v encoder=%v fps=%d bitrate_kbps=%d ok=false", work_w, work_h, scfg.codec, scfg.encoder, scfg.fps, scfg.bitrate_kbps))
+					sync.mutex_lock(&vp.mu)
+					delete(vp.encoder_backend, vp.allocator)
+					vp.encoder_backend = ""
+					vp.out_w = 0
+					vp.out_h = 0
+					delete(vp.last_error, vp.allocator)
+					vp.last_error = strings.clone("Failed to open video encoder for selected settings", vp.allocator)
+					sync.mutex_unlock(&vp.mu)
 				}
 			}
 
