@@ -83,14 +83,10 @@ App_State :: struct {
 	window:         ^sdl3.Window,
 	main_ctx:       ^ui.Context,
 	main_wid:       sdl3.WindowID,
-	last_main_pw:   i32,
-	last_main_ph:   i32,
-	main_tid:       int,
-	event_ctx:      runtime.Context,
-	in_render:      bool,
-	last_watch_ticks: u64,
-	skip_next_main_expose: bool,
-	resize_hook:    platform.Window_Resize_Hook,
+	last_main_pw:     i32,
+	last_main_ph:     i32,
+	in_render:        bool,
+	live_resize_hook: ui.Live_Resize_Hook,
 	host:           ^platform.D3D11_Host,
 	backend:        ^ui.Renderer_Backend,
 	hit_state:      Window_Hit_State,
@@ -651,78 +647,21 @@ sync_main_window_size :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	}
 }
 
-// Windows runs a modal WM_SIZING loop inside PollEvent; redraw the resized window here so it never shows black gaps.
-live_resize_event_watch :: proc "c" (userdata: rawptr, event: ^sdl3.Event) -> bool {
-	if userdata == nil || event == nil { return true }
-	et := event.type
-	if et != .WINDOW_RESIZED && et != .WINDOW_PIXEL_SIZE_CHANGED && et != .WINDOW_EXPOSED {
-		return true
-	}
+on_main_live_resize :: proc(userdata: rawptr, dt: f32, now_s: f64) {
 	app_s := (^App_State)(userdata)
-	if !app_s.running || app_s.smoke_test || app_s.in_render { return true }
-	context = app_s.event_ctx
-	if sync.current_thread_id() != app_s.main_tid { return true }
-
-	wid := event.window.windowID
-	now_ticks := sdl3.GetPerformanceCounter()
-	freq := f64(sdl3.GetPerformanceFrequency())
-	dt: f32 = 0.016
-	if freq > 0 && app_s.last_watch_ticks != 0 {
-		dt = clamp(f32(f64(now_ticks - app_s.last_watch_ticks) / freq), 0.0, 0.05)
+	if app_s == nil || !app_s.running || app_s.smoke_test || app_s.in_render || app_s.main_ctx == nil {
+		return
 	}
-	app_s.last_watch_ticks = now_ticks
-	now_s := freq > 0 ? f64(now_ticks) / freq : 0
-
 	app_s.in_render = true
 	defer app_s.in_render = false
-	if wid == app_s.main_wid && app_s.main_ctx != nil {
-		pw, ph: i32
-		have_sz := app_s.window != nil && sdl3.GetWindowSizeInPixels(app_s.window, &pw, &ph)
-		if et == .WINDOW_EXPOSED {
-			if app_s.skip_next_main_expose && have_sz && pw == app_s.last_main_pw && ph == app_s.last_main_ph {
-				app_s.skip_next_main_expose = false
-				return true
-			}
-			app_s.skip_next_main_expose = false
-		} else if have_sz && pw == app_s.last_main_pw && ph == app_s.last_main_ph {
-			return true
-		}
-		render_frame(app_s, app_s.main_ctx, dt, now_s, true)
-		if et != .WINDOW_EXPOSED {
-			app_s.skip_next_main_expose = true
-		}
-		return true
-	}
-	for dw in app_s.detached {
-		if dw != nil && dw.win_id == wid {
-			pw, ph: i32
-			have_sz := dw.window != nil && sdl3.GetWindowSizeInPixels(dw.window, &pw, &ph)
-			if et == .WINDOW_EXPOSED {
-				if dw.skip_next_expose && have_sz && pw == dw.last_pw && ph == dw.last_ph {
-					dw.skip_next_expose = false
-					return true
-				}
-				dw.skip_next_expose = false
-			} else if have_sz && pw == dw.last_pw && ph == dw.last_ph {
-				return true
-			}
-			_ = render_detached_window_one(app_s, dw, dt, now_s, false, true)
-			if et != .WINDOW_EXPOSED {
-				dw.skip_next_expose = true
-			}
-			free_all(context.temp_allocator)
-			break
-		}
-	}
-	return true
+	render_frame(app_s, app_s.main_ctx, dt, now_s)
 }
 
-render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64, live_resize := false) {
+render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 	defer free_all(context.temp_allocator)
 
 	sync_main_window_size(app_s, ctx)
-	if !live_resize {
-		app_s.skip_next_main_expose = false
+	if !ctx.in_live_resize {
 		poll_app_state(app_s)
 		process_pending_theme_dialog(app_s, ctx)
 	}
@@ -735,7 +674,7 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64, l
 	}
 	defer if app_s.cfg.theme.compact { ui.pop_metrics(ctx) }
 
-	if !live_resize && app_s.peer_volumes_dirty && !ctx.input.mouse_down[0] {
+	if !ctx.in_live_resize && app_s.peer_volumes_dirty && !ctx.input.mouse_down[0] {
 		save_peer_volumes_now(app_s)
 	}
 
@@ -774,10 +713,7 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64, l
 		win_btns_rect = !app_s.fullscreen ? app_s.win_btns_rect : ui.Rect{},
 	}
 
-	ui.end_frame_and_render(ctx, !app_s.smoke_test && !live_resize)
-	if live_resize && !app_s.smoke_test {
-		platform.d3d11_wait_gpu_idle(app_s.host)
-	}
+	ui.end_frame_and_render(ctx, !app_s.smoke_test)
 }
 
 run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
@@ -1012,8 +948,6 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		main_wid            = sdl3.GetWindowID(window),
 		last_main_pw        = host.width,
 		last_main_ph        = host.height,
-		main_tid            = sync.current_thread_id(),
-		event_ctx           = context,
 		host                = &host,
 		backend             = &backend,
 		cfg                 = init_cfg,
@@ -1215,14 +1149,12 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 
 	freq := f64(sdl3.GetPerformanceFrequency())
 	prev_ticks := sdl3.GetPerformanceCounter()
-	app_s.last_watch_ticks = prev_ticks
 	main_wid := app_s.main_wid
 	if !smoke {
-		_ = sdl3.AddEventWatch(live_resize_event_watch, &app_s)
-		_ = platform.install_resize_hook(&app_s.resize_hook, window)
+		_ = ui.install_live_resize(&app_s.live_resize_hook, window, &ctx, on_main_live_resize, &app_s)
 	}
 	defer if !smoke {
-		platform.uninstall_resize_hook(&app_s.resize_hook)
+		ui.uninstall_live_resize(&app_s.live_resize_hook)
 	}
 
 has_active_media :: proc(app_s: ^App_State) -> bool {
@@ -1352,7 +1284,6 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 		now_ticks := sdl3.GetPerformanceCounter()
 		dt := f32(f64(now_ticks - prev_ticks) / freq)
 		prev_ticks = now_ticks
-		app_s.last_watch_ticks = now_ticks
 		now_s := f64(now_ticks) / freq
 		app_s.in_render = true
 		sync_main_fullscreen(&app_s, &ctx, &backend, window)
@@ -1392,8 +1323,7 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 		save_peer_volumes_now(&app_s)
 	}
 	if !smoke {
-		platform.uninstall_resize_hook(&app_s.resize_hook)
-		sdl3.RemoveEventWatch(live_resize_event_watch, &app_s)
+		ui.uninstall_live_resize(&app_s.live_resize_hook)
 		// Hide windows immediately on close so teardown never looks frozen on screen.
 		sdl3.HideWindow(window)
 		close_all_detached_windows(&app_s)

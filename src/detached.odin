@@ -36,8 +36,8 @@ Detached_Window :: struct {
 	last_on_top:      bool,
 	last_pw:          i32,
 	last_ph:          i32,
-	resize_hook:      platform.Window_Resize_Hook,
-	skip_next_expose: bool,
+	app_s_ptr:        ^App_State,
+	live_resize_hook: ui.Live_Resize_Hook,
 }
 
 open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> bool {
@@ -61,6 +61,7 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 	}
 
 	dw := new(Detached_Window)
+	dw.app_s_ptr = app_s
 	dw.peer_id = strings.clone(peer_id)
 	dw.peer_name = strings.clone(peer_name)
 	dw.window = win_ptr
@@ -102,7 +103,7 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 	ui.set_surface_style(&dw.ctx, shape == .Square ? .Flush : .Surface)
 	ui.sync_window_theme(win_ptr, dw.ctx.base_palette, ui.is_flush(&dw.ctx), shape)
 	ui.update_window_metrics(&dw.ctx, win_ptr)
-	_ = platform.install_resize_hook(&dw.resize_hook, win_ptr)
+	_ = ui.install_live_resize(&dw.live_resize_hook, win_ptr, &dw.ctx, on_detached_live_resize, dw)
 
 	append(&app_s.detached, dw)
 	return true
@@ -111,7 +112,7 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 close_detached_window_at :: proc(app_s: ^App_State, idx: int) {
 	if idx < 0 || idx >= len(app_s.detached) { return }
 	dw := app_s.detached[idx]
-	platform.uninstall_resize_hook(&dw.resize_hook)
+	ui.uninstall_live_resize(&dw.live_resize_hook)
 	if dw.tex_handle != ui.TEXTURE_INVALID {
 		ui.d3d11_unwrap_external_srv(&dw.backend, dw.tex_handle)
 		dw.tex_handle = ui.TEXTURE_INVALID
@@ -240,7 +241,18 @@ sync_detached_fullscreen :: proc(dw: ^Detached_Window, smoke_test: bool) {
 	}
 }
 
-render_detached_window_one :: proc(app_s: ^App_State, dw: ^Detached_Window, dt: f32, now_s: f64, allow_side_effects: bool, live_resize := false) -> bool {
+on_detached_live_resize :: proc(userdata: rawptr, dt: f32, now_s: f64) {
+	dw := (^Detached_Window)(userdata)
+	if dw == nil || dw.app_s_ptr == nil { return }
+	app_s := dw.app_s_ptr
+	if !app_s.running || app_s.smoke_test || app_s.in_render { return }
+	app_s.in_render = true
+	defer app_s.in_render = false
+	_ = render_detached_window_one(app_s, dw, dt, now_s, false)
+	free_all(context.temp_allocator)
+}
+
+render_detached_window_one :: proc(app_s: ^App_State, dw: ^Detached_Window, dt: f32, now_s: f64, allow_side_effects: bool) -> bool {
 	if dw == nil { return false }
 	lang := app_s.cfg.language
 	if allow_side_effects {
@@ -250,8 +262,7 @@ render_detached_window_one :: proc(app_s: ^App_State, dw: ^Detached_Window, dt: 
 		sync_detached_window_size(dw)
 	}
 	view, has_view := app.video_receiver_get_view(&app_s.receiver, dw.peer_id)
-	if !live_resize {
-		dw.skip_next_expose = false
+	if !dw.ctx.in_live_resize {
 		sync_detached_avatar(app_s, dw)
 	}
 
@@ -479,10 +490,7 @@ render_detached_window_one :: proc(app_s: ^App_State, dw: ^Detached_Window, dt: 
 			}
 		}
 
-	ui.end_frame_and_render(&dw.ctx, !app_s.smoke_test && !live_resize)
-	if live_resize && !app_s.smoke_test {
-		platform.d3d11_wait_gpu_idle(app_s.host)
-	}
+	ui.end_frame_and_render(&dw.ctx, !app_s.smoke_test)
 
 	if allow_side_effects && !app_s.smoke_test && dw.window != nil {
 		if dw.always_on_top != dw.last_on_top {
