@@ -1,6 +1,7 @@
 package platform
 
 import "core:fmt"
+import win "core:sys/windows"
 import "vendor:directx/d3d11"
 import "vendor:directx/dxgi"
 import sdl3 "vendor:sdl3"
@@ -22,11 +23,12 @@ IMultithread_VTable :: struct {
 }
 
 D3D11_Host :: struct {
-	device:    ^d3d11.IDevice,
-	ctx:       ^d3d11.IDeviceContext,
-	swapchain: ^dxgi.ISwapChain1,
-	width:     i32,
-	height:    i32,
+	device:     ^d3d11.IDevice,
+	ctx:        ^d3d11.IDeviceContext,
+	swapchain:  ^dxgi.ISwapChain1,
+	sync_query: ^d3d11.IQuery,
+	width:      i32,
+	height:     i32,
 }
 
 d3d11_host_init :: proc(window: ^sdl3.Window) -> (D3D11_Host, bool) {
@@ -104,6 +106,9 @@ d3d11_host_init :: proc(window: ^sdl3.Window) -> (D3D11_Host, bool) {
 		dxgi_init->Release()
 	}
 
+	qdesc := d3d11.QUERY_DESC{Query = .EVENT}
+	_ = host.device->CreateQuery(&qdesc, &host.sync_query)
+
 	sc, sc_w, sc_h, sc_ok := d3d11_create_window_swapchain(&host, window)
 	if !sc_ok {
 		d3d11_host_destroy(&host)
@@ -146,6 +151,8 @@ d3d11_create_window_swapchain :: proc(host: ^D3D11_Host, window: ^sdl3.Window) -
 	}
 	defer factory->Release()
 
+	// Blt-model DISCARD presents into the HWND redirection surface so DWM synchronizes
+	// geometry and backbuffer pixels atomically during live resize (avoids FLIP lag/gaps).
 	sc_desc := dxgi.SWAP_CHAIN_DESC1{
 		Width       = u32(pw),
 		Height      = u32(ph),
@@ -153,9 +160,9 @@ d3d11_create_window_swapchain :: proc(host: ^D3D11_Host, window: ^sdl3.Window) -
 		SampleDesc  = {Count = 1, Quality = 0},
 		BufferUsage = {.RENDER_TARGET_OUTPUT},
 		BufferCount = 2,
-		Scaling     = .NONE,
-		SwapEffect  = .FLIP_DISCARD,
-		AlphaMode   = .IGNORE,
+		Scaling     = .STRETCH,
+		SwapEffect  = .DISCARD,
+		AlphaMode   = .UNSPECIFIED,
 	}
 	if factory->CreateSwapChainForHwnd((^dxgi.IUnknown)(host.device), hwnd, &sc_desc, nil, nil, &swapchain) < 0 || swapchain == nil {
 		fmt.eprintln("CreateSwapChainForHwnd failed")
@@ -165,10 +172,35 @@ d3d11_create_window_swapchain :: proc(host: ^D3D11_Host, window: ^sdl3.Window) -
 	return swapchain, pw, ph, true
 }
 
+d3d11_wait_gpu_idle :: proc(host: ^D3D11_Host) {
+	if host == nil || host.ctx == nil || host.sync_query == nil { return }
+	host.ctx->End((^d3d11.IAsynchronous)(host.sync_query))
+	host.ctx->Flush()
+
+	freq := sdl3.GetPerformanceFrequency()
+	start := sdl3.GetPerformanceCounter()
+	timeout_ticks := freq > 0 ? (freq * 5) / 1000 : 0
+	done: d3d11.BOOL = false
+	for {
+		hr := host.ctx->GetData((^d3d11.IAsynchronous)(host.sync_query), &done, size_of(done), 0)
+		if hr == 0 || hr != 1 {
+			break
+		}
+		if timeout_ticks > 0 && sdl3.GetPerformanceCounter() - start >= timeout_ticks {
+			break
+		}
+		_ = win.SwitchToThread()
+	}
+}
+
 d3d11_host_destroy :: proc(host: ^D3D11_Host) {
 	if host == nil { return }
 	if host.ctx != nil {
 		host.ctx->ClearState()
+	}
+	if host.sync_query != nil {
+		host.sync_query->Release()
+		host.sync_query = nil
 	}
 	if host.swapchain != nil {
 		host.swapchain->Release()

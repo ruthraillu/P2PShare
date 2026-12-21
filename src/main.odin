@@ -89,6 +89,8 @@ App_State :: struct {
 	event_ctx:      runtime.Context,
 	in_render:      bool,
 	last_watch_ticks: u64,
+	skip_next_main_expose: bool,
+	resize_hook:    platform.Window_Resize_Hook,
 	host:           ^platform.D3D11_Host,
 	backend:        ^ui.Renderer_Backend,
 	hit_state:      Window_Hit_State,
@@ -674,12 +676,40 @@ live_resize_event_watch :: proc "c" (userdata: rawptr, event: ^sdl3.Event) -> bo
 	app_s.in_render = true
 	defer app_s.in_render = false
 	if wid == app_s.main_wid && app_s.main_ctx != nil {
-		render_frame(app_s, app_s.main_ctx, dt, now_s)
+		pw, ph: i32
+		have_sz := app_s.window != nil && sdl3.GetWindowSizeInPixels(app_s.window, &pw, &ph)
+		if et == .WINDOW_EXPOSED {
+			if app_s.skip_next_main_expose && have_sz && pw == app_s.last_main_pw && ph == app_s.last_main_ph {
+				app_s.skip_next_main_expose = false
+				return true
+			}
+			app_s.skip_next_main_expose = false
+		} else if have_sz && pw == app_s.last_main_pw && ph == app_s.last_main_ph {
+			return true
+		}
+		render_frame(app_s, app_s.main_ctx, dt, now_s, true)
+		if et != .WINDOW_EXPOSED {
+			app_s.skip_next_main_expose = true
+		}
 		return true
 	}
 	for dw in app_s.detached {
 		if dw != nil && dw.win_id == wid {
-			_ = render_detached_window_one(app_s, dw, dt, now_s, false)
+			pw, ph: i32
+			have_sz := dw.window != nil && sdl3.GetWindowSizeInPixels(dw.window, &pw, &ph)
+			if et == .WINDOW_EXPOSED {
+				if dw.skip_next_expose && have_sz && pw == dw.last_pw && ph == dw.last_ph {
+					dw.skip_next_expose = false
+					return true
+				}
+				dw.skip_next_expose = false
+			} else if have_sz && pw == dw.last_pw && ph == dw.last_ph {
+				return true
+			}
+			_ = render_detached_window_one(app_s, dw, dt, now_s, false, true)
+			if et != .WINDOW_EXPOSED {
+				dw.skip_next_expose = true
+			}
 			free_all(context.temp_allocator)
 			break
 		}
@@ -687,12 +717,15 @@ live_resize_event_watch :: proc "c" (userdata: rawptr, event: ^sdl3.Event) -> bo
 	return true
 }
 
-render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
+render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64, live_resize := false) {
 	defer free_all(context.temp_allocator)
 
 	sync_main_window_size(app_s, ctx)
-	poll_app_state(app_s)
-	process_pending_theme_dialog(app_s, ctx)
+	if !live_resize {
+		app_s.skip_next_main_expose = false
+		poll_app_state(app_s)
+		process_pending_theme_dialog(app_s, ctx)
+	}
 	ui.begin_frame(ctx, ctx.window_w, ctx.window_h, dt, now_s)
 	if app_s.cfg.theme.compact {
 		cm := ui.metrics(ctx)
@@ -702,7 +735,7 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 	}
 	defer if app_s.cfg.theme.compact { ui.pop_metrics(ctx) }
 
-	if app_s.peer_volumes_dirty && !ctx.input.mouse_down[0] {
+	if !live_resize && app_s.peer_volumes_dirty && !ctx.input.mouse_down[0] {
 		save_peer_volumes_now(app_s)
 	}
 
@@ -741,7 +774,10 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 		win_btns_rect = !app_s.fullscreen ? app_s.win_btns_rect : ui.Rect{},
 	}
 
-	ui.end_frame_and_render(ctx, !app_s.smoke_test)
+	ui.end_frame_and_render(ctx, !app_s.smoke_test && !live_resize)
+	if live_resize && !app_s.smoke_test {
+		platform.d3d11_wait_gpu_idle(app_s.host)
+	}
 }
 
 run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
@@ -1183,6 +1219,10 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	main_wid := app_s.main_wid
 	if !smoke {
 		_ = sdl3.AddEventWatch(live_resize_event_watch, &app_s)
+		_ = platform.install_resize_hook(&app_s.resize_hook, window)
+	}
+	defer if !smoke {
+		platform.uninstall_resize_hook(&app_s.resize_hook)
 	}
 
 has_active_media :: proc(app_s: ^App_State) -> bool {
@@ -1352,6 +1392,7 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 		save_peer_volumes_now(&app_s)
 	}
 	if !smoke {
+		platform.uninstall_resize_hook(&app_s.resize_hook)
 		sdl3.RemoveEventWatch(live_resize_event_watch, &app_s)
 		// Hide windows immediately on close so teardown never looks frozen on screen.
 		sdl3.HideWindow(window)
