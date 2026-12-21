@@ -243,3 +243,34 @@ test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
 		testing.expect(t, os.exists(p), p)
 	}
 }
+
+@(test)
+test_firewall_helpers_and_preference_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tmp_base, _ := os.temp_dir(context.temp_allocator)
+	data_dir, _ := filepath.join({tmp_base, "p2pshare_fw_pref_test"}, context.temp_allocator)
+	_ = os.remove_all(data_dir)
+	defer _ = os.remove_all(data_dir)
+
+	exe := `C:\Portable\P2PShare\P2PShare.exe`
+	verbatim := `\\?\C:\Portable\P2PShare\P2PShare.exe`
+
+	r1 := firewall_rule_name_for_exe(exe, context.temp_allocator)
+	r2 := firewall_rule_name_for_exe(verbatim, context.temp_allocator)
+	testing.expect(t, strings.has_prefix(r1, "P2PShare-UDP-v1-"), "rule name prefix")
+	testing.expect_value(t, len(r1), 16 + 24)
+	testing.expect_value(t, r1, r2)
+
+	testing.expect(t, is_firewall_access_denied("Acesso negado ao ActiveStore"), "pt-BR access denied")
+	testing.expect(t, is_firewall_access_denied("Access is denied (0x80070005)"), "en-US access denied")
+	testing.expect(t, !is_firewall_access_denied("Windows Firewall setup was canceled"), "cancel is not access denied")
+
+	testing.expect(t, !load_firewall_dismissed(data_dir, exe), "initially not dismissed")
+	save_firewall_dismissed(data_dir, verbatim, true)
+	testing.expect(t, load_firewall_dismissed(data_dir, exe), "saved preference matches normalized path")
+	testing.expect(t, !load_firewall_dismissed(data_dir, `D:\Other\P2PShare.exe`), "different exe path does not match")
+
+	save_firewall_dismissed(data_dir, exe, false)
+	testing.expect(t, !load_firewall_dismissed(data_dir, exe), "cleared preference")
+}

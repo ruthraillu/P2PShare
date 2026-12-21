@@ -2461,7 +2461,14 @@ render_firewall_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			}
 		}
 	}
-	if !open { app_s.fw_modal_open = false }
+	if !open && app_s.fw_modal_open {
+		app_s.fw_modal_open = false
+		if !busy {
+			if exe, eok := exe_path_for_app(app_s, context.temp_allocator); eok {
+				ops.save_firewall_dismissed(app_s.data_dir, exe, true)
+			}
+		}
+	}
 }
 
 render_room_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {

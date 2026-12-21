@@ -1,7 +1,9 @@
 package ops
 
+import "core:crypto/sha2"
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import win "core:sys/windows"
@@ -32,7 +34,7 @@ $name='P2PShare-UDP-v1-'+$hash
 function Get-AppRules([string]$Store) {
     @(Get-NetFirewallApplicationFilter -PolicyStore $Store | Where-Object {
         $_.Program -and [Environment]::ExpandEnvironmentVariables([string]$_.Program) -ieq $Program
-    } | ForEach-Object { Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $_ })
+    } | ForEach-Object { Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $_ } | Where-Object { $_ })
 }
 function Test-UdpRule($Rule) {
     $port=Get-NetFirewallPortFilter -AssociatedNetFirewallRule $Rule
@@ -61,6 +63,10 @@ if (-not $Apply) {
     try {
         $active=@(Get-AppRules 'ActiveStore')
         $profileList=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
+        if ($active.Count -eq 0) {
+            $active=@(Get-AppRules 'PersistentStore')
+            $profileList=@(Get-NetFirewallProfile -PolicyStore PersistentStore)
+        }
     } catch {
         $active=@(Get-AppRules 'PersistentStore')
         $profileList=@(Get-NetFirewallProfile -PolicyStore PersistentStore)
@@ -86,6 +92,94 @@ $restricted=@($profileList | Where-Object { [string]$_.Name -in @('Domain','Priv
 [pscustomobject]@{ configured=([bool]$configured -and $blocks.Count -eq 0 -and $restricted.Count -eq 0); app_udp_blocks=$blocks.Count; restricted_profiles=$restricted.Count; rule=$name } | ConvertTo-Json -Compress
 `
 
+normalize_firewall_exe_path :: proc(exe_path: string, allocator := context.temp_allocator) -> string {
+	p := strings.trim_space(exe_path)
+	if strings.has_prefix(p, `\\?\UNC\`) || strings.has_prefix(p, `\\?\unc\`) {
+		p = strings.concatenate({`\\`, p[8:]}, context.temp_allocator)
+	} else if strings.has_prefix(p, `\\?\`) {
+		p = p[4:]
+	}
+	if abs_p, err := filepath.abs(p, context.temp_allocator); err == nil && len(abs_p) > 0 {
+		p = abs_p
+	}
+	return strings.clone(p, allocator)
+}
+
+firewall_rule_name_for_exe :: proc(exe_path: string, allocator := context.allocator) -> string {
+	norm := normalize_firewall_exe_path(exe_path, context.temp_allocator)
+	low := strings.to_lower(norm, context.temp_allocator)
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, transmute([]u8)low)
+	digest: [sha2.DIGEST_SIZE_256]u8
+	sha2.final(&ctx, digest[:])
+	hex_digits := "0123456789ABCDEF"
+	buf: [24]u8
+	for i := 0; i < 12; i += 1 {
+		b := digest[i]
+		buf[i * 2 + 0] = hex_digits[b >> 4]
+		buf[i * 2 + 1] = hex_digits[b & 0x0f]
+	}
+	return strings.concatenate({"P2PShare-UDP-v1-", string(buf[:])}, allocator)
+}
+
+is_firewall_access_denied :: proc(err_text: string) -> bool {
+	if len(err_text) == 0 { return false }
+	low := strings.to_lower(err_text, context.temp_allocator)
+	return strings.contains(low, "access is denied") ||
+		strings.contains(low, "access denied") ||
+		strings.contains(low, "acesso negado") ||
+		strings.contains(low, "permissão negada") ||
+		strings.contains(low, "permissao negada") ||
+		strings.contains(low, "unauthorizedaccess") ||
+		strings.contains(low, "permissiondenied") ||
+		strings.contains(low, "0x80070005")
+}
+
+Firewall_Pref_Json :: struct {
+	executable: string `json:"executable"`,
+	dismissed:  bool   `json:"dismissed"`,
+}
+
+load_firewall_dismissed :: proc(data_dir, exe_path: string) -> bool {
+	if len(data_dir) == 0 || len(exe_path) == 0 { return false }
+	pref_path, _ := filepath.join({data_dir, "firewall-state.json"}, context.temp_allocator)
+	raw, err := os.read_entire_file(pref_path, context.temp_allocator)
+	if err != nil || len(raw) == 0 || len(raw) > 8192 { return false }
+	pref: Firewall_Pref_Json
+	if json.unmarshal(raw, &pref, .JSON, context.temp_allocator) != nil { return false }
+	if !pref.dismissed { return false }
+	a := normalize_firewall_exe_path(pref.executable, context.temp_allocator)
+	b := normalize_firewall_exe_path(exe_path, context.temp_allocator)
+	return strings.equal_fold(a, b)
+}
+
+save_firewall_dismissed :: proc(data_dir, exe_path: string, dismissed: bool) {
+	if len(data_dir) == 0 || len(exe_path) == 0 { return }
+	_ = os.make_directory_all(data_dir)
+	pref_path, _ := filepath.join({data_dir, "firewall-state.json"}, context.temp_allocator)
+	pref := Firewall_Pref_Json{
+		executable = normalize_firewall_exe_path(exe_path, context.temp_allocator),
+		dismissed  = dismissed,
+	}
+	if data, err := json.marshal(pref, {pretty = true}, context.temp_allocator); err == nil {
+		_ = os.write_entire_file(pref_path, data)
+	}
+}
+
+@(private)
+resolve_powershell_exe :: proc(allocator := context.temp_allocator) -> string {
+	sys_buf: [512]win.WCHAR
+	n := win.GetSystemDirectoryW(&sys_buf[0], u32(len(sys_buf)))
+	if n > 0 && n < u32(len(sys_buf)) {
+		if sys_dir, err := win.utf16_to_utf8(sys_buf[:n], context.temp_allocator); err == nil && len(sys_dir) > 0 {
+			ps, _ := filepath.join({sys_dir, "WindowsPowerShell", "v1.0", "powershell.exe"}, allocator)
+			return ps
+		}
+	}
+	return strings.clone("powershell.exe", allocator)
+}
+
 @(private)
 run_hidden_powershell :: proc(script: string, allocator := context.allocator) -> (stdout_text: string, exit_code: u32, ok: bool) {
 	sa := win.SECURITY_ATTRIBUTES{
@@ -99,7 +193,8 @@ run_hidden_powershell :: proc(script: string, allocator := context.allocator) ->
 	defer win.CloseHandle(read_pipe)
 	_ = win.SetHandleInformation(read_pipe, win.HANDLE_FLAG_INHERIT, 0)
 
-	cmd := strings.concatenate({"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"& { ", script, " }\""}, context.temp_allocator)
+	ps_exe := resolve_powershell_exe(context.temp_allocator)
+	cmd := strings.concatenate({"\"", ps_exe, "\" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"& { ", script, " }\""}, context.temp_allocator)
 	wcmd := win.utf8_to_wstring(cmd, context.temp_allocator)
 
 	si := win.STARTUPINFOW{
@@ -135,7 +230,8 @@ run_hidden_powershell :: proc(script: string, allocator := context.allocator) ->
 }
 
 query_firewall_status :: proc(exe_path: string, apply: bool = false, allocator := context.allocator) -> Firewall_Status {
-	escaped_exe, _ := strings.replace_all(exe_path, `'`, `''`, context.temp_allocator)
+	norm_exe := normalize_firewall_exe_path(exe_path, context.temp_allocator)
+	escaped_exe, _ := strings.replace_all(norm_exe, `'`, `''`, context.temp_allocator)
 	script := strings.concatenate({"$fn = { ", FIREWALL_PS_BODY, " }; & $fn -Program '", escaped_exe, "' -Apply:", apply ? "$true" : "$false"}, context.temp_allocator)
 	raw, code, ok := run_hidden_powershell(script, context.temp_allocator)
 	if !ok || code != 0 {
@@ -187,8 +283,9 @@ launch_firewall_configurator :: proc() -> bool {
 }
 
 apply_and_check_firewall :: proc(exe_path: string, hwnd: win.HWND = nil, allocator := context.allocator) -> Firewall_Status {
+	norm_exe := normalize_firewall_exe_path(exe_path, context.temp_allocator)
 	w_verb := win.utf8_to_wstring("runas", context.temp_allocator)
-	w_exe := win.utf8_to_wstring(exe_path, context.temp_allocator)
+	w_exe := win.utf8_to_wstring(norm_exe, context.temp_allocator)
 	w_args := win.utf8_to_wstring("--configure-firewall", context.temp_allocator)
 
 	sei := win.SHELLEXECUTEINFOW{
@@ -206,9 +303,10 @@ apply_and_check_firewall :: proc(exe_path: string, hwnd: win.HWND = nil, allocat
 			err     = strings.clone("Windows Firewall setup was canceled or failed to start", allocator),
 		}
 	}
+	helper_ok := false
+	exit_code: win.DWORD = 1
 	if sei.hProcess != nil {
 		wait_rc := win.WaitForSingleObject(sei.hProcess, 45_000)
-		exit_code: win.DWORD = 1
 		_ = win.GetExitCodeProcess(sei.hProcess, &exit_code)
 		win.CloseHandle(sei.hProcess)
 		if wait_rc == win.WAIT_TIMEOUT {
@@ -217,8 +315,22 @@ apply_and_check_firewall :: proc(exe_path: string, hwnd: win.HWND = nil, allocat
 				err     = strings.clone("Windows Firewall setup timed out after 45 seconds", allocator),
 			}
 		}
+		helper_ok = wait_rc == win.WAIT_OBJECT_0 && exit_code == 0
 	}
-	return query_firewall_status(exe_path, false, allocator)
+	// A zero exit code from the elevated helper already verified the rule with admin rights.
+	// Re-querying ActiveStore from an unelevated process can return empty/denied on some Windows setups.
+	if helper_ok {
+		return Firewall_Status{
+			checked    = true,
+			configured = true,
+			rule       = firewall_rule_name_for_exe(norm_exe, allocator),
+		}
+	}
+	st := query_firewall_status(norm_exe, false, allocator)
+	if !st.configured && len(st.err) == 0 {
+		st.err = fmt.aprintf("Windows Firewall setup did not confirm the rule (exit code %d)", exit_code, allocator = allocator)
+	}
+	return st
 }
 
 configure_firewall_cli :: proc() -> bool {

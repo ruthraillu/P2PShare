@@ -397,14 +397,20 @@ poll_app_state :: proc(app_s: ^App_State) {
 		ops.destroy_firewall_status(&app_s.fw_status)
 		app_s.fw_status = fw_res
 		if was_auto && !app_s.fw_status.configured {
-			if !strings.contains(app_s.fw_status.err, "Access is denied") &&
-			   !strings.contains(app_s.fw_status.err, "Acesso negado") {
+			if !ops.is_firewall_access_denied(app_s.fw_status.err) {
 				app_s.fw_modal_open = true
 			}
 		}
 		if was_applying && app_s.fw_status.configured {
+			if exe, eok := exe_path_for_app(app_s, context.temp_allocator); eok {
+				ops.save_firewall_dismissed(app_s.data_dir, exe, true)
+			}
 			app_s.fw_modal_open = false
 			ui.toast_push(&app_s.toasts, "Firewall", config.tr(app_s.cfg.language, .Firewall_Ok), .Success)
+		} else if app_s.fw_status.configured {
+			if exe, eok := exe_path_for_app(app_s, context.temp_allocator); eok {
+				ops.save_firewall_dismissed(app_s.data_dir, exe, true)
+			}
 		}
 	}
 
@@ -1176,7 +1182,11 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		app_s.active_dialog = .Onboarding
 	}
 
-	start_firewall_check(&app_s, true)
+	fw_auto_check := true
+	if exe, eok := exe_path_for_app(&app_s, context.temp_allocator); eok && ops.load_firewall_dismissed(app_s.data_dir, exe) {
+		fw_auto_check = false
+	}
+	start_firewall_check(&app_s, fw_auto_check)
 
 	cur_arrow := sdl3.CreateSystemCursor(.DEFAULT)
 	cur_hand  := sdl3.CreateSystemCursor(.POINTER)
