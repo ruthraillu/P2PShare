@@ -1233,3 +1233,63 @@ test_reconcile_roster_clears_stale_watching :: proc(t: ^testing.T) {
 	})
 	testing.expect(t, !("peer1" in s.watching), "stopping share clears peer from s.watching")
 }
+
+@(test)
+test_session_poll_snapshot_sorts_members_and_viewers_by_username :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	s: Session
+	s.allocator = context.allocator
+	s.in_room = true
+	s.local_id = strings.clone("id_c", context.allocator)
+	s.status = strings.clone("ok", context.allocator)
+	s.members = make([dynamic]Remote_Member_Wire, context.allocator)
+	s.peers = make(map[string]Peer_Conn, 4, context.allocator)
+	s.watching = make(map[string]bool, 4, context.allocator)
+	s.viewers = make(map[string]bool, 4, context.allocator)
+	s.peer_viewers = make(map[string][]string, 4, context.allocator)
+	s.stream_info = make(map[string]Stream_Info, 4, context.allocator)
+	s.peer_avatar_epochs = make(map[string]u64, 4, context.allocator)
+	s.peer_preview_epochs = make(map[string]u64, 4, context.allocator)
+	defer {
+		delete(s.local_id, context.allocator)
+		delete(s.status, context.allocator)
+		for m in s.members {
+			delete(m.id, context.allocator)
+			delete(m.name, context.allocator)
+		}
+		delete(s.members)
+		delete(s.peers)
+		delete(s.watching)
+		for k in s.viewers { delete(k, context.allocator) }
+		delete(s.viewers)
+		delete(s.peer_viewers)
+		delete(s.stream_info)
+		delete(s.peer_avatar_epochs)
+		delete(s.peer_preview_epochs)
+	}
+
+	append(&s.members,
+		Remote_Member_Wire{id = strings.clone("id_c", context.allocator), name = strings.clone("zoe", context.allocator)},
+		Remote_Member_Wire{id = strings.clone("id_b", context.allocator), name = strings.clone("Bob", context.allocator)},
+		Remote_Member_Wire{id = strings.clone("id_a2", context.allocator), name = strings.clone("alice", context.allocator)},
+		Remote_Member_Wire{id = strings.clone("id_a1", context.allocator), name = strings.clone("Alice", context.allocator)},
+	)
+	s.viewers[strings.clone("id_b", context.allocator)] = true
+	s.viewers[strings.clone("id_a2", context.allocator)] = true
+	s.viewers[strings.clone("id_a1", context.allocator)] = true
+
+	snap := session_poll_snapshot(&s)
+	defer destroy_session_snapshot(&snap)
+
+	testing.expect_value(t, len(snap.members), 4)
+	testing.expect_value(t, snap.members[0].id, "id_a1")
+	testing.expect_value(t, snap.members[1].id, "id_a2")
+	testing.expect_value(t, snap.members[2].id, "id_b")
+	testing.expect_value(t, snap.members[3].id, "id_c")
+
+	testing.expect_value(t, len(snap.members[3].viewers), 3)
+	testing.expect_value(t, snap.members[3].viewers[0], "id_a1")
+	testing.expect_value(t, snap.members[3].viewers[1], "id_a2")
+	testing.expect_value(t, snap.members[3].viewers[2], "id_b")
+}

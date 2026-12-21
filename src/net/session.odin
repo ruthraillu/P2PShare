@@ -6,6 +6,7 @@ import "core:crypto"
 import "core:crypto/ed25519"
 import "core:encoding/json"
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -660,7 +661,51 @@ session_poll_snapshot :: proc(s: ^Session, allocator := context.allocator) -> Se
 		}
 		append(&snap.members, ms)
 	}
+
+	{
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		sort_members_by_name(snap.members[:])
+		for &ms in snap.members {
+			if len(ms.viewers) <= 1 { continue }
+			Viewer_Sort_Entry :: struct {
+				id:       string,
+				sort_key: string,
+			}
+			entries := make([]Viewer_Sort_Entry, len(ms.viewers), context.temp_allocator)
+			for vid, i in ms.viewers {
+				vname := vid
+				for m in s.members {
+					if m.id == vid && len(strings.trim_space(m.name)) > 0 {
+						vname = m.name
+						break
+					}
+				}
+				entries[i] = Viewer_Sort_Entry{
+					id       = vid,
+					sort_key = strings.to_lower(strings.trim_space(vname), context.temp_allocator),
+				}
+			}
+			slice.sort_by(entries, proc(a, b: Viewer_Sort_Entry) -> bool {
+				if a.sort_key != b.sort_key { return a.sort_key < b.sort_key }
+				return a.id < b.id
+			})
+			for e, i in entries {
+				ms.viewers[i] = e.id
+			}
+		}
+	}
 	return snap
+}
+
+sort_members_by_name :: proc(members: []Member_Snapshot) {
+	if len(members) <= 1 { return }
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	slice.sort_by(members, proc(a, b: Member_Snapshot) -> bool {
+		na := strings.to_lower(strings.trim_space(a.name), context.temp_allocator)
+		nb := strings.to_lower(strings.trim_space(b.name), context.temp_allocator)
+		if na != nb { return na < nb }
+		return a.id < b.id
+	})
 }
 
 destroy_session_snapshot :: proc(snap: ^Session_Snapshot, allocator := context.allocator) {
