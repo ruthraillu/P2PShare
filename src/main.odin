@@ -134,8 +134,9 @@ App_State :: struct {
 	selected_source_idx: int,
 	picker_sources:      [dynamic]platform.Capture_Source,
 	source_thumbs:       map[u64]ui.Texture_Handle,
-	focus_peer:          string,
-	solo_mode:           bool,
+	focus_peer:             string,
+	solo_mode:              bool,
+	focus_missing_since_ms: u64,
 	notice:              string,
 	detached:            [dynamic]^Detached_Window,
 
@@ -1229,6 +1230,7 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 						delete(app_s.focus_peer)
 						app_s.focus_peer = ""
 						app_s.solo_mode = false
+						app_s.focus_missing_since_ms = 0
 					}
 				} else {
 					ui.process_sdl_event(&ctx, &event)

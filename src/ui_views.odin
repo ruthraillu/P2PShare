@@ -357,10 +357,12 @@ toggle_watch_peer :: proc(app_s: ^App_State, peer_id: string, watch: bool) {
 	if watch {
 		delete(app_s.focus_peer)
 		app_s.focus_peer = strings.clone(peer_id)
+		app_s.focus_missing_since_ms = 0
 	} else if app_s.focus_peer == peer_id {
 		delete(app_s.focus_peer)
 		app_s.focus_peer = ""
 		app_s.solo_mode = false
+		app_s.focus_missing_since_ms = 0
 		if app_s.fullscreen { app_s.fullscreen = false }
 	}
 }
@@ -1074,6 +1076,7 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						if app_s.solo_mode && member.sharing && member.id != app_s.focus_peer {
 							delete(app_s.focus_peer)
 							app_s.focus_peer = strings.clone(member.id)
+							app_s.focus_missing_since_ms = 0
 							if !is_local {
 								net.session_set_watching(&app_s.session, member.id, true)
 							}
@@ -1577,6 +1580,7 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			}
 			mode_labels := []string{config.tr(lang, .Grid_View), config.tr(lang, .Focus_View), config.tr(lang, .Solo_View)}
 			if ui.segmented_control(ctx, "##top_view_mode", mode_labels, &view_idx) {
+				app_s.focus_missing_since_ms = 0
 				if view_idx == 0 {
 					delete(app_s.focus_peer)
 					app_s.focus_peer = ""
@@ -1691,6 +1695,7 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				delete(app_s.focus_peer)
 				app_s.focus_peer = ""
 				app_s.solo_mode = false
+				app_s.focus_missing_since_ms = 0
 			}
 		}
 
@@ -1829,6 +1834,7 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						if app_s.solo_mode && member.sharing && member.id != app_s.focus_peer {
 							delete(app_s.focus_peer)
 							app_s.focus_peer = strings.clone(member.id)
+							app_s.focus_missing_since_ms = 0
 							if !is_local {
 								net.session_set_watching(&app_s.session, member.id, true)
 							}
@@ -1923,7 +1929,7 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 
 			tiles := collect_stream_tiles(app_s, context.temp_allocator)
 			n := len(tiles)
-			if n == 0 {
+			if n == 0 && !(app_s.solo_mode && len(app_s.focus_peer) > 0) {
 				if clay.UI()({
 					layout = {
 						sizing          = {width = clay.SizingGrow(), height = clay.SizingGrow()},
@@ -1942,6 +1948,7 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				}
 			} else {
 				focus_idx := -1
+				hold_solo_reconnect := false
 				if len(app_s.focus_peer) > 0 {
 					for item, idx in tiles {
 						if item.peer_id == app_s.focus_peer {
@@ -1949,15 +1956,27 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							break
 						}
 					}
-					if focus_idx < 0 {
-						delete(app_s.focus_peer)
-						if app_s.solo_mode && n > 0 {
-							app_s.focus_peer = strings.clone(tiles[0].peer_id)
-							focus_idx = 0
+					if focus_idx >= 0 {
+						app_s.focus_missing_since_ms = 0
+					} else if app_s.solo_mode {
+						now_ms := sdl3.GetTicks()
+						if app_s.focus_missing_since_ms == 0 {
+							app_s.focus_missing_since_ms = now_ms
+						}
+						if now_ms - app_s.focus_missing_since_ms < 5000 {
+							hold_solo_reconnect = true
 						} else {
+							app_s.focus_missing_since_ms = 0
+							delete(app_s.focus_peer)
 							app_s.focus_peer = ""
 							app_s.solo_mode = false
+							app_s.fullscreen = false
 						}
+					} else {
+						app_s.focus_missing_since_ms = 0
+						delete(app_s.focus_peer)
+						app_s.focus_peer = ""
+						app_s.solo_mode = false
 					}
 				} else if app_s.solo_mode && n > 0 {
 					app_s.focus_peer = strings.clone(tiles[0].peer_id)
@@ -1965,7 +1984,22 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				}
 
 				gap: f32 = 4
-				if focus_idx >= 0 {
+				if hold_solo_reconnect {
+					if clay.UI()({
+						layout = {
+							sizing          = {width = clay.SizingGrow(), height = clay.SizingGrow()},
+							childGap        = 8,
+							childAlignment  = {x = .Center, y = .Center},
+							layoutDirection = .TopToBottom,
+						},
+						backgroundColor = p.bg_0,
+					}) {
+						clay.TextDynamic(config.tr(lang, .Reconnecting_Stream), clay.TextElementConfig{
+							textColor = p.text_secondary,
+							fontSize  = m.font_size_md,
+						})
+					}
+				} else if focus_idx >= 0 {
 					if app_s.solo_mode {
 						render_stream_tile(app_s, ctx, tiles[focus_idx], focus_idx, avail_w, avail_h, false, true)
 					} else {

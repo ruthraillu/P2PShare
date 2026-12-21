@@ -46,6 +46,7 @@ Tr_Key :: enum {
 	Watch_Screen,
 	Stop_Watching,
 	Waiting_Preview,
+	Reconnecting_Stream,
 	Show_Window,
 	Standby_Status,
 	Sharing_Local,
@@ -309,6 +310,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Watch_Screen:            return pt ? "Assistir tela" : "Watch screen"
 	case .Stop_Watching:           return pt ? "Parar de assistir" : "Stop watching"
 	case .Waiting_Preview:         return pt ? "Aguardando prévia" : "Waiting for preview"
+	case .Reconnecting_Stream:     return pt ? "Reconectando..." : "Reconnecting..."
 	case .Show_Window:             return pt ? "Mostrar janela" : "Show window"
 	case .Standby_Status:          return pt ? "Em espera — aguardando janela do grupo" : "Standby — waiting for group window"
 	case .Sharing_Local:           return pt ? "Transmitindo tela" : "Broadcasting screen"

@@ -17,6 +17,7 @@ STUN_GOOGLE     :: "stun:stun.l.google.com:19302"
 MAX_QUEUED_VIDEO_FRAMES  :: 24
 MAX_QUEUED_VIDEO_BYTES   :: 8 * 1024 * 1024
 MAX_QUEUED_AUDIO_PACKETS :: 64
+PC_ROSTER_GRACE          :: 6 * time.Second
 
 VIDEO_TRACK_SDP :: "m=video 9 UDP/TLS/RTP/SAVPF 102 103 127 121 108 109\r\n" +
 	"c=IN IP4 0.0.0.0\r\n" +
@@ -132,6 +133,7 @@ Peer_Conn :: struct {
 	gathering_complete:   bool,
 	remote_desc_set:      bool,
 	created_at:           time.Tick,
+	absent_since:         time.Tick,
 	retry_count:          int,
 	retry_at:             time.Tick,
 	pending_local_cands:  [dynamic]string,
@@ -977,10 +979,10 @@ on_pc_state :: proc "c" (pc: c.int, state: Rtc_State, ptr: rawptr) {
 				p.retry_count = 0
 				p.retry_at = {}
 				log_state = fmt.tprintf("peer=%s state=Connected path=%s", cb.peer_id[:min(len(cb.peer_id), 12)], path_ver)
-			} else if state == .Failed || state == .Disconnected {
-				if p.retry_at._nsec == 0 {
-					delay_s := min(2 << u32(min(p.retry_count, 3)), 15)
-					p.retry_at = time.Tick{_nsec = now._nsec + i64(time.Duration(delay_s) * time.Second)}
+			} else if state == .Failed || state == .Disconnected || state == .Closed {
+				if p.absent_since._nsec == 0 && p.retry_at._nsec == 0 {
+					delay := state == .Closed ? 200 * time.Millisecond : time.Duration(min(2 << u32(min(p.retry_count, 3)), 15)) * time.Second
+					p.retry_at = time.Tick{_nsec = now._nsec + i64(delay)}
 				}
 				log_state = fmt.tprintf("peer=%s state=%v", cb.peer_id[:min(len(cb.peer_id), 12)], state)
 			}
@@ -1707,11 +1709,25 @@ session_poll_video_rtp :: proc(s: ^Session) {
 	actions := make([dynamic]Poll_Action, context.temp_allocator)
 	sdp_flushes := make([dynamic]Sdp_Flush, context.temp_allocator)
 	retries := make([dynamic]Retry_Peer, context.temp_allocator)
+	stale_pcs := make([dynamic]Peer_Conn, context.temp_allocator)
+	viewers_changed := false
 	gen := u64(0)
 
 	sync.mutex_lock(&s.mu)
 	gen = s.generation
 	for peer_id, &p in s.peers {
+		if p.absent_since._nsec != 0 && (!p.connected || time.tick_diff(p.absent_since, now) >= PC_ROSTER_GRACE) {
+			append(&stale_pcs, p)
+			k_p, _ := delete_key(&s.peers, peer_id)
+			delete(k_p, s.allocator)
+			if peer_id in s.viewers {
+				kv, _ := delete_key(&s.viewers, peer_id)
+				delete(kv, s.allocator)
+				viewers_changed = true
+			}
+			remove_peer_cached_state_locked(s, peer_id)
+			continue
+		}
 		// Flush local SDP if STUN gathering takes longer than 1.5s.
 		if !p.local_sdp_sent && len(p.local_sdp_kind) > 0 && time.tick_diff(p.created_at, now) >= 1500 * time.Millisecond {
 			p.local_sdp_sent = true
@@ -1724,17 +1740,19 @@ session_poll_video_rtp :: proc(s: ^Session) {
 			})
 		}
 		// Schedule retry if peer stays disconnected for > 15s after creation, or execute due retry.
-		if !p.connected && p.retry_at._nsec == 0 && time.tick_diff(p.created_at, now) >= 15 * time.Second {
-			delay_s := min(2 << u32(min(p.retry_count, 3)), 15)
-			p.retry_at = time.Tick{_nsec = now._nsec + i64(time.Duration(delay_s) * time.Second)}
-		}
-		if !p.connected && p.retry_at._nsec != 0 && now._nsec >= p.retry_at._nsec && s.in_room {
-			p.retry_at = {}
-			append(&retries, Retry_Peer{
-				peer_id        = strings.clone(peer_id, context.temp_allocator),
-				remote_session = strings.clone(p.remote_session, context.temp_allocator),
-				retry_count    = p.retry_count + 1,
-			})
+		if p.absent_since._nsec == 0 {
+			if !p.connected && p.retry_at._nsec == 0 && time.tick_diff(p.created_at, now) >= 15 * time.Second {
+				delay_s := min(2 << u32(min(p.retry_count, 3)), 15)
+				p.retry_at = time.Tick{_nsec = now._nsec + i64(time.Duration(delay_s) * time.Second)}
+			}
+			if !p.connected && p.retry_at._nsec != 0 && now._nsec >= p.retry_at._nsec && s.in_room {
+				p.retry_at = {}
+				append(&retries, Retry_Peer{
+					peer_id        = strings.clone(peer_id, context.temp_allocator),
+					remote_session = strings.clone(p.remote_session, context.temp_allocator),
+					retry_count    = p.retry_count + 1,
+				})
+			}
 		}
 
 		if p.video_tr > 0 && p.video_open && (peer_id in s.watching) {
@@ -1757,6 +1775,20 @@ session_poll_video_rtp :: proc(s: ^Session) {
 	}
 	sync.mutex_unlock(&s.mu)
 
+	for &sp in stale_pcs {
+		if sp.pc > 0 {
+			_ = rtcClosePeerConnection(sp.pc)
+			_ = rtcDeletePeerConnection(sp.pc)
+		}
+		if sp.cb_ctx != nil {
+			delete(sp.cb_ctx.peer_id, s.allocator)
+			free(sp.cb_ctx, s.allocator)
+		}
+		destroy_peer_conn_fields(&sp, s.allocator)
+	}
+	if viewers_changed {
+		broadcast_viewer_list(s)
+	}
 	for sf in sdp_flushes {
 		send_local_sdp_now(s, gen, sf.peer_id, sf.pc, sf.kind, sf.to_session, sf.attempt_token)
 	}
@@ -2269,14 +2301,34 @@ reconcile_roster :: proc(s: ^Session, gen: u64, members: []Remote_Member_Wire) {
 		})
 	}
 
-	// Identify stale peers to tear down outside the lock.
+	// Keep connected P2P peers alive across signaling reconnects / brief roster blips.
+	now := time.tick_now()
 	viewers_changed := false
 	for peer_id, &p in s.peers {
-		keep := false
-		for m in members {
-			if m.id == peer_id && m.id != s.local_id && m.session == p.remote_session {
-				keep = true
+		found_idx := -1
+		for m, mi in members {
+			if m.id == peer_id && m.id != s.local_id {
+				found_idx = mi
 				break
+			}
+		}
+		keep := false
+		if found_idx >= 0 {
+			m := members[found_idx]
+			p.absent_since = {}
+			if m.session == p.remote_session {
+				keep = true
+			} else if p.connected {
+				delete(p.remote_session, alloc)
+				p.remote_session = strings.clone(m.session, alloc)
+				keep = true
+			}
+		} else if p.connected {
+			if p.absent_since._nsec == 0 {
+				p.absent_since = now
+			}
+			if time.tick_diff(p.absent_since, now) < PC_ROSTER_GRACE {
+				keep = true
 			}
 		}
 		if !keep {
@@ -2336,13 +2388,12 @@ handle_signaling_text :: proc(s: ^Session, gen: u64, raw: string) {
 		if json.unmarshal(transmute([]u8)raw, &w, .JSON, context.temp_allocator) != nil { return }
 		if w.protocol != 1 || w.id != s.local_id { return }
 
-		session_changed := false
 		sync.mutex_lock(&s.mu)
 		if s.generation != gen {
 			sync.mutex_unlock(&s.mu)
 			return
 		}
-		session_changed = len(s.own_session) > 0 && s.own_session != w.session && len(s.peers) > 0
+		// Keep healthy P2P connections alive across signaling WS reconnects; reconcile_roster updates remote_session.
 		delete(s.own_session, s.allocator)
 		s.own_session = strings.clone(w.session, s.allocator)
 		s.in_room = true
@@ -2354,9 +2405,6 @@ handle_signaling_text :: proc(s: ^Session, gen: u64, raw: string) {
 		sh := s.share_h
 		sc := strings.clone(s.share_codec, context.temp_allocator)
 		sync.mutex_unlock(&s.mu)
-		if session_changed {
-			close_all_peers(s)
-		}
 
 		session_wake(s)
 		Name_Msg :: struct {
