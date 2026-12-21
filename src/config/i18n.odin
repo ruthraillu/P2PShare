@@ -41,6 +41,7 @@ Tr_Key :: enum {
 	Toggle_Rail_Tip,
 	Expand_Rail_Tip,
 	Collapse_Rail_Tip,
+	Reset_Rail_Width_Tip,
 	// Stage & Stream Tile
 	No_Screens_Shared,
 	Watch_Screen,
@@ -306,6 +307,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Toggle_Rail_Tip:         return pt ? "Alternar barra de usuários" : "Toggle users rail"
 	case .Expand_Rail_Tip:         return pt ? "Expandir usuários" : "Expand members"
 	case .Collapse_Rail_Tip:       return pt ? "Recolher para ícones" : "Collapse to icons"
+	case .Reset_Rail_Width_Tip:    return pt ? "Redefinir largura padrão" : "Reset default width"
 	case .No_Screens_Shared:       return pt ? "Nenhuma tela compartilhada ainda. Use Compartilhar tela para começar." : "No screens shared yet. Use Share screen to start."
 	case .Watch_Screen:            return pt ? "Assistir tela" : "Watch screen"
 	case .Stop_Watching:           return pt ? "Parar de assistir" : "Stop watching"

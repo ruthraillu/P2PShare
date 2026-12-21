@@ -939,6 +939,7 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			layout = {
 				sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(hdr_h)},
 				padding         = expanded ? clay.Padding{left = 10, right = 6} : clay.Padding{},
+				childGap        = expanded ? 2 : 0,
 				childAlignment  = expanded ? clay.ChildAlignment{y = .Center} : clay.ChildAlignment{x = .Center, y = .Center},
 				layoutDirection = .LeftToRight,
 			},
@@ -951,6 +952,14 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					wrapMode  = .None,
 				})
 				if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+				rst_sig := ui.icon_button(ctx, "##rail_reset_w", ui.ICON_REFRESH_CW, .Ghost, 24)
+				if ui.hovering(rst_sig) {
+					ui.tooltip(ctx, rst_sig.key, config.tr(lang, .Reset_Rail_Width_Tip))
+				}
+				if ui.clicked(rst_sig) {
+					app_s.cfg.window.rail_width = 202
+					persist_config_now(app_s)
+				}
 				col_sig := ui.icon_button(ctx, "##rail_collapse", ui.ICON_CHEVRON_LEFT, .Ghost, 24)
 				if ui.hovering(col_sig) {
 					ui.tooltip(ctx, col_sig.key, config.tr(lang, .Collapse_Rail_Tip))
@@ -972,116 +981,125 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		// Scrollable Members List
 		if ui.scroll_area(ctx, "##member_scroll", &app_s.member_scroll, 0) {
 			if app_s.snap.in_room {
-				for member, idx in app_s.snap.members {
-					is_local := member.id == app_s.snap.local_id
-					row_key, _ := ui.key_from_string(fmt.tprintf("##member_row_%d", idx))
-					row_sig := ui.signal_from_key(ctx, row_key)
-					row_bg := ui.hovering(row_sig) ? p.bg_3 : (app_s.solo_mode && member.id == app_s.focus_peer ? p.bg_2 : [4]f32{0, 0, 0, 0})
+				// Single wrapper removes scroll_area's default inter-item gap so vertical gap matches ~5px horizontal padding.
+				if clay.UI()({
+					layout = {
+						sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+						childGap        = expanded ? u16(max(m.gap, 0)) : 5,
+						layoutDirection = .TopToBottom,
+					},
+				}) {
+					for member, idx in app_s.snap.members {
+						is_local := member.id == app_s.snap.local_id
+						row_key, _ := ui.key_from_string(fmt.tprintf("##member_row_%d", idx))
+						row_sig := ui.signal_from_key(ctx, row_key)
+						row_bg := ui.hovering(row_sig) ? p.bg_3 : (app_s.solo_mode && member.id == app_s.focus_peer ? p.bg_2 : [4]f32{0, 0, 0, 0})
 
-					raw_name := member.name
-					if is_local {
-						raw_name = len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : config.tr(lang, .You_Fallback)
-					}
-					av_tex, av_uv := peer_avatar_tex(app_s, member.id, is_local)
-					dot_col := member.sharing ? p.success : [4]f32{0, 0, 0, 0}
+						raw_name := member.name
+						if is_local {
+							raw_name = len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : config.tr(lang, .You_Fallback)
+						}
+						av_tex, av_uv := peer_avatar_tex(app_s, member.id, is_local)
+						dot_col := member.sharing ? p.success : [4]f32{0, 0, 0, 0}
 
-					if expanded {
-						if clay.UI(ui.clay_id(row_key))({
-							layout = {
-								sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(54 * m.scale))},
-								padding         = {left = 8, right = 8, top = 4, bottom = 4},
-								childGap        = 10,
-								childAlignment  = {y = .Center},
-								layoutDirection = .LeftToRight,
-							},
-							backgroundColor = row_bg,
-							cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
-						}) {
-							_ = ui.avatar(ctx, fmt.tprintf("##m_av_%d", idx), av_tex, initials_for(raw_name), math.round(42 * m.scale), av_uv, dot_col)
-
-							if clay.UI()({
+						if expanded {
+							if clay.UI(ui.clay_id(row_key))({
 								layout = {
-									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-									childGap        = 1,
-									layoutDirection = .TopToBottom,
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(54 * m.scale))},
+									padding         = {left = 8, right = 8, top = 4, bottom = 4},
+									childGap        = 10,
+									childAlignment  = {y = .Center},
+									layoutDirection = .LeftToRight,
 								},
-								clip = {horizontal = true},
+								backgroundColor = row_bg,
+								cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
 							}) {
-								if is_local {
-									clay.TextDynamic(fmt.tprintf("%s%s", raw_name, config.tr(lang, .You_Tag)), clay.TextElementConfig{
-										textColor = p.text_primary,
-										fontSize  = m.font_size_sm,
-										wrapMode  = .None,
-									})
-								} else if nick, has_nick := peer_nickname_lookup(app_s, member.id); has_nick {
-									if clay.UI()({
-										layout = {
-											sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-											layoutDirection = .LeftToRight,
-										},
-										clip = {horizontal = true},
-									}) {
+								_ = ui.avatar(ctx, fmt.tprintf("##m_av_%d", idx), av_tex, initials_for(raw_name), math.round(42 * m.scale), av_uv, dot_col)
+
+								if clay.UI()({
+									layout = {
+										sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+										childGap        = 1,
+										layoutDirection = .TopToBottom,
+									},
+									clip = {horizontal = true},
+								}) {
+									if is_local {
+										clay.TextDynamic(fmt.tprintf("%s%s", raw_name, config.tr(lang, .You_Tag)), clay.TextElementConfig{
+											textColor = p.text_primary,
+											fontSize  = m.font_size_sm,
+											wrapMode  = .None,
+										})
+									} else if nick, has_nick := peer_nickname_lookup(app_s, member.id); has_nick {
+										if clay.UI()({
+											layout = {
+												sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+												layoutDirection = .LeftToRight,
+											},
+											clip = {horizontal = true},
+										}) {
+											clay.TextDynamic(raw_name, clay.TextElementConfig{
+												textColor = p.text_primary,
+												fontSize  = m.font_size_sm,
+												wrapMode  = .None,
+											})
+											clay.TextDynamic(fmt.tprintf(" (%s)", nick), clay.TextElementConfig{
+												textColor = p.text_secondary,
+												fontSize  = m.font_size_xs,
+												wrapMode  = .None,
+											})
+										}
+										if ui.hovering(row_sig) {
+											ui.tooltip(ctx, row_key, fmt.tprintf("%s (%s)", raw_name, nick))
+										}
+									} else {
 										clay.TextDynamic(raw_name, clay.TextElementConfig{
 											textColor = p.text_primary,
 											fontSize  = m.font_size_sm,
 											wrapMode  = .None,
 										})
-										clay.TextDynamic(fmt.tprintf(" (%s)", nick), clay.TextElementConfig{
-											textColor = p.text_secondary,
+									}
+									if member.sharing {
+										clay.TextDynamic(config.tr(lang, .Sharing_Screen), clay.TextElementConfig{
+											textColor = p.success,
 											fontSize  = m.font_size_xs,
 											wrapMode  = .None,
 										})
 									}
-									if ui.hovering(row_sig) {
-										ui.tooltip(ctx, row_key, fmt.tprintf("%s (%s)", raw_name, nick))
-									}
-								} else {
-									clay.TextDynamic(raw_name, clay.TextElementConfig{
-										textColor = p.text_primary,
-										fontSize  = m.font_size_sm,
-										wrapMode  = .None,
-									})
 								}
-								if member.sharing {
-									clay.TextDynamic(config.tr(lang, .Sharing_Screen), clay.TextElementConfig{
-										textColor = p.success,
-										fontSize  = m.font_size_xs,
-										wrapMode  = .None,
-									})
-								}
-							}
-						}
-					} else {
-						if clay.UI(ui.clay_id(row_key))({
-							layout = {
-								sizing         = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(42 * m.scale))},
-								childAlignment = {x = .Center, y = .Center},
-							},
-							backgroundColor = row_bg,
-							cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
-						}) {
-							_ = ui.avatar(ctx, fmt.tprintf("##m_av_%d", idx), av_tex, initials_for(raw_name), math.round(34 * m.scale), av_uv, dot_col)
-						}
-						if ui.hovering(row_sig) {
-							tip_name := format_peer_label(app_s, member.id, raw_name, is_local)
-							if member.sharing {
-								ui.tooltip(ctx, row_key, fmt.tprintf("%s — %s", tip_name, config.tr(lang, .Sharing_Screen)))
-							} else {
-								ui.tooltip(ctx, row_key, tip_name)
-							}
-						}
-					}
-
-					if ui.clicked(row_sig) {
-						if app_s.solo_mode && member.sharing && member.id != app_s.focus_peer {
-							delete(app_s.focus_peer)
-							app_s.focus_peer = strings.clone(member.id)
-							app_s.focus_missing_since_ms = 0
-							if !is_local {
-								net.session_set_watching(&app_s.session, member.id, true)
 							}
 						} else {
-							open_profile_viewer(app_s, member.id, raw_name, member.sharing)
+							if clay.UI(ui.clay_id(row_key))({
+								layout = {
+									sizing         = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(34 * m.scale))},
+									childAlignment = {x = .Center, y = .Center},
+								},
+								backgroundColor = row_bg,
+								cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
+							}) {
+								_ = ui.avatar(ctx, fmt.tprintf("##m_av_%d", idx), av_tex, initials_for(raw_name), math.round(34 * m.scale), av_uv, dot_col)
+							}
+							if ui.hovering(row_sig) {
+								tip_name := format_peer_label(app_s, member.id, raw_name, is_local)
+								if member.sharing {
+									ui.tooltip(ctx, row_key, fmt.tprintf("%s — %s", tip_name, config.tr(lang, .Sharing_Screen)))
+								} else {
+									ui.tooltip(ctx, row_key, tip_name)
+								}
+							}
+						}
+
+						if ui.clicked(row_sig) {
+							if app_s.solo_mode && member.sharing && member.id != app_s.focus_peer {
+								delete(app_s.focus_peer)
+								app_s.focus_peer = strings.clone(member.id)
+								app_s.focus_missing_since_ms = 0
+								if !is_local {
+									net.session_set_watching(&app_s.session, member.id, true)
+								}
+							} else {
+								open_profile_viewer(app_s, member.id, raw_name, member.sharing)
+							}
 						}
 					}
 				}
@@ -1115,7 +1133,7 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						clay.TextDynamic(fmt.tprintf("# %s", rm_name), clay.TextElementConfig{
 							textColor = p.text_primary,
 							fontId    = ui.FONT_ID_MONO,
-							fontSize  = m.font_size_sm,
+							fontSize  = m.font_size_md,
 							wrapMode  = .None,
 						})
 						if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
