@@ -28,7 +28,7 @@ volume_step_percent = 2
 
 [stream]
 # Windows video codec. avc, hevc or auto.
-codec = "auto"
+codec = "avc"
 # Encoder backend. auto, nvenc, amf, qsv or software.
 encoder = "auto"
 # Windows software codec threads per stream (1..8 or "auto").
@@ -36,7 +36,7 @@ software_encode_threads = 2
 # Windows software decoder and hardware decoder fallback threads (1..8 or "auto").
 software_decode_threads = "auto"
 # Video bitrate in kilobits per second (100..50000).
-bitrate_kbps = 6000
+bitrate_kbps = 8000
 # Target frame rate (1..120).
 fps = 60
 # Maximum even output dimensions. Capture aspect ratio is preserved.

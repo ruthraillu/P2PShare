@@ -275,9 +275,6 @@ extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps
     c->width = width; c->height = height; c->time_base = AVRational{1, 1000000}; c->framerate = AVRational{fps, 1};
     c->bit_rate = bitrate; c->rc_max_rate = bitrate;
     int64_t vbv_time = (int64_t)bitrate / 4;
-    if (strstr(name, "amf")) {
-        vbv_time = (int64_t)bitrate / 2;
-    }
     int64_t vbv_frames = fps > 0 ? ((int64_t)bitrate / fps) * 4 : vbv_time;
     c->rc_buffer_size = (int)(vbv_time > vbv_frames ? vbv_time : vbv_frames);
     // Preserve existing low-latency levels through 1080p. Larger presets need
@@ -285,9 +282,8 @@ extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps
     if (codec->id == AV_CODEC_ID_H264 && (int64_t)width * height <= 1920LL * 1080)
         c->level = fps <= 60 ? 42 : 51;
     // Live viewers request IDRs for join/loss recovery. Avoid two-second quality
-    // resets. AMF Polaris VCE starves bitrate with INT_MAX GOP, so use a 4s GOP.
     // QSV's GOP field is 16-bit; use its safe long-GOP range explicitly.
-    c->gop_size = strstr(name, "amf") ? (fps > 0 ? fps * 4 : 120) : (strstr(name, "qsv") ? INT16_MAX : INT_MAX);
+    c->gop_size = strstr(name, "qsv") ? INT16_MAX : INT_MAX;
     c->max_b_frames = 0; c->thread_count = threads; c->flags |= AV_CODEC_FLAG_LOW_DELAY;
     c->color_range = AVCOL_RANGE_MPEG; c->colorspace = AVCOL_SPC_SMPTE170M;
     c->color_primaries = AVCOL_PRI_BT709; c->color_trc = AVCOL_TRC_BT709;
@@ -335,11 +331,7 @@ extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps
         if (codec->id == AV_CODEC_ID_H264) av_opt_set(c->priv_data, "profile", "baseline", 0);
     } else if (strstr(name, "amf")) {
         av_opt_set(c->priv_data, "usage", "ultralowlatency", 0); av_opt_set(c->priv_data, "quality", "speed", 0);
-        // Polaris VCE chronically under-allocates bits under strict CBR; vbr_latency with
-        // explicit QP ceilings keeps low latency while actually using the target bitrate.
-        av_opt_set(c->priv_data, "rc", "vbr_latency", 0); av_opt_set_int(c->priv_data, "preanalysis", 0, 0);
-        av_opt_set_int(c->priv_data, "skip_frame", 0, 0);
-        av_opt_set_int(c->priv_data, "max_qp_i", 36, 0); av_opt_set_int(c->priv_data, "max_qp_p", 38, 0);
+        av_opt_set(c->priv_data, "rc", "cbr", 0); av_opt_set_int(c->priv_data, "preanalysis", 0, 0);
         av_opt_set_int(c->priv_data, "async_depth", 1, 0); av_opt_set_int(c->priv_data, "header_insertion_mode", 2, 0);
         // AMF defaults requested I frames to non-IDR frames. New/recovering
         // viewers need a true IDR plus SPS/PPS (VPS/SPS/PPS for HEVC).

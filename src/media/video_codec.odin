@@ -144,11 +144,16 @@ gpu_nv12_init :: proc(c: ^Gpu_Nv12_Converter, device: ^d3d11.IDevice, ctx: ^d3d1
 
 	src_rect := d3d11.RECT{0, 0, i32(src_w), i32(src_h)}
 	dst_rect := d3d11.RECT{0, 0, i32(dst_w), i32(dst_h)}
+	src_cs := d3d11.VIDEO_PROCESSOR_COLOR_SPACE{}
+	// BT.601 matrix and studio-range NV12 match the AVC/HEVC encoder stream tags.
+	dst_cs := d3d11.VIDEO_PROCESSOR_COLOR_SPACE{.Nominal_Range}
 	vctx->VideoProcessorSetStreamFrameFormat(processor, 0, .PROGRESSIVE)
 	vctx->VideoProcessorSetStreamAutoProcessingMode(processor, 0, false)
 	vctx->VideoProcessorSetStreamSourceRect(processor, 0, true, &src_rect)
 	vctx->VideoProcessorSetStreamDestRect(processor, 0, true, &dst_rect)
 	vctx->VideoProcessorSetOutputTargetRect(processor, true, &dst_rect)
+	vctx->VideoProcessorSetStreamColorSpace(processor, 0, &src_cs)
+	vctx->VideoProcessorSetOutputColorSpace(processor, &dst_cs)
 
 	c.device = device
 	c.ctx = ctx

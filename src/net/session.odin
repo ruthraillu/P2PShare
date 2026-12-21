@@ -1683,6 +1683,14 @@ on_pc_track :: proc "c" (pc: c.int, tr: c.int, ptr: rawptr) {
 	if valid && is_audio { configure_audio_track(tr, cb) }
 }
 
+session_has_viewers :: proc(s: ^Session) -> bool {
+	if s == nil { return false }
+	sync.mutex_lock(&s.mu)
+	has := len(s.viewers) > 0
+	sync.mutex_unlock(&s.mu)
+	return has
+}
+
 session_all_viewers_support_hevc :: proc(s: ^Session) -> bool {
 	if s == nil { return true }
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
