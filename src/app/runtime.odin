@@ -10,6 +10,7 @@ import "core:thread"
 import "core:time"
 import win "core:sys/windows"
 import "vendor:directx/d3d11"
+import "vendor:directx/dxgi"
 import stbi "vendor:stb/image"
 import ui "customui:ui"
 import "../config"
@@ -768,11 +769,13 @@ Video_Publisher :: struct {
 	out_w, out_h:    u32,
 	last_error:      string,
 
-	preview_enabled: bool,
-	preview_tex:     ^d3d11.ITexture2D,
-	preview_w:       u32,
-	preview_h:       u32,
-	preview_seq:     u64,
+	preview_enabled:     bool,
+	preview_tex:         ^d3d11.ITexture2D,
+	preview_shared_tex:  ^d3d11.ITexture2D,
+	preview_owns_shared: bool,
+	preview_w:           u32,
+	preview_h:           u32,
+	preview_seq:         u64,
 }
 
 video_publisher_init :: proc(
@@ -833,6 +836,11 @@ video_publisher_destroy :: proc(vp: ^Video_Publisher) {
 	delete(vp.excl_procs)
 	delete(vp.encoder_backend, vp.allocator)
 	delete(vp.last_error, vp.allocator)
+	if vp.preview_owns_shared && vp.preview_shared_tex != nil {
+		vp.preview_shared_tex->Release()
+	}
+	vp.preview_shared_tex = nil
+	vp.preview_owns_shared = false
 	if vp.preview_tex != nil {
 		vp.preview_tex->Release()
 		vp.preview_tex = nil
@@ -865,7 +873,7 @@ video_publisher_sync_preview :: proc(
 	if vp == nil || vt == nil || last_seq == nil || host == nil || backend == nil { return }
 	sync.mutex_lock(&vp.mu)
 	defer sync.mutex_unlock(&vp.mu)
-	if !vp.active || !vp.preview_enabled || vp.in_standby || vp.preview_tex == nil || vp.preview_w == 0 || vp.preview_h == 0 {
+	if !vp.active || !vp.preview_enabled || vp.in_standby || vp.preview_shared_tex == nil || vp.preview_w == 0 || vp.preview_h == 0 {
 		if vt.handle != ui.TEXTURE_INVALID {
 			media.video_texture_destroy(vt, backend)
 		}
@@ -873,7 +881,7 @@ video_publisher_sync_preview :: proc(
 		return
 	}
 	if vt.handle == ui.TEXTURE_INVALID || vp.preview_seq != last_seq^ {
-		_, _ = media.video_texture_upload_d3d11_bgra(vt, host, backend, vp.preview_tex, vp.preview_w, vp.preview_h)
+		_, _ = media.video_texture_upload_d3d11_bgra(vt, host, backend, vp.preview_shared_tex, vp.preview_w, vp.preview_h)
 		last_seq^ = vp.preview_seq
 	}
 }
@@ -1143,6 +1151,8 @@ encode_bgra_preview_jpeg :: proc(bgra: []u8, stride: i32, src_w, src_h: u32, all
 video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	cap: platform.Wgc_Capture
 	enc: media.Video_Encoder
+	cap_host: platform.D3D11_Host
+	has_cap_host := false
 	sr: Staging_Readback
 	group_state: platform.Active_Group_State
 	cur_gen := u64(0)
@@ -1160,6 +1170,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	enc_failed_w: u32
 	enc_failed_h: u32
 	enc_failed_viewers_hevc := false
+	force_cpu_upload := false
+	consecutive_enc_errors := 0
 	applied_cursor := false
 	audio_applied := false
 	audio_target_is_monitor := false
@@ -1219,6 +1231,9 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		vp: ^Video_Publisher,
 		cap: ^platform.Wgc_Capture,
 		enc: ^media.Video_Encoder,
+		sr: ^Staging_Readback,
+		cap_host: ^platform.D3D11_Host,
+		has_cap_host: ^bool,
 		was_sharing: ^bool,
 		last_frame_tex: ^(^d3d11.ITexture2D),
 		last_frame_w: ^u32,
@@ -1226,6 +1241,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	) {
 		platform.wgc_close(cap)
 		if enc.handle != nil { media.video_encoder_close(enc, vp.allocator) }
+		staging_readback_destroy(sr)
 		if was_sharing^ {
 			was_sharing^ = false
 			net.session_set_sharing(vp.session, false, 0, 0, "h264", 1000)
@@ -1241,6 +1257,11 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		vp.encoder_backend = ""
 		vp.out_w = 0
 		vp.out_h = 0
+		if vp.preview_owns_shared && vp.preview_shared_tex != nil {
+			vp.preview_shared_tex->Release()
+		}
+		vp.preview_shared_tex = nil
+		vp.preview_owns_shared = false
 		if vp.preview_tex != nil {
 			vp.preview_tex->Release()
 			vp.preview_tex = nil
@@ -1249,13 +1270,17 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		vp.preview_h = 0
 		vp.preview_seq += 1
 		sync.mutex_unlock(&vp.mu)
+		if has_cap_host^ {
+			platform.d3d11_headless_destroy(cap_host)
+			has_cap_host^ = false
+			cap_host^ = {}
+		}
 	}
 
 	defer {
-		reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+		reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
 		audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
 		platform.active_group_destroy(&group_state, vp.allocator)
-		staging_readback_destroy(&sr)
 		for &p in pkts { delete(p.data, vp.allocator) }
 		delete(pkts)
 		for s in applied_excl { delete(s, vp.allocator) }
@@ -1296,18 +1321,29 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				enc_downgraded_for_viewer = false
 				enc_cfg = {}
 				enc_open_failed = false
+				force_cpu_upload = false
+				consecutive_enc_errors = 0
 				applied_cursor = false
 				audio_applied = false
 				tx_frames_enc = 0
 				tx_frames_sent = 0
 				tx_skipped_codec = 0
 				last_vtx_stats = time.tick_now()
-				reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+				reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
 				audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
 				platform.active_group_destroy(&group_state, vp.allocator)
 			}
 			time.sleep(30 * time.Millisecond)
 			continue
+		}
+
+		if !has_cap_host && cap_host.device == nil {
+			if ch, chok := platform.d3d11_headless_init(); chok {
+				cap_host = ch
+				has_cap_host = true
+			} else if vp.host != nil {
+				cap_host = vp.host^
+			}
 		}
 
 		if cur_gen != gen {
@@ -1316,6 +1352,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			enc_downgraded_for_viewer = false
 			enc_cfg = {}
 			enc_open_failed = false
+			force_cpu_upload = false
+			consecutive_enc_errors = 0
 			applied_cursor = false
 			audio_applied = false
 			audio_target_is_monitor = false
@@ -1325,7 +1363,13 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			tx_frames_sent = 0
 			tx_skipped_codec = 0
 			last_vtx_stats = time.tick_now()
-			reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+			reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+			if ch, chok := platform.d3d11_headless_init(); chok {
+				cap_host = ch
+				has_cap_host = true
+			} else if vp.host != nil {
+				cap_host = vp.host^
+			}
 			logged_first_frame = false
 			logged_fs_fallback = false
 			platform.active_group_destroy(&group_state, vp.allocator)
@@ -1333,7 +1377,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			last_group_scan = {}
 
 			if !is_group {
-				new_cap, cerr, cok := platform.wgc_open_source(vp.host, single_src, scfg.show_cursor)
+				new_cap, cerr, cok := platform.wgc_open_source(&cap_host, single_src, scfg.show_cursor)
 				publisher_log(vp, "share_start_single", fmt.tprintf("kind=%v pid=%d size=%dx%d ok=%v err=%s", single_src.kind, single_src.process_id, single_src.width, single_src.height, cok, cerr))
 				if !cok {
 					sync.mutex_lock(&vp.mu)
@@ -1367,12 +1411,20 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 
 			switch action {
 			case .Switch_Window:
-				reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+				reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+				if ch, chok := platform.d3d11_headless_init(); chok {
+					cap_host = ch
+					has_cap_host = true
+				} else if vp.host != nil {
+					cap_host = vp.host^
+				}
 				enc_cfg = {}
 				enc_open_failed = false
+				force_cpu_upload = false
+				consecutive_enc_errors = 0
 				logged_first_frame = false
 				logged_fs_fallback = false
-				new_cap, cerr, cok := platform.wgc_open_source(vp.host, target.source, scfg.show_cursor)
+				new_cap, cerr, cok := platform.wgc_open_source(&cap_host, target.source, scfg.show_cursor)
 				publisher_log(vp, "share_group_switch", fmt.tprintf("group=%s exe=%s pid=%d size=%dx%d ok=%v err=%s", grp_copy.name, target.exe, target.source.process_id, target.source.width, target.source.height, cok, cerr))
 				sync.mutex_lock(&vp.mu)
 				vp.in_standby = false
@@ -1395,7 +1447,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				apply_audio_capture(vp, true, false, false, audio_target_pid, grp_copy.audio_processes[:], acfg, excl, &applied_acfg, &applied_excl, &audio_applied)
 
 			case .Enter_Standby:
-				reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+				reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
 				enc_cfg = {}
 				enc_open_failed = false
 				sync.mutex_lock(&vp.mu)
@@ -1431,7 +1483,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			publisher_log(vp, "capture_fullscreen_fallback", fmt.tprintf("group=%v", is_group))
 		}
 		if target_closed || !ok {
-			reset_media(vp, &cap, &enc, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+			reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
 			if !is_group {
 				sync.mutex_lock(&vp.mu)
 				vp.active = false
@@ -1460,12 +1512,18 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			// Update zero-copy local preview texture when enabled (or seed the first frame
 			// while hidden so clicking "Show preview" displays immediately on static sources).
 			sync.mutex_lock(&vp.mu)
-			if (vp.preview_enabled || vp.preview_tex == nil) && vp.host != nil && vp.host.device != nil && vp.host.ctx != nil && frame.width > 0 && frame.height > 0 {
+			if (vp.preview_enabled || vp.preview_tex == nil) && cap_host.device != nil && cap_host.ctx != nil && vp.host != nil && vp.host.device != nil && frame.width > 0 && frame.height > 0 {
 				if vp.preview_tex == nil || vp.preview_w != frame.width || vp.preview_h != frame.height {
+					if vp.preview_owns_shared && vp.preview_shared_tex != nil {
+						vp.preview_shared_tex->Release()
+					}
+					vp.preview_shared_tex = nil
+					vp.preview_owns_shared = false
 					if vp.preview_tex != nil {
 						vp.preview_tex->Release()
 						vp.preview_tex = nil
 					}
+					cross_device := cap_host.device != vp.host.device
 					pdesc := d3d11.TEXTURE2D_DESC{
 						Width      = frame.width,
 						Height     = frame.height,
@@ -1475,14 +1533,34 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 						SampleDesc = {Count = 1, Quality = 0},
 						Usage      = .DEFAULT,
 						BindFlags  = {.SHADER_RESOURCE},
+						MiscFlags  = cross_device ? {.SHARED} : {},
 					}
-					if vp.host.device->CreateTexture2D(&pdesc, nil, &vp.preview_tex) >= 0 && vp.preview_tex != nil {
+					if cap_host.device->CreateTexture2D(&pdesc, nil, &vp.preview_tex) >= 0 && vp.preview_tex != nil {
 						vp.preview_w = frame.width
 						vp.preview_h = frame.height
+						if !cross_device {
+							vp.preview_shared_tex = vp.preview_tex
+						} else {
+							dxgi_res: ^dxgi.IResource
+							if vp.preview_tex->QueryInterface(dxgi.IResource_UUID, (^rawptr)(&dxgi_res)) >= 0 && dxgi_res != nil {
+								shared_h: dxgi.HANDLE
+								if dxgi_res->GetSharedHandle(&shared_h) >= 0 && shared_h != nil {
+									opened: ^d3d11.ITexture2D
+									if vp.host.device->OpenSharedResource(shared_h, d3d11.ITexture2D_UUID, (^rawptr)(&opened)) >= 0 && opened != nil {
+										vp.preview_shared_tex = opened
+										vp.preview_owns_shared = true
+									}
+								}
+								dxgi_res->Release()
+							}
+						}
 					}
 				}
 				if vp.preview_tex != nil {
-					vp.host.ctx->CopyResource(vp.preview_tex, frame.texture)
+					cap_host.ctx->CopyResource(vp.preview_tex, frame.texture)
+					if vp.preview_owns_shared {
+						cap_host.ctx->Flush()
+					}
 					vp.preview_seq += 1
 				}
 			}
@@ -1524,7 +1602,9 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				if scfg.codec == .Auto && !viewers_hevc {
 					eff_cfg.codec = .Avc
 				}
-				new_enc, eok := media.video_encoder_open(work_w, work_h, eff_cfg, vp.host.device, vp.host.ctx, vp.allocator)
+				enc_dev := force_cpu_upload ? nil : cap_host.device
+				enc_ctx := force_cpu_upload ? nil : cap_host.ctx
+				new_enc, eok := media.video_encoder_open(work_w, work_h, eff_cfg, enc_dev, enc_ctx, vp.allocator)
 				if eok {
 					enc = new_enc
 					enc_cfg = scfg
@@ -1571,11 +1651,21 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				cpu_stride: i32
 				if enc.gpu_input {
 					encoded = media.video_encoder_encode_gpu(&enc, work_tex, micros, kf, &pkts, vp.allocator)
-				} else if bgra, stride, rok := readback_bgra_texture(&sr, vp.host, work_tex, work_w, work_h); rok {
+				} else if bgra, stride, rok := readback_bgra_texture(&sr, &cap_host, work_tex, work_w, work_h); rok {
 					did_readback = true
 					cpu_bgra = bgra
 					cpu_stride = stride
 					encoded = media.video_encoder_encode_cpu(&enc, bgra, stride, micros, kf, &pkts, vp.allocator)
+				}
+				if !encoded {
+					consecutive_enc_errors += 1
+					if enc.gpu_input && consecutive_enc_errors >= 3 {
+						media.video_encoder_close(&enc, vp.allocator)
+						force_cpu_upload = true
+						consecutive_enc_errors = 0
+					}
+				} else {
+					consecutive_enc_errors = 0
 				}
 				if encoded {
 					for &p in pkts {
@@ -1606,7 +1696,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				if last_preview_tick._nsec == 0 || time.tick_diff(last_preview_tick, pnow) >= preview_gap {
 					last_preview_tick = pnow
 					if !did_readback {
-						if bgra, stride, rok := readback_bgra_texture(&sr, vp.host, work_tex, work_w, work_h); rok {
+						if bgra, stride, rok := readback_bgra_texture(&sr, &cap_host, work_tex, work_w, work_h); rok {
 							did_readback = true
 							cpu_bgra = bgra
 							cpu_stride = stride

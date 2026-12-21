@@ -95,3 +95,24 @@ test_compute_output_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, w, u32(1280))
 	testing.expect_value(t, h, u32(720))
 }
+
+@(test)
+test_amd_vcn1_apu_prefers_h264_on_auto :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	vega8 := []Gpu_Adapter{
+		{index = 0, vendor = 0x1002, device = 0x15D8, luid = 68948, name = "AMD Radeon(TM) Vega 8 Graphics"},
+		{index = 1, vendor = 0x1414, device = 0x008C, luid = 72152, name = "Microsoft Basic Render Driver"},
+	}
+	stream := config.default_config(context.temp_allocator).stream
+	stream.codec = .Auto
+	stream.encoder = .Auto
+
+	cands := build_encoder_candidates(stream, vega8, 68948, context.temp_allocator)
+	testing.expect(t, len(cands) > 0, "has candidates")
+	testing.expect_value(t, cands[0].name, "h264_amf")
+
+	stream.codec = .Hevc
+	hevc_cands := build_encoder_candidates(stream, vega8, 68948, context.temp_allocator)
+	testing.expect_value(t, hevc_cands[0].name, "hevc_amf")
+}

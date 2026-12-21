@@ -317,37 +317,6 @@ static bool ensure_gpu_copy(WgcSession *s, int w, int h, bool gdi_compat) {
     return true;
 }
 
-static void draw_cursor_gdi(WgcSession *s, int w, int h) {
-    if (!s || !s->gpu_copy || !s->copy_gdi_compat || !s->show_cursor.load(std::memory_order_acquire)) {
-        return;
-    }
-    CURSORINFO ci{};
-    ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || !ci.hCursor) {
-        return;
-    }
-    int cx = ci.ptScreenPos.x - s->monitor_rect.left;
-    int cy = ci.ptScreenPos.y - s->monitor_rect.top;
-    if (cx < -64 || cy < -64 || cx >= w + 64 || cy >= h + 64) {
-        return;
-    }
-    ICONINFO ii{};
-    if (GetIconInfo(ci.hCursor, &ii)) {
-        cx -= (int)ii.xHotspot;
-        cy -= (int)ii.yHotspot;
-        if (ii.hbmColor) DeleteObject(ii.hbmColor);
-        if (ii.hbmMask) DeleteObject(ii.hbmMask);
-    }
-
-    ComPtr<IDXGISurface1> surf1;
-    if (FAILED(s->gpu_copy.As(&surf1)) || !surf1) return;
-    HDC hdc = nullptr;
-    if (SUCCEEDED(surf1->GetDC(FALSE, &hdc)) && hdc) {
-        DrawIconEx(hdc, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
-        surf1->ReleaseDC(nullptr);
-    }
-}
-
 static bool init_wgc_capture(WgcSession *s, bool is_monitor, void *handle, int show_cursor, char *err, int cap, bool *out_unusable_size = nullptr, bool *out_access_denied = nullptr) {
     if (out_unusable_size) *out_unusable_size = false;
     if (out_access_denied) *out_access_denied = false;
@@ -591,15 +560,13 @@ static int poll_dxgi_frame(
         return 0;
     }
 
-    if (!ensure_gpu_copy(s, w, h, true)) {
+    if (!ensure_gpu_copy(s, w, h, false)) {
         s->dupl->ReleaseFrame();
         return -1;
     }
 
     s->ctx->CopyResource(s->gpu_copy.Get(), src_tex.Get());
     s->dupl->ReleaseFrame();
-
-    draw_cursor_gdi(s, w, h);
 
     if (out_qpc) {
         LARGE_INTEGER now{};

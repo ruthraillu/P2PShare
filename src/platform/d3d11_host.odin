@@ -116,6 +116,56 @@ d3d11_host_init :: proc(window: ^sdl3.Window) -> (D3D11_Host, bool) {
 	return host, true
 }
 
+// Creates an isolated D3D11 device without a swapchain for background capture & hardware encoding
+// so GPU driver stalls or multithread lock contention never block the UI swapchain thread.
+d3d11_headless_init :: proc() -> (D3D11_Host, bool) {
+	feature_levels := [?]d3d11.FEATURE_LEVEL{._11_0, ._10_1}
+	created_level: d3d11.FEATURE_LEVEL
+	host: D3D11_Host
+
+	hr := d3d11.CreateDevice(
+		nil,
+		.HARDWARE,
+		nil,
+		{.BGRA_SUPPORT, .VIDEO_SUPPORT},
+		raw_data(feature_levels[:]),
+		u32(len(feature_levels)),
+		d3d11.SDK_VERSION,
+		&host.device,
+		&created_level,
+		&host.ctx,
+	)
+	if hr < 0 {
+		hr = d3d11.CreateDevice(
+			nil,
+			.HARDWARE,
+			nil,
+			{.BGRA_SUPPORT},
+			raw_data(feature_levels[:]),
+			u32(len(feature_levels)),
+			d3d11.SDK_VERSION,
+			&host.device,
+			&created_level,
+			&host.ctx,
+		)
+	}
+	if hr < 0 || host.device == nil || host.ctx == nil {
+		d3d11_host_destroy(&host)
+		return {}, false
+	}
+
+	mt: ^IMultithread
+	if host.device->QueryInterface(IMultithread_UUID, (^rawptr)(&mt)) >= 0 && mt != nil {
+		_ = mt->SetMultithreadProtected(true)
+		mt->Release()
+	}
+	return host, true
+}
+
+d3d11_headless_destroy :: proc(host: ^D3D11_Host) {
+	d3d11_host_destroy(host)
+}
+
 d3d11_create_window_swapchain :: proc(host: ^D3D11_Host, window: ^sdl3.Window) -> (swapchain: ^dxgi.ISwapChain1, pw, ph: i32, ok: bool) {
 	if host == nil || host.device == nil || window == nil {
 		return nil, 1, 1, false

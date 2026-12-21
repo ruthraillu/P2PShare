@@ -237,13 +237,38 @@ Encoder_Candidate :: struct {
 	use_gpu:  bool,
 }
 
+// AMD Ryzen 2000/3000 APUs (Raven Ridge 0x15DD / Picasso 0x15D8, VCN 1.0) share system RAM
+// and can stall in the driver under 60fps HEVC AMF load; prefer H.264 AMF on Auto.
+is_amd_vcn1_apu :: proc(g: Gpu_Adapter) -> bool {
+	return g.vendor == 0x1002 && (g.device == 0x15D8 || g.device == 0x15DD)
+}
+
+prefer_h264_on_auto :: proc(gpus: []Gpu_Adapter, display_luid: i64) -> bool {
+	for g in gpus {
+		if g.vendor == 0x1414 { continue }
+		if display_luid != 0 && g.luid == display_luid {
+			return is_amd_vcn1_apu(g)
+		}
+	}
+	for g in gpus {
+		if g.vendor == 0x1414 { continue }
+		return is_amd_vcn1_apu(g)
+	}
+	return false
+}
+
 build_encoder_candidates :: proc(stream: config.Stream_Config, gpus: []Gpu_Adapter, display_luid: i64, allocator := context.temp_allocator) -> [dynamic]Encoder_Candidate {
 	out := make([dynamic]Encoder_Candidate, allocator)
 	if stream.encoder != .Software {
 		formats: [dynamic]Video_Format
 		formats.allocator = context.temp_allocator
 		switch stream.codec {
-		case .Auto: append(&formats, Video_Format.Hevc, Video_Format.H264)
+		case .Auto:
+			if prefer_h264_on_auto(gpus, display_luid) {
+				append(&formats, Video_Format.H264, Video_Format.Hevc)
+			} else {
+				append(&formats, Video_Format.Hevc, Video_Format.H264)
+			}
 		case .Hevc: append(&formats, Video_Format.Hevc)
 		case .Avc:  append(&formats, Video_Format.H264)
 		}

@@ -379,7 +379,7 @@ extern "C" int ps_ff_encode(Codec *s, const unsigned char *bgra, int stride, ID3
         auto d3d = (AVD3D11VADeviceContext *)hw->hwctx;
         d3d->lock(d3d->lock_ctx);
         d3d->device_context->CopySubresourceRegion((ID3D11Texture2D *)s->frame->data[0], (UINT)(intptr_t)s->frame->data[1], 0, 0, 0, texture, 0, NULL);
-        d3d->device_context->Flush(); d3d->unlock(d3d->lock_ctx);
+        d3d->unlock(d3d->lock_ctx);
     } else {
         if (!bgra) return AVERROR(EINVAL);
         if ((result = av_frame_make_writable(s->frame)) < 0) return result;
