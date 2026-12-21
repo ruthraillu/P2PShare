@@ -47,6 +47,7 @@ struct WasapiPlayer {
 struct WasapiCapture {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
+    HANDLE event = nullptr;
 };
 
 extern "C" WasapiPlayer *ps_wasapi_play_open(char *err, int cap) {
@@ -87,7 +88,7 @@ extern "C" int ps_wasapi_play_write(WasapiPlayer *p, const float *stereo_48k, in
     UINT32 padding = 0;
     HRESULT hr = p->client->GetCurrentPadding(&padding);
     if (FAILED(hr)) return -1;
-    if (p->buffer_frames <= padding || (UINT32)frames > p->buffer_frames - padding) {
+    if (p->buffer_frames <= padding || (UINT32)frames > p->buffer_frames - padding || padding > (UINT32)frames * 2) {
         return 0;
     }
     BYTE *data = nullptr;
@@ -102,6 +103,30 @@ extern "C" void ps_wasapi_play_close(WasapiPlayer *p) {
     if (!p) return;
     if (p->client) p->client->Stop();
     delete p;
+}
+
+extern "C" int ps_wasapi_default_render_id(char *out_id, int cap) {
+    init_com_mta();
+    if (!out_id || cap <= 1) return 0;
+    out_id[0] = 0;
+
+    ComPtr<IMMDeviceEnumerator> en;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return 0;
+
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return 0;
+
+    LPWSTR wid = nullptr;
+    if (FAILED(dev->GetId(&wid)) || !wid) return 0;
+
+    int written = WideCharToMultiByte(CP_UTF8, 0, wid, -1, out_id, cap, nullptr, nullptr);
+    CoTaskMemFree(wid);
+    if (written <= 1) {
+        out_id[0] = 0;
+        return 0;
+    }
+    out_id[cap - 1] = 0;
+    return written - 1;
 }
 
 extern "C" WasapiCapture *ps_wasapi_cap_open_desktop(char *err, int cap) {
@@ -204,10 +229,30 @@ extern "C" WasapiCapture *ps_wasapi_cap_open_process(uint32_t pid, int include_t
 
     WAVEFORMATEX wfx{};
     make_48k_stereo_float(&wfx);
-    DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    hr = c->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wfx, nullptr);
+    DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    c->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!c->event) {
+        write_err(err, cap, "Process loopback CreateEvent failed");
+        delete c;
+        return nullptr;
+    }
+    hr = c->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 400000, 0, &wfx, nullptr);
+    if (FAILED(hr)) {
+        hr = c->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wfx, nullptr);
+    }
     if (FAILED(hr)) {
         write_err(err, cap, "Process loopback Initialize failed", hr);
+        CloseHandle(c->event);
+        c->event = nullptr;
+        delete c;
+        return nullptr;
+    }
+
+    hr = c->client->SetEventHandle(c->event);
+    if (FAILED(hr)) {
+        write_err(err, cap, "Process loopback SetEventHandle failed", hr);
+        CloseHandle(c->event);
+        c->event = nullptr;
         delete c;
         return nullptr;
     }
@@ -215,6 +260,8 @@ extern "C" WasapiCapture *ps_wasapi_cap_open_process(uint32_t pid, int include_t
     hr = c->client->GetService(IID_PPV_ARGS(&c->capture));
     if (FAILED(hr)) {
         write_err(err, cap, "Process IAudioCaptureClient failed", hr);
+        CloseHandle(c->event);
+        c->event = nullptr;
         delete c;
         return nullptr;
     }
@@ -222,14 +269,17 @@ extern "C" WasapiCapture *ps_wasapi_cap_open_process(uint32_t pid, int include_t
     hr = c->client->Start();
     if (FAILED(hr)) {
         write_err(err, cap, "Process loopback Start failed", hr);
+        CloseHandle(c->event);
+        c->event = nullptr;
         delete c;
         return nullptr;
     }
     return c;
 }
 
-extern "C" int ps_wasapi_cap_read(WasapiCapture *c, float *out_stereo_48k, int max_frames, int *silent, int64_t *qpc) {
+extern "C" int ps_wasapi_cap_read(WasapiCapture *c, float *out_stereo_48k, int max_frames, int *silent, int64_t *qpc, uint32_t *out_flags) {
     if (silent) *silent = 0;
+    if (out_flags) *out_flags = 0;
     if (!c || !c->capture || !out_stereo_48k || max_frames <= 0) return -1;
 
     UINT32 packet_len = 0;
@@ -245,6 +295,8 @@ extern "C" int ps_wasapi_cap_read(WasapiCapture *c, float *out_stereo_48k, int m
     hr = c->capture->GetBuffer(&data, &frames, &flags, &dev_pos, &qpc_pos);
     if (hr == AUDCLNT_S_BUFFER_EMPTY) return 0;
     if (FAILED(hr)) return -1;
+
+    if (out_flags) *out_flags = (uint32_t)flags;
 
     int copy_frames = (int)frames < max_frames ? (int)frames : max_frames;
     if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
@@ -262,7 +314,42 @@ extern "C" int ps_wasapi_cap_read(WasapiCapture *c, float *out_stereo_48k, int m
 extern "C" void ps_wasapi_cap_close(WasapiCapture *c) {
     if (!c) return;
     if (c->client) c->client->Stop();
+    if (c->event) {
+        CloseHandle(c->event);
+        c->event = nullptr;
+    }
     delete c;
+}
+
+static void append_active_sessions_for_device(IMMDevice *dev, uint32_t *out_pids, int cap, int *written) {
+    if (!dev || !out_pids || !written || *written >= cap) return;
+
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &mgr)) || !mgr) return;
+
+    ComPtr<IAudioSessionEnumerator> list;
+    if (FAILED(mgr->GetSessionEnumerator(&list)) || !list) return;
+
+    int count = 0;
+    if (FAILED(list->GetCount(&count)) || count <= 0) return;
+
+    for (int i = 0; i < count && *written < cap; ++i) {
+        ComPtr<IAudioSessionControl> ctrl;
+        if (FAILED(list->GetSession(i, &ctrl)) || !ctrl) continue;
+        AudioSessionState st = AudioSessionStateInactive;
+        if (FAILED(ctrl->GetState(&st)) || st != AudioSessionStateActive) continue;
+        ComPtr<IAudioSessionControl2> ctrl2;
+        if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+        DWORD pid = 0;
+        // Strict S_OK rejects AUDCLNT_S_NO_SINGLE_PROCESS (0x0889000D).
+        if (ctrl2->GetProcessId(&pid) == S_OK && pid != 0) {
+            bool dup = false;
+            for (int j = 0; j < *written; ++j) {
+                if (out_pids[j] == pid) { dup = true; break; }
+            }
+            if (!dup) out_pids[(*written)++] = (uint32_t)pid;
+        }
+    }
 }
 
 extern "C" int ps_wasapi_active_audio_pids(uint32_t *out_pids, int cap) {
@@ -272,32 +359,24 @@ extern "C" int ps_wasapi_active_audio_pids(uint32_t *out_pids, int cap) {
     ComPtr<IMMDeviceEnumerator> en;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return 0;
 
-    ComPtr<IMMDevice> dev;
-    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev))) return 0;
-
-    ComPtr<IAudioSessionManager2> mgr;
-    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &mgr))) return 0;
-
-    ComPtr<IAudioSessionEnumerator> list;
-    if (FAILED(mgr->GetSessionEnumerator(&list))) return 0;
-
-    int count = 0;
-    if (FAILED(list->GetCount(&count))) return 0;
-
     int written = 0;
-    for (int i = 0; i < count && written < cap; ++i) {
-        ComPtr<IAudioSessionControl> ctrl;
-        if (FAILED(list->GetSession(i, &ctrl)) || !ctrl) continue;
-        ComPtr<IAudioSessionControl2> ctrl2;
-        if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
-        DWORD pid = 0;
-        if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pid != 0) {
-            bool dup = false;
-            for (int j = 0; j < written; ++j) {
-                if (out_pids[j] == pid) { dup = true; break; }
+    ComPtr<IMMDeviceCollection> col;
+    if (SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col) {
+        UINT dev_count = 0;
+        if (SUCCEEDED(col->GetCount(&dev_count))) {
+            if (dev_count > 64) dev_count = 64;
+            for (UINT d = 0; d < dev_count && written < cap; ++d) {
+                ComPtr<IMMDevice> dev;
+                if (SUCCEEDED(col->Item(d, &dev)) && dev) {
+                    append_active_sessions_for_device(dev.Get(), out_pids, cap, &written);
+                }
             }
-            if (!dup) out_pids[written++] = (uint32_t)pid;
         }
+        return written;
     }
+
+    ComPtr<IMMDevice> dev;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) return 0;
+    append_active_sessions_for_device(dev.Get(), out_pids, cap, &written);
     return written;
 }

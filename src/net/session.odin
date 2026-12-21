@@ -148,6 +148,8 @@ Peer_Conn :: struct {
 	pts_resolved:         bool,
 	tx_h265_pt:           u8,
 	tx_h264_pt:           u8,
+	audio_tx_seq:         u16,
+	tx_audio_pt:          u8,
 }
 
 Remote_Member_Wire :: struct {
@@ -554,8 +556,7 @@ session_leave :: proc(s: ^Session) {
 
 session_set_watching :: proc(s: ^Session, peer_id: string, watch: bool) {
 	if s == nil { return }
-	dc, vtr, atr: c.int
-	cb_ctx: ^Peer_Rtc_Callbacks
+	dc, vtr: c.int
 
 	sync.mutex_lock(&s.mu)
 	if watch {
@@ -572,8 +573,6 @@ session_set_watching :: proc(s: ^Session, peer_id: string, watch: bool) {
 	if p, found := &s.peers[peer_id]; found {
 		if p.dc_open && p.dc > 0 { dc = p.dc }
 		vtr = p.video_tr
-		atr = p.audio_tr
-		cb_ctx = p.cb_ctx
 		if watch {
 			video_rtp_receiver_reset(&p.rtp_rx)
 			clear_peer_video_queue_locked(s, peer_id)
@@ -585,9 +584,6 @@ session_set_watching :: proc(s: ^Session, peer_id: string, watch: bool) {
 	}
 	sync.mutex_unlock(&s.mu)
 
-	if watch && cb_ctx != nil {
-		if atr > 0 { configure_audio_track(atr, cb_ctx, false) }
-	}
 	if dc > 0 {
 		pkt := encode_watch(watch, context.temp_allocator)
 		_ = rtcSendMessage(dc, raw_data(pkt), c.int(len(pkt)))
@@ -1169,8 +1165,6 @@ on_dc_message :: proc "c" (dc: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 	msg, ok := decode_control_message(bytes, alloc)
 	if !ok { return }
 
-	atr: c.int
-	need_tx_config := false
 	viewers_changed := false
 	send_reply: []u8
 
@@ -1189,10 +1183,6 @@ on_dc_message :: proc "c" (dc: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 				viewers_changed = true
 			}
 			s.keyframe_requested = true
-			if p, found := &s.peers[cb.peer_id]; found {
-				atr = p.audio_tr
-				need_tx_config = true
-			}
 		} else {
 			if cb.peer_id in s.viewers {
 				k_rem, _ := delete_key(&s.viewers, cb.peer_id)
@@ -1305,9 +1295,6 @@ on_dc_message :: proc "c" (dc: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 	if viewers_changed {
 		broadcast_viewer_list(s)
 	}
-	if need_tx_config {
-		if atr > 0 { configure_audio_track(atr, cb, true) }
-	}
 }
 
 @(private)
@@ -1379,35 +1366,55 @@ on_track_open :: proc "c" (tr: c.int, ptr: rawptr) {
 }
 
 @(private)
-on_track_frame :: proc "c" (tr: c.int, data: rawptr, size: c.int, info: ^Rtc_Frame_Info, ptr: rawptr) {
+resolve_peer_audio_pt_locked :: proc(p: ^Peer_Conn) {
+	if p == nil || p.audio_tr <= 0 { return }
+	raw_pts: [4]c.int
+	n := int(rtcGetTrackPayloadTypesForCodec(p.audio_tr, "opus", &raw_pts[0], c.int(len(raw_pts))))
+	if n > 0 {
+		for i := 0; i < min(n, len(raw_pts)); i += 1 {
+			if raw_pts[i] > 0 && raw_pts[i] <= 127 {
+				p.tx_audio_pt = u8(raw_pts[i])
+				return
+			}
+		}
+	}
+	if p.tx_audio_pt == 0 {
+		p.tx_audio_pt = 111
+	}
+}
+
+@(private)
+on_audio_rtp :: proc "c" (tr: c.int, data: rawptr, size: c.int, ptr: rawptr) {
 	context = runtime.default_context()
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	cb := (^Peer_Rtc_Callbacks)(ptr)
-	if cb == nil || cb.session == nil || data == nil || size <= 0 || info == nil { return }
+	if cb == nil || cb.session == nil || data == nil || size <= 0 { return }
 	s := cb.session
-	bytes := ([^]u8)(data)[:size]
+	raw := ([^]u8)(data)[:size]
+
+	// parse_rtp_packet rejects RTCP (payload types 192..223) and malformed frames.
+	_, ts, _, _, _, payload, ok := parse_rtp_packet(raw)
+	if !ok || len(payload) == 0 { return }
 
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
 	if s.generation != cb.generation { return }
-	p, ok := &s.peers[cb.peer_id]
-	if !ok { return }
+	p, found := &s.peers[cb.peer_id]
+	if !found || p.audio_tr != tr || !(cb.peer_id in s.watching) { return }
 
-	if tr == p.audio_tr {
-		if len(s.audio_queue) >= MAX_QUEUED_AUDIO_PACKETS {
-			oldest := s.audio_queue[0]
-			destroy_encoded_audio_packet(&oldest, s.allocator)
-			ordered_remove(&s.audio_queue, 0)
-		}
-		buf := make([]u8, int(size), s.allocator)
-		copy(buf, bytes)
-		append(&s.audio_queue, Encoded_Audio_Packet{
-			peer_id     = strings.clone(cb.peer_id, s.allocator),
-			data        = buf,
-			rtp_ts      = u32(info.timestamp),
-			received_at = time.tick_now(),
-		})
+	if len(s.audio_queue) >= MAX_QUEUED_AUDIO_PACKETS {
+		oldest := s.audio_queue[0]
+		destroy_encoded_audio_packet(&oldest, s.allocator)
+		ordered_remove(&s.audio_queue, 0)
 	}
+	buf := make([]u8, len(payload), s.allocator)
+	copy(buf, payload)
+	append(&s.audio_queue, Encoded_Audio_Packet{
+		peer_id     = strings.clone(cb.peer_id, s.allocator),
+		data        = buf,
+		rtp_ts      = ts,
+		received_at = time.tick_now(),
+	})
 }
 
 @(private)
@@ -1588,24 +1595,12 @@ configure_video_track :: proc(tr: c.int, cb: ^Peer_Rtc_Callbacks) {
 }
 
 @(private)
-configure_audio_track :: proc(tr: c.int, cb: ^Peer_Rtc_Callbacks, is_send: bool) {
+configure_audio_track :: proc(tr: c.int, cb: ^Peer_Rtc_Callbacks) {
 	if tr <= 0 { return }
 	rtcSetUserPointer(tr, cb)
 	_ = rtcSetOpenCallback(tr, on_track_open)
-	if is_send {
-		pinit := Rtc_Packetizer_Init{
-			ssrc        = 2,
-			cname       = "p2pshare-audio",
-			payloadType = 111,
-			clockRate   = 48000,
-		}
-		_ = rtcSetOpusPacketizer(tr, &pinit)
-		_ = rtcChainRtcpSrReporter(tr)
-	} else {
-		_ = rtcSetOpusDepacketizer(tr)
-		_ = rtcChainRtcpReceivingSession(tr)
-		_ = rtcSetFrameCallback(tr, on_track_frame)
-	}
+	_ = rtcChainRtcpReceivingSession(tr)
+	_ = rtcSetMessageCallback(tr, on_audio_rtp)
 }
 
 @(private)
@@ -1640,13 +1635,18 @@ on_pc_track :: proc "c" (pc: c.int, tr: c.int, ptr: rawptr) {
 				resolve_peer_video_pts_locked(s, p)
 				valid = true
 			}
-			if is_audio { p.audio_tr = tr; p.audio_open = rtcIsOpen(tr); valid = true }
+			if is_audio {
+				p.audio_tr = tr
+				p.audio_open = rtcIsOpen(tr)
+				resolve_peer_audio_pt_locked(p)
+				valid = true
+			}
 		}
 	}
 	sync.mutex_unlock(&s.mu)
 
 	if valid && is_video { configure_video_track(tr, cb) }
-	if valid && is_audio { configure_audio_track(tr, cb, false) }
+	if valid && is_audio { configure_audio_track(tr, cb) }
 }
 
 session_send_video_frame :: proc(s: ^Session, annex_b: []u8, micros: u64) {
@@ -1842,25 +1842,58 @@ session_mark_peer_needs_keyframe :: proc(s: ^Session, peer_id: string) {
 	}
 }
 
-session_send_audio_packet :: proc(s: ^Session, opus_bytes: []u8, micros: u64) {
-	if s == nil || len(opus_bytes) == 0 { return }
-	trs := make([dynamic]c.int, context.temp_allocator)
+session_send_audio_packet :: proc(s: ^Session, opus_bytes: []u8, micros: u64) -> int {
+	if s == nil || len(opus_bytes) == 0 || len(opus_bytes) > 1500 { return 0 }
+
+	Audio_Tx :: struct {
+		tr:  c.int,
+		seq: u16,
+		pt:  u8,
+	}
+	targets := make([dynamic]Audio_Tx, context.temp_allocator)
 
 	sync.mutex_lock(&s.mu)
 	if s.in_room {
 		for peer_id, _ in s.viewers {
-			if p, ok := s.peers[peer_id]; ok && p.audio_tr > 0 && p.audio_open {
-				append(&trs, p.audio_tr)
+			if p, ok := &s.peers[peer_id]; ok && p.audio_tr > 0 && p.audio_open {
+				if p.tx_audio_pt == 0 {
+					resolve_peer_audio_pt_locked(p)
+				}
+				pt := p.tx_audio_pt != 0 ? p.tx_audio_pt : u8(111)
+				append(&targets, Audio_Tx{tr = p.audio_tr, seq = p.audio_tx_seq, pt = pt})
+				p.audio_tx_seq += 1
 			}
 		}
 	}
 	sync.mutex_unlock(&s.mu)
 
-	rtp_ts := c.uint32_t((micros * 48) / 1000)
-	for tr in trs {
-		_ = rtcSetTrackRtpTimestamp(tr, rtp_ts)
-		_ = rtcSendMessage(tr, raw_data(opus_bytes), c.int(len(opus_bytes)))
+	if len(targets) == 0 { return 0 }
+
+	rtp_ts := u32((micros * 48) / 1000)
+	ssrc := u32(2)
+	pkt: [12 + 1500]u8
+	pkt[0] = 0x80
+	pkt[4] = u8(rtp_ts >> 24)
+	pkt[5] = u8(rtp_ts >> 16)
+	pkt[6] = u8(rtp_ts >> 8)
+	pkt[7] = u8(rtp_ts)
+	pkt[8] = u8(ssrc >> 24)
+	pkt[9] = u8(ssrc >> 16)
+	pkt[10] = u8(ssrc >> 8)
+	pkt[11] = u8(ssrc)
+	copy(pkt[12:], opus_bytes)
+	total_len := c.int(12 + len(opus_bytes))
+
+	sent := 0
+	for item in targets {
+		pkt[1] = item.pt & 0x7F
+		pkt[2] = u8(item.seq >> 8)
+		pkt[3] = u8(item.seq)
+		if rtcSendMessage(item.tr, &pkt[0], total_len) >= 0 {
+			sent += 1
+		}
 	}
+	return sent
 }
 
 session_take_keyframe_request :: proc(s: ^Session) -> bool {
@@ -1965,19 +1998,11 @@ session_set_sharing :: proc(s: ^Session, sharing: bool, width, height: u32, code
 	if codec == "hevc" { norm_codec = "hevc" }
 	clamped_kbps := clamp(bitrate_kbps, 100, 50_000)
 
-	Viewer_Tx :: struct {
-		vtr:    c.int,
-		atr:    c.int,
-		cb_ctx: ^Peer_Rtc_Callbacks,
-	}
 	dcs := make([dynamic]c.int, context.temp_allocator)
-	txs := make([dynamic]Viewer_Tx, context.temp_allocator)
 
 	sync.mutex_lock(&s.mu)
 	gen := s.generation
 	in_room := s.in_room
-	codec_changed := s.share_codec != norm_codec
-	was_sharing := s.sharing
 
 	s.sharing = sharing
 	s.share_w = sharing ? width : 0
@@ -2001,19 +2026,12 @@ session_set_sharing :: proc(s: ^Session, sharing: bool, width, height: u32, code
 		clear(&s.viewers)
 	}
 
-	for peer_id, p in s.peers {
+	for _, p in s.peers {
 		if p.dc_open && p.dc > 0 {
 			append(&dcs, p.dc)
 		}
-		if sharing && (!was_sharing || codec_changed) && (peer_id in s.viewers) && p.cb_ctx != nil {
-			append(&txs, Viewer_Tx{p.video_tr, p.audio_tr, p.cb_ctx})
-		}
 	}
 	sync.mutex_unlock(&s.mu)
-
-	for tx in txs {
-		if tx.atr > 0 { configure_audio_track(tx.atr, tx.cb_ctx, true) }
-	}
 
 	if len(dcs) > 0 {
 		info := Stream_Info{
@@ -2225,6 +2243,7 @@ create_peer_conn :: proc(s: ^Session, gen: u64, peer_id, remote_session: string,
 		send_ssrc            = 1,
 		tx_h265_pt           = 102,
 		tx_h264_pt           = 127,
+		tx_audio_pt          = 111,
 	}
 	video_rtp_receiver_init(&p.rtp_rx, 1, alloc)
 	sync.mutex_unlock(&s.mu)
@@ -2242,7 +2261,7 @@ create_peer_conn :: proc(s: ^Session, gen: u64, peer_id, remote_session: string,
 		configure_video_track(p.video_tr, cb)
 		a_init := Rtc_Track_Init{direction = .SendRecv, codec = .Opus, payloadType = 111, ssrc = 2, mid = "audio"}
 		p.audio_tr = rtcAddTrackEx(pc, &a_init)
-		configure_audio_track(p.audio_tr, cb, true)
+		configure_audio_track(p.audio_tr, cb)
 		p.dc = rtcCreateDataChannel(pc, CONTROL_CHANNEL_LABEL)
 		if p.dc > 0 {
 			rtcSetUserPointer(p.dc, cb)

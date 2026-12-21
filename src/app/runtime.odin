@@ -25,6 +25,11 @@ Peer_Gain_Entry :: struct {
 	muted:      bool,
 }
 
+Desired_Audio_Pid :: struct {
+	pid: u32,
+	exe: string,
+}
+
 Audio_Runtime :: struct {
 	mu:         sync.Mutex,
 	allocator:  runtime.Allocator,
@@ -44,11 +49,16 @@ Audio_Runtime :: struct {
 	cap_extra_procs:  [dynamic]string,
 	cap_excl_procs:   [dynamic]string,
 
+	disc_seq:  u64,
+	disc_gen:  u64,
+	disc_pids: [dynamic]Desired_Audio_Pid,
+
 	log_fn:       Publisher_Log_Proc,
 	log_userdata: rawptr,
 
 	render_thread: ^thread.Thread,
 	cap_thread:    ^thread.Thread,
+	disc_thread:   ^thread.Thread,
 }
 
 audio_runtime_set_logger :: proc(ar: ^Audio_Runtime, fn: Publisher_Log_Proc, userdata: rawptr) {
@@ -79,10 +89,14 @@ audio_runtime_init :: proc(ar: ^Audio_Runtime, session: ^net.Session, buffer_ms:
 	ar.peer_gains = make(map[string]Peer_Gain_Entry, 16, allocator)
 	ar.cap_extra_procs = make([dynamic]string, allocator)
 	ar.cap_excl_procs = make([dynamic]string, allocator)
+	ar.disc_pids = make([dynamic]Desired_Audio_Pid, allocator)
 	media.audio_mixer_init(&ar.mixer, ar.desired_buffer_ms, allocator)
 
 	ar.render_thread = thread.create_and_start_with_data(ar, proc(data: rawptr) {
 		audio_render_loop((^Audio_Runtime)(data))
+	})
+	ar.disc_thread = thread.create_and_start_with_data(ar, proc(data: rawptr) {
+		audio_discovery_loop((^Audio_Runtime)(data))
 	})
 	ar.cap_thread = thread.create_and_start_with_data(ar, proc(data: rawptr) {
 		audio_capture_loop((^Audio_Runtime)(data))
@@ -105,6 +119,11 @@ audio_runtime_destroy :: proc(ar: ^Audio_Runtime) {
 		thread.destroy(ar.cap_thread)
 		ar.cap_thread = nil
 	}
+	if ar.disc_thread != nil {
+		thread.join(ar.disc_thread)
+		thread.destroy(ar.disc_thread)
+		ar.disc_thread = nil
+	}
 
 	sync.mutex_lock(&ar.mu)
 	for k, _ in ar.peer_gains { delete(k, ar.allocator) }
@@ -113,6 +132,8 @@ audio_runtime_destroy :: proc(ar: ^Audio_Runtime) {
 	delete(ar.cap_extra_procs)
 	for s in ar.cap_excl_procs { delete(s, ar.allocator) }
 	delete(ar.cap_excl_procs)
+	for d in ar.disc_pids { delete(d.exe, ar.allocator) }
+	delete(ar.disc_pids)
 	sync.mutex_unlock(&ar.mu)
 
 	media.audio_mixer_destroy(&ar.mixer)
@@ -171,19 +192,20 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 	_ = win.timeBeginPeriod(1)
 	defer _ = win.timeEndPeriod(1)
 
-	Rtp_Unwrap :: struct {
-		last_rtp: u32,
-		ticks:    i64,
-	}
-
 	player: platform.Wasapi_Player_Handle
 	last_open_attempt: time.Tick
+	last_endpoint_check: time.Tick
+	cur_endpoint_id := ""
 	pcm: [AUDIO_FRAME_FLOATS]f32
 	has_pending_pcm := false
 	known_gains := make(map[string]Peer_Gain_Entry, 16, ar.allocator)
-	rtp_state := make(map[string]Rtp_Unwrap, 16, ar.allocator)
+	rtp_state := make(map[string]media.Audio_Rtp_Unwrap, 16, ar.allocator)
+	rx_pkts := u64(0)
+	reanchors := u64(0)
+	last_stats_tick := time.tick_now()
 
 	defer {
+		delete(cur_endpoint_id, ar.allocator)
 		for k, _ in known_gains { delete(k, ar.allocator) }
 		delete(known_gains)
 		for k, _ in rtp_state { delete(k, ar.allocator) }
@@ -201,6 +223,7 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 		sync.mutex_lock(&ar.mu)
 		alive := ar.running
 		buf_ns := i64(ar.desired_buffer_ms) * media.NS_PER_MS
+		buf_ms := ar.desired_buffer_ms
 		dirty := ar.gains_dirty
 		ar.gains_dirty = false
 		gains_copy := make(map[string]Peer_Gain_Entry, len(ar.peer_gains) + 1, context.temp_allocator)
@@ -227,21 +250,19 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 		for i := 0; i < 32; i += 1 {
 			pkt, ok := net.session_pop_audio_packet(ar.session, context.temp_allocator)
 			if !ok { break }
+			now_ns := time.tick_now()._nsec
 			micros: u64
+			reanchored := false
 			if st, has := &rtp_state[pkt.peer_id]; has {
-				delta := i64(i32(pkt.rtp_ts - st.last_rtp))
-				st.last_rtp = pkt.rtp_ts
-				st.ticks += delta
-				micros = u64(max(st.ticks, 0)) * 1000 / 48
+				micros, reanchored = media.audio_rtp_unwrap_micros(st, pkt.rtp_ts, now_ns)
 			} else {
-				st_new := Rtp_Unwrap{
-					last_rtp = pkt.rtp_ts,
-					ticks    = 48_000,
-				}
+				st_new: media.Audio_Rtp_Unwrap
+				micros, reanchored = media.audio_rtp_unwrap_micros(&st_new, pkt.rtp_ts, now_ns)
 				rtp_state[strings.clone(pkt.peer_id, ar.allocator)] = st_new
-				micros = 1_000_000
 			}
-			_ = media.audio_mixer_push(&ar.mixer, pkt.peer_id, micros, pkt.data, time.tick_now()._nsec)
+			rx_pkts += 1
+			if reanchored { reanchors += 1 }
+			_ = media.audio_mixer_push(&ar.mixer, pkt.peer_id, micros, pkt.data, now_ns)
 			if g, has_g := known_gains[pkt.peer_id]; has_g {
 				media.audio_mixer_set_peer_gain(&ar.mixer, pkt.peer_id, g.volume_pct / 100.0, g.muted)
 			}
@@ -249,6 +270,21 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 		}
 
 		now := time.tick_now()
+		if time.tick_diff(last_endpoint_check, now) >= time.Second {
+			last_endpoint_check = now
+			ep := platform.wasapi_default_render_id(context.temp_allocator)
+			if len(ep) > 0 && ep != cur_endpoint_id {
+				if len(cur_endpoint_id) > 0 && player != nil {
+					platform.ps_wasapi_play_close(player)
+					player = nil
+					has_pending_pcm = false
+					last_open_attempt = {}
+				}
+				delete(cur_endpoint_id, ar.allocator)
+				cur_endpoint_id = strings.clone(ep, ar.allocator)
+			}
+		}
+
 		if player == nil && time.tick_diff(last_open_attempt, now) >= 2 * time.Second {
 			last_open_attempt = now
 			h, _, ok := platform.wasapi_play_open()
@@ -278,6 +314,19 @@ audio_render_loop :: proc(ar: ^Audio_Runtime) {
 		} else {
 			time.sleep(20 * time.Millisecond)
 		}
+
+		if time.tick_diff(last_stats_tick, now) >= 5 * time.Second {
+			last_stats_tick = now
+			if rx_pkts > 0 {
+				audio_log(ar, "audio_rx_stats", fmt.tprintf(
+					"rx_pkts=%d played=%d late=%d concealed=%d resets=%d overflows=%d reanchors=%d buf_ms=%d",
+					rx_pkts, ar.mixer.stats.played, ar.mixer.stats.late, ar.mixer.stats.concealed,
+					ar.mixer.stats.resets, ar.mixer.stats.overflows, reanchors, buf_ms,
+				))
+				rx_pkts = 0
+				reanchors = 0
+			}
+		}
 	}
 }
 
@@ -290,16 +339,94 @@ qpc_now_100ns :: proc() -> i64 {
 }
 
 @(private)
+audio_discovery_loop :: proc(ar: ^Audio_Runtime) {
+	self_pid := u32(win.GetCurrentProcessId())
+	last_gen := u64(0)
+	last_scan: time.Tick
+
+	for {
+		defer free_all(context.temp_allocator)
+
+		sync.mutex_lock(&ar.mu)
+		alive := ar.running
+		enabled := ar.cap_enabled
+		mode := ar.cap_mode
+		target_pid := ar.cap_target_pid
+		gen := ar.cap_generation
+		extra := make([]string, len(ar.cap_extra_procs), context.temp_allocator)
+		for s, i in ar.cap_extra_procs { extra[i] = strings.clone(s, context.temp_allocator) }
+		excl := make([]string, len(ar.cap_excl_procs), context.temp_allocator)
+		for s, i in ar.cap_excl_procs { excl[i] = strings.clone(s, context.temp_allocator) }
+		sync.mutex_unlock(&ar.mu)
+
+		if !alive { break }
+		filtered := enabled && (mode == .Exclude_Processes || mode == .Include_Processes)
+		if !filtered {
+			last_gen = 0
+			time.sleep(50 * time.Millisecond)
+			continue
+		}
+
+		now := time.tick_now()
+		if gen == last_gen && time.tick_diff(last_scan, now) < 250 * time.Millisecond {
+			time.sleep(50 * time.Millisecond)
+			continue
+		}
+		last_gen = gen
+		last_scan = now
+
+		tree := platform.process_snapshot(context.temp_allocator)
+		pids: [dynamic]u32
+		if mode == .Include_Processes {
+			pids = platform.select_included_pids(&tree, target_pid, extra, self_pid, context.temp_allocator)
+		} else {
+			act := platform.active_audio_pids(context.temp_allocator)
+			pids = platform.select_excluded_pids(&tree, act[:], excl, self_pid, context.temp_allocator)
+		}
+
+		resolved := make([dynamic]Desired_Audio_Pid, 0, len(pids), ar.allocator)
+		for pid in pids {
+			exe := ""
+			if node, ok := tree[pid]; ok { exe = node.exe_lower }
+			append(&resolved, Desired_Audio_Pid{pid = pid, exe = strings.clone(exe, ar.allocator)})
+		}
+		platform.destroy_process_snapshot(&tree, context.temp_allocator)
+
+		sync.mutex_lock(&ar.mu)
+		if ar.running && ar.cap_generation == gen {
+			for d in ar.disc_pids { delete(d.exe, ar.allocator) }
+			clear(&ar.disc_pids)
+			append(&ar.disc_pids, ..resolved[:])
+			delete(resolved)
+			ar.disc_gen = gen
+			ar.disc_seq += 1
+		} else {
+			for d in resolved { delete(d.exe, ar.allocator) }
+			delete(resolved)
+		}
+		sync.mutex_unlock(&ar.mu)
+	}
+}
+
+@(private)
 audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 	_ = win.timeBeginPeriod(1)
 	defer _ = win.timeEndPeriod(1)
 
-	handles := make(map[u32]platform.Wasapi_Capture_Handle, 16, ar.allocator)
+	Capture_Slot :: struct {
+		handle:         platform.Wasapi_Capture_Handle,
+		exe:            string,
+		fallback_frame: u64,
+		has_fallback:   bool,
+	}
+
+	handles := make(map[u32]Capture_Slot, 16, ar.allocator)
 	enc: media.Audio_Encoder
 	has_enc := false
 	cur_bitrate := u32(0)
 	cur_gen := u64(0)
-	last_scan: time.Tick
+	seen_disc_seq := u64(0)
+	last_direct_scan: time.Tick
 	accum := make([dynamic]f32, 0, AUDIO_FRAME_FLOATS * 4, ar.allocator)
 	read_buf := make([]f32, 4800 * 2, ar.allocator)
 	emitted := make([dynamic][media.AUDIO_SAMPLES]f32, 0, 8, ar.allocator)
@@ -308,15 +435,25 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 	opus_out: [4096]u8
 	cap_pts_us := u64(0)
 
-	close_all_handles :: proc(handles: ^map[u32]platform.Wasapi_Capture_Handle) {
-		for _, h in handles^ {
-			if h != nil { platform.ps_wasapi_cap_close(h) }
+	cap_pkts := u64(0)
+	non_silent_pkts := u64(0)
+	ts_err_pkts := u64(0)
+	disc_pkts := u64(0)
+	tx_pkts := u64(0)
+	lag_min_ms := f64(1e9)
+	lag_max_ms := f64(-1e9)
+	last_stats_tick := time.tick_now()
+
+	close_all_handles :: proc(handles: ^map[u32]Capture_Slot, alloc: runtime.Allocator) {
+		for _, slot in handles^ {
+			if slot.handle != nil { platform.ps_wasapi_cap_close(slot.handle) }
+			delete(slot.exe, alloc)
 		}
 		clear(handles)
 	}
 
 	defer {
-		close_all_handles(&handles)
+		close_all_handles(&handles, ar.allocator)
 		delete(handles)
 		delete(accum)
 		delete(read_buf, ar.allocator)
@@ -325,8 +462,6 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 		if has_enc { media.audio_encoder_close(&enc) }
 		free_all(context.temp_allocator)
 	}
-
-	self_pid := u32(win.GetCurrentProcessId())
 
 	for {
 		defer free_all(context.temp_allocator)
@@ -338,15 +473,22 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 		target_pid := ar.cap_target_pid
 		bitrate := ar.cap_bitrate_kbps
 		gen := ar.cap_generation
-		extra := make([]string, len(ar.cap_extra_procs), context.temp_allocator)
-		for s, i in ar.cap_extra_procs { extra[i] = strings.clone(s, context.temp_allocator) }
-		excl := make([]string, len(ar.cap_excl_procs), context.temp_allocator)
-		for s, i in ar.cap_excl_procs { excl[i] = strings.clone(s, context.temp_allocator) }
+		extra_len := len(ar.cap_extra_procs)
+		excl_len := len(ar.cap_excl_procs)
+		disc_ready := (mode == .Exclude_Processes || mode == .Include_Processes) && ar.disc_gen == gen && ar.disc_seq != seen_disc_seq
+		disc_copy: [dynamic]Desired_Audio_Pid
+		if disc_ready {
+			seen_disc_seq = ar.disc_seq
+			disc_copy = make([dynamic]Desired_Audio_Pid, 0, len(ar.disc_pids), context.temp_allocator)
+			for d in ar.disc_pids {
+				append(&disc_copy, Desired_Audio_Pid{pid = d.pid, exe = strings.clone(d.exe, context.temp_allocator)})
+			}
+		}
 		sync.mutex_unlock(&ar.mu)
 
 		if !alive { break }
 		if !enabled {
-			if len(handles) > 0 { close_all_handles(&handles) }
+			if len(handles) > 0 { close_all_handles(&handles, ar.allocator) }
 			if has_enc {
 				media.audio_encoder_close(&enc)
 				has_enc = false
@@ -366,49 +508,62 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 
 		now := time.tick_now()
 		gen_changed := gen != cur_gen
-		need_rescan := gen_changed || time.tick_diff(last_scan, now) >= time.Second
-		if need_rescan {
-			if gen_changed {
-				close_all_handles(&handles)
-				clear(&accum)
-				tl.initialized = false
-				cur_gen = gen
-				audio_log(ar, "audio_capture_mode", fmt.tprintf("mode=%v target_pid=%d bitrate=%d extra=%d excl=%d", mode, target_pid, bitrate, len(extra), len(excl)))
-			}
-			last_scan = now
-			prev_count := len(handles)
+		if gen_changed {
+			close_all_handles(&handles, ar.allocator)
+			clear(&accum)
+			tl.initialized = false
+			cur_gen = gen
+			seen_disc_seq = 0
+			last_direct_scan = {}
+			cap_pkts = 0
+			non_silent_pkts = 0
+			ts_err_pkts = 0
+			disc_pkts = 0
+			tx_pkts = 0
+			lag_min_ms = 1e9
+			lag_max_ms = -1e9
+			last_stats_tick = now
+			audio_log(ar, "audio_capture_mode", fmt.tprintf("mode=%v target_pid=%d bitrate=%d extra=%d excl=%d", mode, target_pid, bitrate, extra_len, excl_len))
+		}
 
-			desired := make(map[u32]bool, 16, context.temp_allocator)
-			switch mode {
-			case .Plain_Desktop:
-				desired[0] = true
-			case .Single_Process:
-				if target_pid != 0 { desired[target_pid] = true }
-			case .Include_Processes:
-				tree := platform.process_snapshot(context.temp_allocator)
-				pids := platform.select_included_pids(&tree, target_pid, extra, self_pid, context.temp_allocator)
-				for pid in pids { desired[pid] = true }
-				platform.destroy_process_snapshot(&tree, context.temp_allocator)
-			case .Exclude_Processes:
-				tree := platform.process_snapshot(context.temp_allocator)
-				act := platform.active_audio_pids(context.temp_allocator)
-				pids := platform.select_excluded_pids(&tree, act[:], excl, self_pid, context.temp_allocator)
-				for pid in pids { desired[pid] = true }
-				platform.destroy_process_snapshot(&tree, context.temp_allocator)
+		use_timeline := mode == .Exclude_Processes || mode == .Include_Processes
+		need_reconcile := false
+		desired := make(map[u32]string, 16, context.temp_allocator)
+		if use_timeline {
+			if disc_ready {
+				need_reconcile = true
+				for d in disc_copy {
+					desired[d.pid] = d.exe
+				}
 			}
+		} else if gen_changed || (len(handles) == 0 && time.tick_diff(last_direct_scan, now) >= time.Second) {
+			need_reconcile = true
+			last_direct_scan = now
+			if mode == .Plain_Desktop {
+				desired[0] = "desktop"
+			} else if target_pid != 0 {
+				desired[target_pid] = "process"
+			}
+		}
+
+		if need_reconcile {
+			prev_count := len(handles)
+			changed := false
 
 			stale := make([dynamic]u32, context.temp_allocator)
 			for pid, _ in handles {
 				if !(pid in desired) { append(&stale, pid) }
 			}
 			for pid in stale {
-				if h, ok := handles[pid]; ok && h != nil {
-					platform.ps_wasapi_cap_close(h)
+				if slot, ok := handles[pid]; ok {
+					if slot.handle != nil { platform.ps_wasapi_cap_close(slot.handle) }
+					delete(slot.exe, ar.allocator)
 				}
 				delete_key(&handles, pid)
+				changed = true
 			}
 			// select_excluded_pids returns allowed PIDs to include, so all process-loopback modes use include_tree = true.
-			for pid, _ in desired {
+			for pid, exe in desired {
 				if pid in handles { continue }
 				h: platform.Wasapi_Capture_Handle
 				err_s: string
@@ -419,15 +574,23 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 					h, err_s, ok = platform.wasapi_cap_open_process(pid, true)
 				}
 				if ok && h != nil {
-					handles[pid] = h
+					handles[pid] = Capture_Slot{handle = h, exe = strings.clone(exe, ar.allocator)}
+					changed = true
 				} else {
-					audio_log(ar, "audio_capture_open", fmt.tprintf("pid=%d mode=%v ok=false err=%s", pid, mode, err_s))
+					audio_log(ar, "audio_capture_open", fmt.tprintf("pid=%d exe=%s mode=%v ok=false err=%s", pid, exe, mode, err_s))
 				}
 			}
-			if len(handles) != prev_count {
-				audio_log(ar, "audio_capture_open", fmt.tprintf("mode=%v active_handles=%d desired=%d", mode, len(handles), len(desired)))
+			if changed {
+				b := strings.builder_make(context.temp_allocator)
+				first_pid := true
+				for pid, slot in handles {
+					if !first_pid { strings.write_byte(&b, ',') }
+					fmt.sbprintf(&b, "%d:%s", pid, slot.exe)
+					first_pid = false
+				}
+				audio_log(ar, "audio_capture_open", fmt.tprintf("mode=%v active_handles=%d desired=%d pids=%s", mode, len(handles), len(desired), strings.to_string(b)))
 			}
-			if (mode == .Exclude_Processes || mode == .Include_Processes) && len(handles) > 0 && (prev_count == 0 || !tl.initialized) {
+			if use_timeline && len(handles) > 0 && (prev_count == 0 || !tl.initialized) {
 				media.capture_timeline_reset(&tl, qpc_now_100ns())
 			}
 		}
@@ -437,21 +600,52 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 			continue
 		}
 
-		use_timeline := mode == .Exclude_Processes || mode == .Include_Processes
 		dead := make([dynamic]u32, context.temp_allocator)
+		now_100ns := qpc_now_100ns()
+		now_frame := u64(0)
+		if tl.initialized && now_100ns > tl.epoch_100ns {
+			now_frame = u64((i128(now_100ns - tl.epoch_100ns) * i128(media.AUDIO_RATE)) / 10_000_000)
+		}
 
-		for pid, h in handles {
+		for pid, &slot in handles {
 			for pkt_i := 0; pkt_i < 16; pkt_i += 1 {
 				silent: i32
 				qpc: i64
-				n := int(platform.ps_wasapi_cap_read(h, &read_buf[0], 4800, &silent, &qpc))
+				flags: u32
+				n := int(platform.ps_wasapi_cap_read(slot.handle, &read_buf[0], 4800, &silent, &qpc, &flags))
 				if n < 0 {
 					append(&dead, pid)
 					break
 				}
 				if n == 0 { break }
+				cap_pkts += 1
+				if silent == 0 { non_silent_pkts += 1 }
+				if (flags & platform.WASAPI_FLAG_DISCONTINUITY) != 0 { disc_pkts += 1 }
 				if use_timeline {
-					media.capture_timeline_add(&tl, qpc, read_buf[:n * 2], n, silent != 0)
+					if qpc > 0 {
+						lag_ms := f64(now_100ns - qpc) / 10_000.0
+						if lag_ms < lag_min_ms { lag_min_ms = lag_ms }
+						if lag_ms > lag_max_ms { lag_max_ms = lag_ms }
+						diff_100ns := i128(qpc) - i128(tl.epoch_100ns)
+						numer := diff_100ns * i128(media.AUDIO_RATE) + 5_000_000
+						start_frame := numer >= 0 ? numer / 10_000_000 : -((-numer + 9_999_999) / 10_000_000)
+						media.capture_timeline_add_at_frame(&tl, start_frame, read_buf[:n * 2], n, silent != 0)
+						if start_frame >= 0 {
+							slot.fallback_frame = u64(start_frame) + u64(n)
+							slot.has_fallback = true
+						}
+					} else {
+						ts_err_pkts += 1
+						if !slot.has_fallback {
+							seed := now_frame > 720 ? now_frame - 720 : 0
+							slot.fallback_frame = max(tl.next_frame, seed)
+							slot.has_fallback = true
+						}
+						max_fb := max(tl.next_frame, now_frame)
+						slot.fallback_frame = clamp(slot.fallback_frame, tl.next_frame, max_fb)
+						media.capture_timeline_add_at_frame(&tl, i128(slot.fallback_frame), read_buf[:n * 2], n, silent != 0)
+						slot.fallback_frame += u64(n)
+					}
 				} else if silent == 0 {
 					append(&accum, ..read_buf[:n * 2])
 				} else {
@@ -462,7 +656,10 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 			}
 		}
 		for pid in dead {
-			if h, ok := handles[pid]; ok && h != nil { platform.ps_wasapi_cap_close(h) }
+			if slot, ok := handles[pid]; ok {
+				if slot.handle != nil { platform.ps_wasapi_cap_close(slot.handle) }
+				delete(slot.exe, ar.allocator)
+			}
 			delete_key(&handles, pid)
 		}
 
@@ -473,7 +670,9 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 				for &blk in emitted {
 					nb, ok := media.audio_encoder_encode(&enc, blk[:], opus_out[:])
 					if ok && nb > 0 {
-						net.session_send_audio_packet(ar.session, opus_out[:nb], cap_pts_us)
+						if net.session_send_audio_packet(ar.session, opus_out[:nb], cap_pts_us) > 0 {
+							tx_pkts += 1
+						}
 						cap_pts_us += media.AUDIO_PACKET_US
 					}
 				}
@@ -481,7 +680,9 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 				for len(accum) >= AUDIO_FRAME_FLOATS {
 					nb, ok := media.audio_encoder_encode(&enc, accum[:AUDIO_FRAME_FLOATS], opus_out[:])
 					if ok && nb > 0 {
-						net.session_send_audio_packet(ar.session, opus_out[:nb], cap_pts_us)
+						if net.session_send_audio_packet(ar.session, opus_out[:nb], cap_pts_us) > 0 {
+							tx_pkts += 1
+						}
 						cap_pts_us += media.AUDIO_PACKET_US
 					}
 					rem := len(accum) - AUDIO_FRAME_FLOATS
@@ -495,7 +696,24 @@ audio_capture_loop :: proc(ar: ^Audio_Runtime) {
 			clear(&accum)
 		}
 
-		time.sleep(5 * time.Millisecond)
+		if time.tick_diff(last_stats_tick, now) >= 5 * time.Second {
+			last_stats_tick = now
+			lmin := lag_min_ms <= lag_max_ms ? lag_min_ms : 0.0
+			lmax := lag_min_ms <= lag_max_ms ? lag_max_ms : 0.0
+			audio_log(ar, "audio_tx_stats", fmt.tprintf(
+				"handles=%d cap_pkts=%d non_silent=%d ts_err=%d disc=%d tl_late=%d tx_pkts=%d lag_ms=[%.1f,%.1f]",
+				len(handles), cap_pkts, non_silent_pkts, ts_err_pkts, disc_pkts, tl.late_frames, tx_pkts, lmin, lmax,
+			))
+			cap_pkts = 0
+			non_silent_pkts = 0
+			ts_err_pkts = 0
+			disc_pkts = 0
+			tx_pkts = 0
+			lag_min_ms = 1e9
+			lag_max_ms = -1e9
+		}
+
+		time.sleep(2 * time.Millisecond)
 	}
 }
 

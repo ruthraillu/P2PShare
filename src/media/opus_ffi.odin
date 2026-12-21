@@ -4,12 +4,16 @@ import "core:c"
 
 foreign import libopus "../../vendor/lib/opus.lib"
 
-OPUS_OK                :: c.int(0)
-OPUS_APPLICATION_AUDIO :: c.int(2049)
+OPUS_OK                          :: c.int(0)
+OPUS_APPLICATION_AUDIO           :: c.int(2049)
+OPUS_APPLICATION_RESTRICTED_LOWDELAY :: c.int(2051)
 
 OPUS_SET_BITRATE_REQUEST :: c.int(4002)
 OPUS_SET_VBR_REQUEST     :: c.int(4006)
+OPUS_SET_SIGNAL_REQUEST  :: c.int(4024)
 OPUS_RESET_STATE         :: c.int(4028)
+
+OPUS_SIGNAL_MUSIC        :: c.int32_t(3002)
 
 Opus_Encoder :: distinct rawptr
 Opus_Decoder :: distinct rawptr

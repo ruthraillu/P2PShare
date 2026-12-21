@@ -88,7 +88,7 @@ Audio_Encoder :: struct {
 
 audio_encoder_open :: proc(bitrate_kbps: u32) -> (enc: Audio_Encoder, ok: bool) {
 	err: c.int
-	h := opus_encoder_create(AUDIO_RATE, 2, OPUS_APPLICATION_AUDIO, &err)
+	h := opus_encoder_create(AUDIO_RATE, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err)
 	if h == nil || err != OPUS_OK {
 		if h != nil { opus_encoder_destroy(h) }
 		return {}, false
@@ -96,7 +96,43 @@ audio_encoder_open :: proc(bitrate_kbps: u32) -> (enc: Audio_Encoder, ok: bool) 
 	bps := c.int32_t(clamp(bitrate_kbps, 64, 512) * 1000)
 	_ = opus_encoder_ctl_i32(h, OPUS_SET_BITRATE_REQUEST, bps)
 	_ = opus_encoder_ctl_i32(h, OPUS_SET_VBR_REQUEST, 0)
+	_ = opus_encoder_ctl_i32(h, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC)
 	return Audio_Encoder{h}, true
+}
+
+Audio_Rtp_Unwrap :: struct {
+	initialized:  bool,
+	last_rtp:     u32,
+	ticks:        i64,
+	last_recv_ns: i64,
+}
+
+// Re-anchors monotonically forward when a sender restarts (rtp_ts jumps backward/stalls)
+// so downstream timestamps never clamp to 0 and lock the mixer into PLC loops.
+audio_rtp_unwrap_micros :: proc(st: ^Audio_Rtp_Unwrap, rtp_ts: u32, now_ns: i64) -> (micros: u64, reanchored: bool) {
+	if !st.initialized {
+		st^ = Audio_Rtp_Unwrap{
+			initialized  = true,
+			last_rtp     = rtp_ts,
+			ticks        = 48_000,
+			last_recv_ns = now_ns,
+		}
+		return 1_000_000, false
+	}
+
+	delta := i64(i32(rtp_ts - st.last_rtp))
+	gap_ns := now_ns - st.last_recv_ns
+	if gap_ns > 500 * NS_PER_MS || delta < -48_000 || delta > 480_000 || st.ticks + delta < 48_000 {
+		st.ticks = max(st.ticks, 48_000) + 480_000
+		st.last_rtp = rtp_ts
+		st.last_recv_ns = now_ns
+		return u64(st.ticks) * 1000 / 48, true
+	}
+
+	st.last_rtp = rtp_ts
+	st.ticks += delta
+	st.last_recv_ns = now_ns
+	return u64(st.ticks) * 1000 / 48, false
 }
 
 audio_encoder_close :: proc(enc: ^Audio_Encoder) {
@@ -138,6 +174,7 @@ Audio_Voice :: struct {
 
 Audio_Mixer_Stats :: struct {
 	received:  u64,
+	played:    u64,
 	late:      u64,
 	resets:    u64,
 	overflows: u64,
@@ -321,16 +358,25 @@ audio_mixer_render :: proc(m: ^Audio_Mixer, now_ns: i64, out_pcm: []f32) {
 			decoded_ok = n == AUDIO_FRAMES
 			v.missing = 0
 		} else {
-			// Packet missing: run PLC for up to 5 frames before stopping noise tail.
+			// Packet missing: run PLC for up to 5 frames before stopping noise tail,
+			// but keep counting missing frames so a stalled voice resets cleanly at 10.
 			if v.missing < 5 {
 				n := opus_decode_float(v.decoder, nil, 0, &pcm[0], AUDIO_FRAMES, 0)
 				decoded_ok = n == AUDIO_FRAMES
-				v.missing += 1
 				m.stats.concealed += 1
 			}
+			v.missing += 1
 		}
 
+		if decoded_ok {
+			m.stats.played += 1
+		}
 		v.next_us += AUDIO_PACKET_US
+		if v.missing >= 10 {
+			reset_voice_locked(&v, now_ns, m.buffer_ns, alloc)
+			m.stats.resets += 1
+			continue
+		}
 		if !decoded_ok || v.muted || v.volume <= 0.001 {
 			continue
 		}
@@ -342,11 +388,13 @@ audio_mixer_render :: proc(m: ^Audio_Mixer, now_ns: i64, out_pcm: []f32) {
 
 // Mixes independent WASAPI process-loopback streams onto a shared 48 kHz QPC timeline.
 Capture_Timeline :: struct {
-	allocator:   runtime.Allocator,
-	epoch_100ns: i64,
-	next_frame:  u64,
-	blocks:      map[u64][AUDIO_SAMPLES]f32,
-	initialized: bool,
+	allocator:      runtime.Allocator,
+	epoch_100ns:    i64,
+	next_frame:     u64,
+	blocks:         map[u64][AUDIO_SAMPLES]f32,
+	late_frames:    u64,
+	emitted_blocks: u64,
+	initialized:    bool,
 }
 
 capture_timeline_init :: proc(tl: ^Capture_Timeline, allocator := context.allocator) {
@@ -360,6 +408,8 @@ capture_timeline_reset :: proc(tl: ^Capture_Timeline, now_100ns: i64) {
 	clear(&tl.blocks)
 	tl.epoch_100ns = now_100ns
 	tl.next_frame = 0
+	tl.late_frames = 0
+	tl.emitted_blocks = 0
 	tl.initialized = now_100ns > 0
 }
 
@@ -369,24 +419,21 @@ capture_timeline_destroy :: proc(tl: ^Capture_Timeline) {
 	tl^ = {}
 }
 
-capture_timeline_add :: proc(tl: ^Capture_Timeline, qpc_100ns: i64, pcm: []f32, frames: int, silent: bool) {
-	if tl == nil || !tl.initialized || qpc_100ns <= 0 || frames <= 0 || frames > AUDIO_RATE {
+capture_timeline_add_at_frame :: proc(tl: ^Capture_Timeline, start_frame: i128, pcm: []f32, frames: int, silent: bool) {
+	if tl == nil || !tl.initialized || frames <= 0 || frames > AUDIO_RATE {
 		return
 	}
 	if !silent && len(pcm) < frames * 2 {
 		return
 	}
 
-	diff_100ns := i128(qpc_100ns) - i128(tl.epoch_100ns)
-	numer := diff_100ns * i128(AUDIO_RATE) + 5_000_000
-	start := numer >= 0 ? numer / 10_000_000 : -((-numer + 9_999_999) / 10_000_000)
-
-	offset := clamp(i128(tl.next_frame) - start, 0, i128(frames))
+	offset := clamp(i128(tl.next_frame) - start_frame, 0, i128(frames))
+	tl.late_frames += u64(offset)
 	if silent { return }
 
-	end := clamp(i128(tl.next_frame) + i128(AUDIO_FRAMES * 12) - start, 0, i128(frames))
+	end := clamp(i128(tl.next_frame) + i128(AUDIO_FRAMES * 12) - start_frame, 0, i128(frames))
 	for offset < end {
-		frame := u64(start + offset)
+		frame := u64(start_frame + offset)
 		inside := int(frame % u64(AUDIO_FRAMES))
 		count := min(AUDIO_FRAMES - inside, int(end - offset))
 		key := frame / u64(AUDIO_FRAMES)
@@ -403,12 +450,22 @@ capture_timeline_add :: proc(tl: ^Capture_Timeline, qpc_100ns: i64, pcm: []f32, 
 	}
 }
 
+capture_timeline_add :: proc(tl: ^Capture_Timeline, qpc_100ns: i64, pcm: []f32, frames: int, silent: bool) {
+	if tl == nil || !tl.initialized || qpc_100ns <= 0 || frames <= 0 || frames > AUDIO_RATE {
+		return
+	}
+	diff_100ns := i128(qpc_100ns) - i128(tl.epoch_100ns)
+	numer := diff_100ns * i128(AUDIO_RATE) + 5_000_000
+	start := numer >= 0 ? numer / 10_000_000 : -((-numer + 9_999_999) / 10_000_000)
+	capture_timeline_add_at_frame(tl, start, pcm, frames, silent)
+}
+
 capture_timeline_emit :: proc(tl: ^Capture_Timeline, now_100ns: i64, out_frames: ^[dynamic][AUDIO_SAMPLES]f32) {
 	if tl == nil || !tl.initialized || now_100ns <= tl.epoch_100ns { return }
 	elapsed_100ns := i128(now_100ns - tl.epoch_100ns)
 	now_frame := u64((elapsed_100ns * i128(AUDIO_RATE)) / 10_000_000)
-	// Leave 30 ms for independent WASAPI loopback clients to deliver the same sample times.
-	delay := u64(AUDIO_RATE * 30 / 1000)
+	// Leave 50 ms for independent WASAPI loopback clients to deliver the same sample times.
+	delay := u64(AUDIO_RATE * 50 / 1000)
 	if now_frame <= delay { return }
 	ready := now_frame - delay
 	if ready < tl.next_frame + u64(AUDIO_FRAMES) { return }
@@ -437,5 +494,6 @@ capture_timeline_emit :: proc(tl: ^Capture_Timeline, now_100ns: i64, out_frames:
 		}
 		append(out_frames, blk)
 		tl.next_frame += u64(AUDIO_FRAMES)
+		tl.emitted_blocks += 1
 	}
 }

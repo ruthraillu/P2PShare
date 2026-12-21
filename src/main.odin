@@ -1102,7 +1102,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 			ops.diag_log_event(&app_s.diag_logger, "hardware_adapter", fmt.tprintf("adapter=%d vendor=0x%04X device=0x%04X luid=%d driver=%d name=%s", g.index, g.vendor, g.device, g.luid, g.driver, g.name))
 		}
 	}
-	app.audio_runtime_init(&app_s.audio_rt, &app_s.session, app_s.cfg.playback.buffer_ms)
+	app.audio_runtime_init(&app_s.audio_rt, &app_s.session, max(app_s.cfg.audio.playback_buffer_ms, app_s.cfg.playback.buffer_ms))
 	app.audio_runtime_set_logger(&app_s.audio_rt, proc(ud: rawptr, ev, detail: string) {
 		if ud == nil { return }
 		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)

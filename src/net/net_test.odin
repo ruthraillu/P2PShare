@@ -926,3 +926,177 @@ test_libdatachannel_bidirectional_video_rtp_nack_loopback :: proc(t: ^testing.T)
 	_ = rtcDeletePeerConnection(a.pc)
 	_ = rtcDeletePeerConnection(b.pc)
 }
+
+Bidir_Audio_Side :: struct {
+	mu:       sync.Mutex,
+	pc:       c.int,
+	other_pc: c.int,
+	a_tr:     c.int,
+	a_open:   bool,
+	got_ts:   u32,
+	got_data: [dynamic]u8,
+}
+
+@(private)
+ba_on_desc :: proc "c" (pc: c.int, sdp: cstring, kind: cstring, ptr: rawptr) {
+	context = runtime.default_context()
+	_ = pc
+	side := (^Bidir_Audio_Side)(ptr)
+	if side == nil { return }
+	sync.mutex_lock(&side.mu)
+	other := side.other_pc
+	sync.mutex_unlock(&side.mu)
+	if other > 0 {
+		_ = rtcSetRemoteDescription(other, sdp, kind)
+		if string(kind) == "offer" {
+			_ = rtcSetLocalDescription(other, "answer")
+		}
+	}
+}
+
+@(private)
+ba_on_cand :: proc "c" (pc: c.int, cand: cstring, mid: cstring, ptr: rawptr) {
+	context = runtime.default_context()
+	_ = pc
+	side := (^Bidir_Audio_Side)(ptr)
+	if side == nil { return }
+	sync.mutex_lock(&side.mu)
+	other := side.other_pc
+	sync.mutex_unlock(&side.mu)
+	if other > 0 { _ = rtcAddRemoteCandidate(other, cand, mid) }
+}
+
+@(private)
+ba_on_open :: proc "c" (tr: c.int, ptr: rawptr) {
+	context = runtime.default_context()
+	side := (^Bidir_Audio_Side)(ptr)
+	if side == nil { return }
+	sync.mutex_lock(&side.mu)
+	if tr == side.a_tr { side.a_open = true }
+	sync.mutex_unlock(&side.mu)
+}
+
+@(private)
+ba_on_msg :: proc "c" (tr: c.int, data: rawptr, size: c.int, ptr: rawptr) {
+	context = runtime.default_context()
+	side := (^Bidir_Audio_Side)(ptr)
+	if side == nil || data == nil || size <= 0 { return }
+	raw := ([^]u8)(data)[:size]
+	_, ts, _, _, _, payload, ok := parse_rtp_packet(raw)
+	if !ok || len(payload) == 0 { return }
+	sync.mutex_lock(&side.mu)
+	if tr == side.a_tr {
+		side.got_ts = ts
+		clear(&side.got_data)
+		append(&side.got_data, ..payload)
+	}
+	sync.mutex_unlock(&side.mu)
+}
+
+@(private)
+ba_on_track :: proc "c" (pc: c.int, tr: c.int, ptr: rawptr) {
+	context = runtime.default_context()
+	_ = pc
+	side := (^Bidir_Audio_Side)(ptr)
+	if side == nil { return }
+	rtcSetUserPointer(tr, side)
+	sync.mutex_lock(&side.mu)
+	side.a_tr = tr
+	if rtcIsOpen(tr) { side.a_open = true }
+	sync.mutex_unlock(&side.mu)
+	_ = rtcSetOpenCallback(tr, ba_on_open)
+	_ = rtcChainRtcpReceivingSession(tr)
+	_ = rtcSetMessageCallback(tr, ba_on_msg)
+}
+
+@(private)
+ba_make_rtp :: proc(pt: u8, seq: u16, ts: u32, ssrc: u32, payload: []u8, buf: []u8) -> int {
+	buf[0] = 0x80
+	buf[1] = pt & 0x7F
+	buf[2] = u8(seq >> 8)
+	buf[3] = u8(seq)
+	buf[4] = u8(ts >> 24)
+	buf[5] = u8(ts >> 16)
+	buf[6] = u8(ts >> 8)
+	buf[7] = u8(ts)
+	buf[8] = u8(ssrc >> 24)
+	buf[9] = u8(ssrc >> 16)
+	buf[10] = u8(ssrc >> 8)
+	buf[11] = u8(ssrc)
+	copy(buf[12:], payload)
+	return 12 + len(payload)
+}
+
+@(test)
+test_libdatachannel_bidirectional_raw_audio_rtp :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	testing.expect(t, rtc_runtime_init(.Warning), "rtcPreload ok")
+	defer rtc_runtime_shutdown()
+
+	a := new(Bidir_Audio_Side)
+	b := new(Bidir_Audio_Side)
+	a.got_data = make([dynamic]u8)
+	b.got_data = make([dynamic]u8)
+	defer {
+		delete(a.got_data); free(a)
+		delete(b.got_data); free(b)
+	}
+
+	cfg := Rtc_Configuration{disableAutoNegotiation = true}
+	a.pc = rtcCreatePeerConnection(&cfg)
+	b.pc = rtcCreatePeerConnection(&cfg)
+	a.other_pc = b.pc
+	b.other_pc = a.pc
+
+	rtcSetUserPointer(a.pc, a)
+	rtcSetUserPointer(b.pc, b)
+	_ = rtcSetLocalDescriptionCallback(a.pc, ba_on_desc)
+	_ = rtcSetLocalDescriptionCallback(b.pc, ba_on_desc)
+	_ = rtcSetLocalCandidateCallback(a.pc, ba_on_cand)
+	_ = rtcSetLocalCandidateCallback(b.pc, ba_on_cand)
+	_ = rtcSetTrackCallback(b.pc, ba_on_track)
+
+	a_init := Rtc_Track_Init{direction = .SendRecv, codec = .Opus, payloadType = 111, ssrc = 2, mid = "audio"}
+	a.a_tr = rtcAddTrackEx(a.pc, &a_init)
+	rtcSetUserPointer(a.a_tr, a)
+	_ = rtcSetOpenCallback(a.a_tr, ba_on_open)
+	_ = rtcChainRtcpReceivingSession(a.a_tr)
+	_ = rtcSetMessageCallback(a.a_tr, ba_on_msg)
+
+	testing.expect_value(t, rtcSetLocalDescription(a.pc, "offer"), RTC_ERR_SUCCESS)
+
+	ready := false
+	for i := 0; i < 100; i += 1 {
+		sync.mutex_lock(&a.mu); ao := a.a_open; sync.mutex_unlock(&a.mu)
+		sync.mutex_lock(&b.mu); bo := b.a_open; sync.mutex_unlock(&b.mu)
+		if ao && bo { ready = true; break }
+		time.sleep(20 * time.Millisecond)
+	}
+	testing.expect(t, ready, "bidirectional audio track should open")
+
+	opus_ab := []u8{0xFC, 0x11, 0x22, 0x33, 0x44}
+	opus_ba := []u8{0xFC, 0xAA, 0xBB, 0xCC, 0xDD}
+	buf_ab: [64]u8
+	buf_ba: [64]u8
+	n_ab := ba_make_rtp(111, 7, 4800, 2, opus_ab, buf_ab[:])
+	n_ba := ba_make_rtp(111, 9, 9600, 2, opus_ba, buf_ba[:])
+	_ = rtcSendMessage(a.a_tr, &buf_ab[0], c.int(n_ab))
+	_ = rtcSendMessage(b.a_tr, &buf_ba[0], c.int(n_ba))
+
+	both := false
+	for i := 0; i < 60; i += 1 {
+		sync.mutex_lock(&a.mu); got_a := len(a.got_data) == len(opus_ba) && a.got_ts == 9600; sync.mutex_unlock(&a.mu)
+		sync.mutex_lock(&b.mu); got_b := len(b.got_data) == len(opus_ab) && b.got_ts == 4800; sync.mutex_unlock(&b.mu)
+		if got_a && got_b { both = true; break }
+		time.sleep(15 * time.Millisecond)
+	}
+	testing.expect(t, both, "both A->B and B->A raw Opus RTP must arrive intact on SendRecv track")
+
+	sync.mutex_lock(&a.mu); a.other_pc = 0; sync.mutex_unlock(&a.mu)
+	sync.mutex_lock(&b.mu); b.other_pc = 0; sync.mutex_unlock(&b.mu)
+	_ = rtcClosePeerConnection(a.pc)
+	_ = rtcClosePeerConnection(b.pc)
+	_ = rtcDeletePeerConnection(a.pc)
+	_ = rtcDeletePeerConnection(b.pc)
+}

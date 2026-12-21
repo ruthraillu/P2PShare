@@ -16,7 +16,7 @@ import "core:time"
 import "../config"
 import net "../net"
 
-APP_VERSION             :: "0.15.1"
+APP_VERSION             :: "0.15.2"
 LATEST_MANIFEST_URL     :: "https://github.com/ruthraillu/P2PShare/releases/latest/download/latest.json"
 GITHUB_API_LATEST_URL   :: "https://api.github.com/repos/ruthraillu/P2PShare/releases/latest"
 RELEASES_BASE_URL       :: "https://github.com/ruthraillu/P2PShare/releases/download"
@@ -24,7 +24,6 @@ UPDATE_ZIP_NAME         :: "P2PShare-Windows-x64.zip"
 UPDATE_SIG_NAME         :: "P2PShare-Windows-x64.zip.sig"
 UPDATE_PUBLIC_KEY_HEX   :: "bb9ccfd7a732935c5a237a1e261d79e5b236b8d09ab9f740e0576985fcf75833"
 MAX_UPDATE_ZIP_BYTES    :: u64(256 * 1024 * 1024)
-CHECK_INTERVAL_SECONDS  :: i64(6 * 60 * 60)
 
 Semver :: struct {
 	major: u32,
@@ -241,13 +240,8 @@ updater_snapshot :: proc(u: ^Updater, allocator := context.allocator) -> Update_
 }
 
 should_auto_check_updates :: proc(data_dir: string) -> bool {
-	p, _ := filepath.join({data_dir, "updates", "last_check.txt"}, context.temp_allocator)
-	raw, err := os.read_entire_file(p, context.temp_allocator)
-	if err != nil { return true }
-	last_secs, ok := strconv.parse_i64(strings.trim_space(string(raw)), 10)
-	if !ok { return true }
-	now_secs := time.to_unix_seconds(time.now())
-	return now_secs - last_secs >= CHECK_INTERVAL_SECONDS
+	_ = data_dir
+	return true
 }
 
 record_update_check_time :: proc(data_dir: string) {
@@ -305,13 +299,10 @@ parse_github_release_fallback :: proc(body: []u8, allocator := context.allocator
 }
 
 updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
+	_ = auto_triggered
 	if u == nil { return }
 	sync.mutex_lock(&u.mu)
 	if u.worker_busy {
-		sync.mutex_unlock(&u.mu)
-		return
-	}
-	if auto_triggered && !should_auto_check_updates(u.data_dir) {
 		sync.mutex_unlock(&u.mu)
 		return
 	}
