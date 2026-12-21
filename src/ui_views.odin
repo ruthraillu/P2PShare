@@ -3040,88 +3040,98 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 								ui.line_edit_set(&app_s.group_name_input, app_s.cfg.share_groups[app_s.selected_group_idx].name)
 							}
 							cur_g := &app_s.cfg.share_groups[app_s.selected_group_idx]
-							ui.section_label(ctx, config.tr(lang, .Group_Name_Upper))
-							g_sig := ui.line_edit(ctx, "##grp_name_ed", &app_s.group_name_input, config.tr(lang, .Group_Name_Upper))
-							if .Commit in g_sig.flags {
-								nv := strings.trim_space(ui.line_edit_str(&app_s.group_name_input))
-								if len(nv) > 0 {
-									delete(cur_g.name)
-									cur_g.name = strings.clone(nv)
-									persist_config_now(app_s)
-								}
-							}
-							ui.section_label(ctx, config.tr(lang, .Priority_Procs_Upper))
-							rl_res := ui.reorderable_list_ex(ctx, "##grp_procs_rl", cur_g.processes[:], ui.Reorderable_List_Options{
-								show_index        = true,
-								show_move_buttons = true,
-								show_remove       = true,
-								empty_text        = config.tr(lang, .No_Processes),
-							})
-							if rl_res.moved_from >= 0 && rl_res.moved_to >= 0 && rl_res.moved_from != rl_res.moved_to &&
-							   rl_res.moved_from < len(cur_g.processes) && rl_res.moved_to < len(cur_g.processes) {
-								tmp := cur_g.processes[rl_res.moved_from]
-								if rl_res.moved_to > rl_res.moved_from {
-									for k := rl_res.moved_from; k < rl_res.moved_to; k += 1 {
-										cur_g.processes[k] = cur_g.processes[k + 1]
+							if ui.card(ctx) {
+								if clay.UI()({
+									layout = {
+										sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+										padding         = clay.PaddingAll(u16(m.pad_x)),
+										childGap        = u16(m.gap),
+										layoutDirection = .TopToBottom,
+									},
+								}) {
+									ui.section_label(ctx, config.tr(lang, .Group_Name_Upper))
+									g_sig := ui.line_edit(ctx, "##grp_name_ed", &app_s.group_name_input, config.tr(lang, .Group_Name_Upper))
+									if .Commit in g_sig.flags {
+										nv := strings.trim_space(ui.line_edit_str(&app_s.group_name_input))
+										if len(nv) > 0 {
+											delete(cur_g.name)
+											cur_g.name = strings.clone(nv)
+											persist_config_now(app_s)
+										}
 									}
-								} else {
-									for k := rl_res.moved_from; k > rl_res.moved_to; k -= 1 {
-										cur_g.processes[k] = cur_g.processes[k - 1]
+									ui.section_label(ctx, config.tr(lang, .Priority_Procs_Upper))
+									rl_res := ui.reorderable_list_ex(ctx, "##grp_procs_rl", cur_g.processes[:], ui.Reorderable_List_Options{
+										show_index        = true,
+										show_move_buttons = true,
+										show_remove       = true,
+										empty_text        = config.tr(lang, .No_Processes),
+									})
+									if rl_res.moved_from >= 0 && rl_res.moved_to >= 0 && rl_res.moved_from != rl_res.moved_to &&
+									   rl_res.moved_from < len(cur_g.processes) && rl_res.moved_to < len(cur_g.processes) {
+										tmp := cur_g.processes[rl_res.moved_from]
+										if rl_res.moved_to > rl_res.moved_from {
+											for k := rl_res.moved_from; k < rl_res.moved_to; k += 1 {
+												cur_g.processes[k] = cur_g.processes[k + 1]
+											}
+										} else {
+											for k := rl_res.moved_from; k > rl_res.moved_to; k -= 1 {
+												cur_g.processes[k] = cur_g.processes[k - 1]
+											}
+										}
+										cur_g.processes[rl_res.moved_to] = tmp
+										persist_config_now(app_s)
 									}
-								}
-								cur_g.processes[rl_res.moved_to] = tmp
-								persist_config_now(app_s)
-							}
-							if rl_res.removed_idx >= 0 && rl_res.removed_idx < len(cur_g.processes) {
-								delete(cur_g.processes[rl_res.removed_idx])
-								ordered_remove(&cur_g.processes, rl_res.removed_idx)
-								persist_config_now(app_s)
-							}
-							if clay.UI()({
-								layout = {
-									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-									childGap        = u16(m.gap),
-									childAlignment  = {y = .Center},
-									layoutDirection = .LeftToRight,
-								},
-							}) {
-								le_sig := ui.line_edit(ctx, "##grp_procs_add", &app_s.grp_proc_input, config.tr(lang, .Procs_Placeholder))
-								add_sig := ui.button(ctx, fmt.tprintf("%s##grp_procs_add_btn", config.tr(lang, .Add_Label)), .Secondary, ui.ICON_PLUS, "+")
-								if (.Commit in le_sig.flags) || ui.clicked(add_sig) {
-									val := strings.trim_space(ui.line_edit_str(&app_s.grp_proc_input))
-									if len(val) > 0 {
-										append(&cur_g.processes, strings.clone(val))
-										ui.line_edit_set(&app_s.grp_proc_input, "")
+									if rl_res.removed_idx >= 0 && rl_res.removed_idx < len(cur_g.processes) {
+										delete(cur_g.processes[rl_res.removed_idx])
+										ordered_remove(&cur_g.processes, rl_res.removed_idx)
+										persist_config_now(app_s)
+									}
+									if clay.UI()({
+										layout = {
+											sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+											childGap        = u16(m.gap),
+											childAlignment  = {y = .Center},
+											layoutDirection = .LeftToRight,
+										},
+									}) {
+										le_sig := ui.line_edit(ctx, "##grp_procs_add", &app_s.grp_proc_input, config.tr(lang, .Procs_Placeholder))
+										add_sig := ui.button(ctx, fmt.tprintf("%s##grp_procs_add_btn", config.tr(lang, .Add_Label)), .Secondary, ui.ICON_PLUS, "+")
+										if (.Commit in le_sig.flags) || ui.clicked(add_sig) {
+											val := strings.trim_space(ui.line_edit_str(&app_s.grp_proc_input))
+											if len(val) > 0 {
+												append(&cur_g.processes, strings.clone(val))
+												ui.line_edit_set(&app_s.grp_proc_input, "")
+												persist_config_now(app_s)
+											}
+										}
+									}
+
+									lbl_key, _ := ui.key_from_string("##extra_audio_lbl")
+									lbl_sig := ui.signal_from_key(ctx, lbl_key)
+									if clay.UI(ui.clay_id(lbl_key))({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, padding = {top = 4, bottom = 2}}}) {
+										ui.section_label(ctx, config.tr(lang, .Extra_Audio_Upper))
+									}
+									if ui.hovering(lbl_sig) {
+										ui.tooltip(ctx, lbl_key, config.tr(lang, .Extra_Audio_Tooltip))
+									}
+									sub_a, rem_a := ui.tag_input(ctx, "##grp_aud_ti", cur_g.audio_processes[:], &app_s.grp_aud_input, "RiotClientServices.exe")
+									if sub_a {
+										val := strings.trim_space(ui.line_edit_str(&app_s.grp_aud_input))
+										if len(val) > 0 {
+											append(&cur_g.audio_processes, strings.clone(val))
+											ui.line_edit_set(&app_s.grp_aud_input, "")
+											persist_config_now(app_s)
+										}
+									}
+									if rem_a >= 0 && rem_a < len(cur_g.audio_processes) {
+										delete(cur_g.audio_processes[rem_a])
+										ordered_remove(&cur_g.audio_processes, rem_a)
 										persist_config_now(app_s)
 									}
 								}
 							}
-
-							lbl_key, _ := ui.key_from_string("##extra_audio_lbl")
-							lbl_sig := ui.signal_from_key(ctx, lbl_key)
-							if clay.UI(ui.clay_id(lbl_key))({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, padding = {top = 4, bottom = 2}}}) {
-								ui.section_label(ctx, config.tr(lang, .Extra_Audio_Upper))
-							}
-							if ui.hovering(lbl_sig) {
-								ui.tooltip(ctx, lbl_key, config.tr(lang, .Extra_Audio_Tooltip))
-							}
-							sub_a, rem_a := ui.tag_input(ctx, "##grp_aud_ti", cur_g.audio_processes[:], &app_s.grp_aud_input, "RiotClientServices.exe")
-							if sub_a {
-								val := strings.trim_space(ui.line_edit_str(&app_s.grp_aud_input))
-								if len(val) > 0 {
-									append(&cur_g.audio_processes, strings.clone(val))
-									ui.line_edit_set(&app_s.grp_aud_input, "")
-									persist_config_now(app_s)
-								}
-							}
-							if rem_a >= 0 && rem_a < len(cur_g.audio_processes) {
-								delete(cur_g.audio_processes[rem_a])
-								ordered_remove(&cur_g.audio_processes, rem_a)
-								persist_config_now(app_s)
-							}
 						}
 
-						ui.hairline(ctx, 0)
 						ui.section_label(ctx, config.tr(lang, .Audio_Exclusions_Upper))
 						sub_ex, rem_ex := ui.tag_input(ctx, "##excl_tags", app_s.cfg.audio_exclusions.processes[:], &app_s.excl_tag_input, config.tr(lang, .Exclusions_Placeholder))
 						if sub_ex {
