@@ -34,6 +34,8 @@ Detached_Window :: struct {
 	last_fullscreen:  bool,
 	always_on_top:    bool,
 	last_on_top:      bool,
+	last_pw:          i32,
+	last_ph:          i32,
 }
 
 open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> bool {
@@ -62,6 +64,8 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 	dw.window = win_ptr
 	dw.win_id = sdl3.GetWindowID(win_ptr)
 	dw.swapchain = sc
+	dw.last_pw = pw
+	dw.last_ph = ph
 	dw.tex_handle = ui.TEXTURE_INVALID
 	dw.avatar_tex = ui.TEXTURE_INVALID
 
@@ -137,6 +141,19 @@ close_all_detached_windows :: proc(app_s: ^App_State) {
 	delete(app_s.detached)
 }
 
+sync_detached_window_size :: proc(dw: ^Detached_Window) {
+	if dw == nil || dw.window == nil { return }
+	ui.update_window_metrics(&dw.ctx, dw.window)
+	pw, ph: i32
+	if sdl3.GetWindowSizeInPixels(dw.window, &pw, &ph) && pw > 0 && ph > 0 {
+		if pw != dw.last_pw || ph != dw.last_ph {
+			dw.last_pw = pw
+			dw.last_ph = ph
+			ui.d3d11_resize(&dw.backend, pw, ph)
+		}
+	}
+}
+
 detached_handle_sdl_event :: proc(app_s: ^App_State, ev: ^sdl3.Event) -> bool {
 	if ev == nil || len(app_s.detached) == 0 { return false }
 	wid: sdl3.WindowID = 0
@@ -167,11 +184,8 @@ detached_handle_sdl_event :: proc(app_s: ^App_State, ev: ^sdl3.Event) -> bool {
 			return true
 		}
 		if ev.type == .WINDOW_RESIZED || ev.type == .WINDOW_PIXEL_SIZE_CHANGED || ev.type == .WINDOW_DISPLAY_SCALE_CHANGED || ev.type == .WINDOW_DISPLAY_CHANGED {
-			ui.update_window_metrics(&dw.ctx, dw.window)
-			pw, ph: i32
-			if sdl3.GetWindowSizeInPixels(dw.window, &pw, &ph) && pw > 0 && ph > 0 {
-				ui.d3d11_resize(&dw.backend, pw, ph)
-			}
+			sync_detached_window_size(dw)
+			ui.process_sdl_event(&dw.ctx, ev)
 			return true
 		}
 		ui.process_sdl_event(&dw.ctx, ev)
@@ -220,54 +234,58 @@ sync_detached_fullscreen :: proc(dw: ^Detached_Window, smoke_test: bool) {
 	}
 }
 
-render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
+render_detached_window_one :: proc(app_s: ^App_State, dw: ^Detached_Window, dt: f32, now_s: f64, allow_side_effects: bool) -> bool {
+	if dw == nil { return false }
 	lang := app_s.cfg.language
-	for i := len(app_s.detached) - 1; i >= 0; i -= 1 {
-		dw := app_s.detached[i]
+	if allow_side_effects {
 		sync_detached_fullscreen(dw, app_s.smoke_test)
-		view, has_view := app.video_receiver_get_view(&app_s.receiver, dw.peer_id)
-		sync_detached_avatar(app_s, dw)
+	}
+	if !app_s.smoke_test {
+		sync_detached_window_size(dw)
+	}
+	view, has_view := app.video_receiver_get_view(&app_s.receiver, dw.peer_id)
+	sync_detached_avatar(app_s, dw)
 
-		peer_codec := ""
-		peer_kbps: u32 = 0
-		for m in app_s.snap.members {
-			if m.id == dw.peer_id {
-				peer_codec = m.has_stream_info && len(m.stream_info.codec) > 0 ? m.stream_info.codec : m.codec
-				peer_kbps = m.has_stream_info ? m.stream_info.bitrate_kbps : u32(0)
-				disp := format_peer_label(app_s, dw.peer_id, m.name, false)
-				if disp != dw.peer_name {
-					delete(dw.peer_name)
-					dw.peer_name = strings.clone(disp)
-					if dw.window != nil {
-						_ = sdl3.SetWindowTitle(dw.window, strings.clone_to_cstring(fmt.tprintf("P2PShare — %s", disp), context.temp_allocator))
-					}
+	peer_codec := ""
+	peer_kbps: u32 = 0
+	for m in app_s.snap.members {
+		if m.id == dw.peer_id {
+			peer_codec = m.has_stream_info && len(m.stream_info.codec) > 0 ? m.stream_info.codec : m.codec
+			peer_kbps = m.has_stream_info ? m.stream_info.bitrate_kbps : u32(0)
+			disp := format_peer_label(app_s, dw.peer_id, m.name, false)
+			if disp != dw.peer_name {
+				delete(dw.peer_name)
+				dw.peer_name = strings.clone(disp)
+				if allow_side_effects && dw.window != nil {
+					_ = sdl3.SetWindowTitle(dw.window, strings.clone_to_cstring(fmt.tprintf("P2PShare — %s", disp), context.temp_allocator))
 				}
-				break
 			}
+			break
 		}
+	}
 
-		if has_view && view.srv != nil {
-			if dw.last_srv != view.srv || dw.last_w != view.width || dw.last_h != view.height {
-				if dw.tex_handle != ui.TEXTURE_INVALID {
-					ui.d3d11_unwrap_external_srv(&dw.backend, dw.tex_handle)
-				}
-				dw.tex_handle = ui.d3d11_wrap_external_srv(&dw.backend, view.srv, i32(view.width), i32(view.height))
-				dw.last_srv = view.srv
-				dw.last_w = view.width
-				dw.last_h = view.height
+	if has_view && view.srv != nil {
+		if dw.last_srv != view.srv || dw.last_w != view.width || dw.last_h != view.height {
+			if dw.tex_handle != ui.TEXTURE_INVALID {
+				ui.d3d11_unwrap_external_srv(&dw.backend, dw.tex_handle)
 			}
-		} else if dw.tex_handle != ui.TEXTURE_INVALID {
-			ui.d3d11_unwrap_external_srv(&dw.backend, dw.tex_handle)
-			dw.tex_handle = ui.TEXTURE_INVALID
-			dw.last_srv = nil
+			dw.tex_handle = ui.d3d11_wrap_external_srv(&dw.backend, view.srv, i32(view.width), i32(view.height))
+			dw.last_srv = view.srv
+			dw.last_w = view.width
+			dw.last_h = view.height
 		}
+	} else if dw.tex_handle != ui.TEXTURE_INVALID {
+		ui.d3d11_unwrap_external_srv(&dw.backend, dw.tex_handle)
+		dw.tex_handle = ui.TEXTURE_INVALID
+		dw.last_srv = nil
+	}
 
-		ui.begin_frame(&dw.ctx, dw.ctx.window_w, dw.ctx.window_h, dt, now_s)
-		p := ui.palette(&dw.ctx)
-		m := ui.metrics(&dw.ctx)
+	ui.begin_frame(&dw.ctx, dw.ctx.window_w, dw.ctx.window_h, dt, now_s)
+	p := ui.palette(&dw.ctx)
+	m := ui.metrics(&dw.ctx)
 
-		should_close := false
-		pa := get_or_create_peer_audio(app_s, dw.peer_id)
+	should_close := false
+	pa := get_or_create_peer_audio(app_s, dw.peer_id)
 
 		if dw.fullscreen {
 			vid_key, _ := ui.key_from_string("##det_fs_canvas")
@@ -452,17 +470,22 @@ render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
 			}
 		}
 
-		ui.end_frame_and_render(&dw.ctx, !app_s.smoke_test)
+	ui.end_frame_and_render(&dw.ctx, !app_s.smoke_test)
 
-		if !app_s.smoke_test && dw.window != nil {
-			if dw.always_on_top != dw.last_on_top {
-				dw.last_on_top = dw.always_on_top
-				_ = sdl3.SetWindowAlwaysOnTop(dw.window, dw.always_on_top)
-			}
-			sync_detached_fullscreen(dw, app_s.smoke_test)
+	if allow_side_effects && !app_s.smoke_test && dw.window != nil {
+		if dw.always_on_top != dw.last_on_top {
+			dw.last_on_top = dw.always_on_top
+			_ = sdl3.SetWindowAlwaysOnTop(dw.window, dw.always_on_top)
 		}
+		sync_detached_fullscreen(dw, app_s.smoke_test)
+	}
+	return should_close
+}
 
-		if should_close {
+render_detached_windows :: proc(app_s: ^App_State, dt: f32, now_s: f64) {
+	for i := len(app_s.detached) - 1; i >= 0; i -= 1 {
+		dw := app_s.detached[i]
+		if render_detached_window_one(app_s, dw, dt, now_s, true) {
 			close_detached_window_at(app_s, i)
 		}
 	}
