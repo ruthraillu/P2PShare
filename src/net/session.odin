@@ -2838,6 +2838,18 @@ signaling_thread_proc :: proc(s: ^Session) {
 		return true
 	}
 
+	inv_parsed, inv_pok := parse_url(inv.server, context.temp_allocator)
+	ws_proxy: Ws_Connect_Proxy
+	use_ws_proxy := false
+	if inv_pok && inv_parsed.scheme == "wss" {
+		use_ws_proxy = ws_connect_proxy_start(&ws_proxy, inv_parsed.host, inv_parsed.port, proc(ud: rawptr, ev, detail: string) {
+			if ud != nil {
+				session_log((^Session)(ud), ev, detail)
+			}
+		}, s, s.allocator)
+	}
+	defer if use_ws_proxy { ws_connect_proxy_stop(&ws_proxy) }
+
 	backoff_ms := 500
 	for {
 		defer free_all(context.temp_allocator)
@@ -2864,6 +2876,11 @@ signaling_thread_proc :: proc(s: ^Session) {
 			connectionTimeoutMs    = 8000,
 			pingIntervalMs         = -1,
 			maxMessageSize         = 65536,
+		}
+		proxy_c: cstring
+		if use_ws_proxy {
+			proxy_c = strings.clone_to_cstring(fmt.tprintf("%s://127.0.0.1:%d", "http", ws_proxy.port), context.temp_allocator)
+			ws_cfg.proxyServer = proxy_c
 		}
 		url_c := strings.clone_to_cstring(ws_url, context.temp_allocator)
 		ws := rtcCreateWebSocketEx(url_c, &ws_cfg)

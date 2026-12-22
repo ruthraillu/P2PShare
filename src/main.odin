@@ -1093,12 +1093,11 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	}
 
 	ops.diag_logger_init(&app_s.diag_logger, app_s.data_dir, app_s.cfg.logging_enabled && !smoke)
-	rtc_log_lvl: net.Rtc_Log_Level = (app_s.cfg.logging_enabled && !smoke) ? .Debug : .Warning
 	net.rtc_set_log_handler(proc(ud: rawptr, level: net.Rtc_Log_Level, msg: string) {
 		if ud == nil { return }
 		clean := redact_ws_url_queries(msg, context.temp_allocator)
 		ops.diag_log_event((^ops.Diag_Logger)(ud), "libdatachannel", fmt.tprintf("lvl=%v %s", level, clean))
-	}, &app_s.diag_logger, rtc_log_lvl)
+	}, &app_s.diag_logger, .Warning)
 	ops.updater_init(&app_s.updater, app_s.data_dir)
 	ops.updater_set_wake(&app_s.updater, proc(ud: rawptr) {
 		ev := sdl3.Event{type = .USER}

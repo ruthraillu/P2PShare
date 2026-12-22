@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import win "core:sys/windows"
 
 @(test)
 test_signaling_invites_and_headers :: proc(t: ^testing.T) {
@@ -1303,7 +1304,7 @@ test_rtc_log_trampoline_forwards_and_clears :: proc(t: ^testing.T) {
 		last:  string,
 	}
 	cap: Capture
-	defer delete(cap.last)
+	defer delete(cap.last, runtime.default_allocator())
 
 	rtc_set_log_handler(proc(ud: rawptr, level: Rtc_Log_Level, msg: string) {
 		c_ptr := (^Capture)(ud)
@@ -1312,8 +1313,8 @@ test_rtc_log_trampoline_forwards_and_clears :: proc(t: ^testing.T) {
 		if msg == "tls handshake stalled" || msg == "after clear" {
 			c_ptr.count += 1
 			c_ptr.level = level
-			delete(c_ptr.last)
-			c_ptr.last = strings.clone(msg)
+			delete(c_ptr.last, runtime.default_allocator())
+			c_ptr.last = strings.clone(msg, runtime.default_allocator())
 		}
 	}, &cap, .Debug)
 	defer rtc_set_log_handler(nil, nil, .Warning)
@@ -1331,4 +1332,97 @@ test_rtc_log_trampoline_forwards_and_clears :: proc(t: ^testing.T) {
 	rtc_set_log_handler(nil, nil, .Warning)
 	_rtc_log_trampoline(.Error, "after clear")
 	testing.expect_value(t, cap.count, 1)
+}
+
+@(test)
+test_happy_eyeballs_connect_parser_and_interleaving :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	h1, p1, ok1 := parse_connect_request("CONNECT p2pshare-signaling.p2pshare-aucs.workers.dev:443 HTTP/1.1\r\nHost: p2pshare-signaling.p2pshare-aucs.workers.dev:443\r\n\r\n")
+	testing.expect(t, ok1, "valid CONNECT host:port parses")
+	testing.expect_value(t, h1, "p2pshare-signaling.p2pshare-aucs.workers.dev")
+	testing.expect_value(t, p1, u16(443))
+
+	h2, p2, ok2 := parse_connect_request("CONNECT [2606:4700:3032::ac43:9b08]:8443 HTTP/1.1\r\n\r\n")
+	testing.expect(t, ok2, "valid CONNECT [ipv6]:port parses")
+	testing.expect_value(t, h2, "2606:4700:3032::ac43:9b08")
+	testing.expect_value(t, p2, u16(8443))
+
+	_, _, ok_bad := parse_connect_request("GET / HTTP/1.1\r\n\r\n")
+	testing.expect(t, !ok_bad, "non-CONNECT request rejected")
+
+	v6 := []Resolved_Endpoint{
+		{family = 23, addrlen = 28},
+		{family = 23, addrlen = 28},
+	}
+	v4 := []Resolved_Endpoint{
+		{family = 2, addrlen = 16},
+	}
+	cands := build_happy_eyeballs_candidates(v6, v4, context.temp_allocator)
+	testing.expect_value(t, len(cands), 3)
+	testing.expect_value(t, cands[0].family, 23)
+	testing.expect_value(t, cands[1].family, 2)
+	testing.expect_value(t, cands[2].family, 23)
+}
+
+@(test)
+test_ws_connect_proxy_tunnels_loopback_tcp :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	proxy: Ws_Connect_Proxy
+	started := ws_connect_proxy_start(&proxy, "127.0.0.1", 0, nil, nil, context.allocator)
+	testing.expect(t, started, "proxy starts on ephemeral loopback port")
+	if !started { return }
+	defer ws_connect_proxy_stop(&proxy)
+	testing.expect(t, proxy.port > 0, "ephemeral port assigned")
+
+	// Start a tiny loopback upstream listener to verify full HTTP CONNECT + byte relay.
+	up_listen := win.socket(win.AF_INET, win.SOCK_STREAM, win.IPPROTO_TCP)
+	testing.expect(t, up_listen != win.INVALID_SOCKET, "upstream listener created")
+	if up_listen == win.INVALID_SOCKET { return }
+	defer _ = win.closesocket(up_listen)
+
+	bind_addr := win.sockaddr_in{
+		sin_family = win.ADDRESS_FAMILY(win.AF_INET),
+		sin_port   = 0,
+		sin_addr   = {s_addr = u32(win.htonl(win.INADDR_LOOPBACK))},
+	}
+	testing.expect(t, win.bind(up_listen, (^win.SOCKADDR_STORAGE_LH)(&bind_addr), size_of(win.sockaddr_in)) == 0, "upstream bind")
+	testing.expect(t, win.listen(up_listen, 2) == 0, "upstream listen")
+
+	bound: win.SOCKADDR_STORAGE_LH
+	bound_len := c.int(size_of(win.SOCKADDR_STORAGE_LH))
+	testing.expect(t, win.getsockname(up_listen, &bound, &bound_len) == 0, "upstream getsockname")
+	up_port := u16((^win.sockaddr_in)(&bound).sin_port)
+	testing.expect(t, up_port > 0, "upstream ephemeral port")
+
+	client_sock, _, conn_ok := happy_eyeballs_connect("127.0.0.1", proxy.port, 1000, &proxy)
+	testing.expect(t, conn_ok, "happy_eyeballs_connect reaches local proxy")
+	if !conn_ok { return }
+	defer _ = win.closesocket(client_sock)
+	_ = set_socket_nonblocking(client_sock, false)
+
+	req := fmt.tprintf("CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", up_port, up_port)
+	_ = win.send(client_sock, raw_data(req), c.int(len(req)), 0)
+
+	up_srv := win.accept(up_listen, nil, nil)
+	testing.expect(t, up_srv != win.INVALID_SOCKET, "proxy connected to upstream")
+	if up_srv == win.INVALID_SOCKET { return }
+	defer _ = win.closesocket(up_srv)
+
+	resp_buf: [256]u8
+	rn := win.recv(client_sock, raw_data(resp_buf[:]), c.int(len(resp_buf)), 0)
+	testing.expect(t, rn > 0 && strings.contains(string(resp_buf[:rn]), "200 Connection Established"), "proxy returned 200")
+
+	ping := "hello-happy-eyeballs"
+	_ = win.send(client_sock, raw_data(ping), c.int(len(ping)), 0)
+	got_up: [64]u8
+	un := win.recv(up_srv, raw_data(got_up[:]), c.int(len(got_up)), 0)
+	testing.expect_value(t, string(got_up[:max(un, 0)]), ping)
+
+	pong := "pong-back"
+	_ = win.send(up_srv, raw_data(pong), c.int(len(pong)), 0)
+	got_cli: [64]u8
+	cn := win.recv(client_sock, raw_data(got_cli[:]), c.int(len(got_cli)), 0)
+	testing.expect_value(t, string(got_cli[:max(cn, 0)]), pong)
 }
