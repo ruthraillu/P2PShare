@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <dxgi1_2.h>
 #include <roapi.h>
 #include <winstring.h>
@@ -130,6 +131,8 @@ struct WgcSession {
     bool is_window = false;
     HWND target_hwnd = nullptr;
     bool paused_pending = false;
+    bool closed_event_seen = false;
+    int64_t hidden_since_ms = 0;
     int64_t restore_ready_ms = 0;
     int64_t last_probe_ms = 0;
     int64_t opened_ms = 0;
@@ -165,8 +168,16 @@ static HMONITOR foreground_fullscreen_monitor(HWND hwnd) {
     return rect_covers_monitor(wr, info.rcMonitor) ? mon : nullptr;
 }
 
+static bool window_is_hidden_or_cloaked(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return true;
+    if (!IsWindowVisible(hwnd)) return true;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) return true;
+    return false;
+}
+
 static bool window_usable_for_capture(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return false;
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || window_is_hidden_or_cloaked(hwnd)) return false;
     RECT wr{};
     if (!GetWindowRect(hwnd, &wr)) return false;
     int w = wr.right > wr.left ? (wr.right - wr.left) : 0;
@@ -598,6 +609,32 @@ extern "C" int ps_wgc_poll_frame(
             if (closed) *closed = 1;
             return 0;
         }
+        if (s->drain.closed.load(std::memory_order_acquire)) {
+            s->closed_event_seen = true;
+        }
+        if (window_is_hidden_or_cloaked(s->target_hwnd)) {
+            int64_t t = now_ms();
+            if (s->hidden_since_ms == 0) {
+                s->hidden_since_ms = t;
+            }
+            // If WGC already fired Closed on a now-hidden/cloaked window, or the window stays
+            // hidden/cloaked past the brief mode-switch grace period, treat the target as closed.
+            if ((s->closed_event_seen && (t - s->hidden_since_ms) >= 500) || (t - s->hidden_since_ms) >= 2500) {
+                if (closed) *closed = 1;
+                return 0;
+            }
+            if (!s->paused_pending) {
+                release_wgc_objects(s);
+                s->dupl.Reset();
+                s->use_dxgi = false;
+                s->fullscreen_dxgi_fallback = false;
+                s->paused_pending = true;
+                s->restore_ready_ms = 0;
+            }
+            return 0;
+        } else {
+            s->hidden_since_ms = 0;
+        }
         if (s->fullscreen_dxgi_fallback) {
             HMONITOR mon = foreground_fullscreen_monitor(s->target_hwnd);
             if (!mon) {
@@ -641,6 +678,8 @@ extern "C" int ps_wgc_poll_frame(
             bool access_denied = false;
             if (init_wgc_capture(s, false, (void *)s->target_hwnd, s->show_cursor.load(std::memory_order_acquire) ? 1 : 0, err, sizeof(err), &unusable_size, &access_denied)) {
                 s->paused_pending = false;
+                s->closed_event_seen = false;
+                s->hidden_since_ms = 0;
                 s->restore_ready_ms = 0;
                 s->opened_ms = t;
                 s->frame_count = 0;
@@ -811,6 +850,10 @@ extern "C" int ps_wgc_poll_frame(
         s->gpu_copy->AddRef();
     }
     return 1;
+}
+
+extern "C" int ps_wgc_is_paused(WgcSession *s) {
+    return (s && s->paused_pending) ? 1 : 0;
 }
 
 extern "C" int ps_wgc_is_fullscreen_fallback(WgcSession *s) {

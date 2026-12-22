@@ -1495,6 +1495,16 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			time.sleep(20 * time.Millisecond)
 			continue
 		}
+		if platform.wgc_is_paused(&cap) {
+			if last_frame_tex != nil {
+				last_frame_tex->Release()
+				last_frame_tex = nil
+			}
+			last_frame_w = 0
+			last_frame_h = 0
+			time.sleep(25 * time.Millisecond)
+			continue
+		}
 
 		if has_frame && frame.texture != nil {
 			if last_frame_tex != nil {
