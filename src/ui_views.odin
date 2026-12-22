@@ -2594,7 +2594,11 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						{label = config.tr(lang, .Displays_Tab)},
 						{label = config.tr(lang, .Share_Groups_Tab)},
 					}
+					prev_tab := app_s.picker_tab
 					_ = ui.tabs(ctx, "##sh_tabs", tab_items, &app_s.picker_tab, .Pill)
+					if app_s.picker_tab != prev_tab {
+						app_s.selected_source_idx = -1
+					}
 					if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
 					if ui.clicked(ui.icon_button(ctx, "##sh_refresh", ui.ICON_REFRESH_CW, .Ghost, 30)) {
 						refresh_source_picker_list(app_s)
@@ -2814,10 +2818,14 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_cancel", config.tr(lang, .Cancel)), .Ghost)) {
 				app_s.active_dialog = .None
 			}
-			btn_lbl := app_s.share_settings_only ? config.tr(lang, .Save_Settings) : config.tr(lang, .Start_Sharing)
+			pub_active := app.video_publisher_stats(&app_s.publisher, context.temp_allocator).active
+			has_selected_source := (app_s.picker_tab == 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.cfg.share_groups)) ||
+				(app_s.picker_tab != 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.picker_sources))
+			can_switch_live := app_s.share_settings_only && pub_active && has_selected_source
+			btn_lbl := !app_s.share_settings_only ? config.tr(lang, .Start_Sharing) : (can_switch_live ? config.tr(lang, .Switch_Screen) : config.tr(lang, .Save_Settings))
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_go", btn_lbl), .Primary)) {
 				persist_config_now(app_s)
-				if !app_s.share_settings_only {
+				if !app_s.share_settings_only || can_switch_live {
 					app_s.stream_bitrate_dirty = false
 					excl := app_s.cfg.audio_exclusions.enabled ? app_s.cfg.audio_exclusions.processes[:] : nil
 					if app_s.picker_tab == 2 {

@@ -1238,11 +1238,12 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 		last_frame_tex: ^(^d3d11.ITexture2D),
 		last_frame_w: ^u32,
 		last_frame_h: ^u32,
+		keep_session_sharing: bool = false,
 	) {
 		platform.wgc_close(cap)
 		if enc.handle != nil { media.video_encoder_close(enc, vp.allocator) }
 		staging_readback_destroy(sr)
-		if was_sharing^ {
+		if was_sharing^ && !keep_session_sharing {
 			was_sharing^ = false
 			net.session_set_sharing(vp.session, false, 0, 0, "h264", 1000)
 		}
@@ -1363,7 +1364,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			tx_frames_sent = 0
 			tx_skipped_codec = 0
 			last_vtx_stats = time.tick_now()
-			reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+			reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h, keep_session_sharing = true)
 			if ch, chok := platform.d3d11_headless_init(); chok {
 				cap_host = ch
 				has_cap_host = true
@@ -1380,6 +1381,10 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				new_cap, cerr, cok := platform.wgc_open_source(&cap_host, single_src, scfg.show_cursor)
 				publisher_log(vp, "share_start_single", fmt.tprintf("kind=%v pid=%d size=%dx%d ok=%v err=%s", single_src.kind, single_src.process_id, single_src.width, single_src.height, cok, cerr))
 				if !cok {
+					if was_sharing {
+						was_sharing = false
+						net.session_set_sharing(vp.session, false, 0, 0, "h264", 1000)
+					}
 					sync.mutex_lock(&vp.mu)
 					delete(vp.last_error, vp.allocator)
 					vp.last_error = strings.clone(cerr, vp.allocator)
@@ -1411,7 +1416,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 
 			switch action {
 			case .Switch_Window:
-				reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
+				reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h, keep_session_sharing = true)
 				if ch, chok := platform.d3d11_headless_init(); chok {
 					cap_host = ch
 					has_cap_host = true

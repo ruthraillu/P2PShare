@@ -72,6 +72,7 @@ Tr_Key :: enum {
 	Show_Cursor_Label,
 	Exclude_App_Audio_Label,
 	Start_Sharing,
+	Switch_Screen,
 	Save_Settings,
 	// Settings Modal
 	Settings,
@@ -338,6 +339,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Show_Cursor_Label:       return pt ? "Mostrar cursor do mouse" : "Show mouse pointer"
 	case .Exclude_App_Audio_Label: return pt ? "Excluir áudio de apps" : "Exclude app audio"
 	case .Start_Sharing:           return pt ? "Iniciar transmissão" : "Start sharing"
+	case .Switch_Screen:           return pt ? "Trocar tela" : "Switch screen"
 	case .Save_Settings:           return pt ? "Salvar configurações" : "Save settings"
 	case .Settings:                return pt ? "Configurações" : "Settings"
 	case .Tab_Profile:             return pt ? "Perfil" : "Profile"
