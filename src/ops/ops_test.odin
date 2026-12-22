@@ -39,12 +39,17 @@ test_validate_remote_upload_url :: proc(t: ^testing.T) {
 	lhr_dom :: "lhr.life"
 	testing.expect(t, validate_remote_upload_url(scheme + "7d097548bfc5c6." + lhr_dom + "/upload"), "valid lhr.life https URL")
 	testing.expect(t, validate_remote_upload_url(scheme + "7d097548bfc5c6.app." + lhr_dom + "/upload"), "valid app.lhr.life https URL")
+	wd_dom :: "workers.dev"
+	testing.expect(t, validate_remote_upload_url(scheme + "p2pshare-signaling.p2pshare-aucs." + wd_dom + "/diagnostics/pull/abc123def456"), "valid workers.dev https URL")
 	testing.expect(t, !validate_remote_upload_url("http://abc-123.trycloudflare.com/diagnostics"), "must reject plain http")
 	testing.expect(t, !validate_remote_upload_url("https://evil.com/diagnostics"), "must reject non-tunnel host")
 	testing.expect(t, !validate_remote_upload_url("https://trycloudflare.com.evil.com/diagnostics"), "must reject suffix spoofing")
 	testing.expect(t, !validate_remote_upload_url(scheme + lhr_dom + ".evil.com/upload"), "must reject lhr.life suffix spoofing")
 	testing.expect(t, !validate_remote_upload_url(scheme + "admin." + lhr_dom + "/upload"), "must reject admin.lhr.life")
 	testing.expect(t, !validate_remote_upload_url(scheme + "a.b.c." + lhr_dom + "/upload"), "must reject deep lhr.life subdomains")
+	testing.expect(t, !validate_remote_upload_url(scheme + "onlyone." + wd_dom + "/diagnostics/pull/abc123"), "must reject single-label workers.dev")
+	testing.expect(t, !validate_remote_upload_url(scheme + "a.b.c." + wd_dom + "/diagnostics/pull/abc123"), "must reject deep workers.dev subdomains")
+	testing.expect(t, !validate_remote_upload_url(scheme + wd_dom + ".evil.com/upload"), "must reject workers.dev suffix spoofing")
 	testing.expect(t, !validate_remote_upload_url("https://.trycloudflare.com/diagnostics"), "must reject empty subdomain")
 }
 

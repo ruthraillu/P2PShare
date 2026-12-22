@@ -334,6 +334,15 @@ validate_remote_upload_url :: proc(raw: string) -> bool {
 		if strings.index_byte(second, '.') >= 0 { return false }
 		return first != "admin" && valid_dns_label(first) && valid_dns_label(second)
 	}
+	if strings.has_suffix(lower, ".workers.dev") {
+		prefix := lower[:len(lower) - len(".workers.dev")]
+		dot := strings.index_byte(prefix, '.')
+		if dot <= 0 { return false }
+		first := prefix[:dot]
+		second := prefix[dot + 1:]
+		if strings.index_byte(second, '.') >= 0 { return false }
+		return valid_dns_label(first) && valid_dns_label(second)
+	}
 	return false
 }
 
