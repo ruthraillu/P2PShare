@@ -136,6 +136,11 @@ Window_Config :: struct {
 	rail_width:   i32,
 }
 
+Firewall_Config :: struct {
+	executable: string,
+	dismissed:  bool,
+}
+
 parse_rail_mode :: proc(s: string) -> Rail_Mode {
 	switch strings.to_lower(strings.trim_space(s), context.temp_allocator) {
 	case "icon", "icons", "collapsed": return .Icon
@@ -168,6 +173,7 @@ App_Config :: struct {
 	profile_setup_complete:   bool,
 	signaling_url:            string,
 	room_name:                string,
+	last_update_check:        i64,
 	theme:                    Theme_Config,
 	stream:                   Stream_Config,
 	audio:                    Audio_Config,
@@ -176,6 +182,7 @@ App_Config :: struct {
 	share_groups:             [dynamic]Share_Group,
 	stream_presets:           [dynamic]Stream_Preset,
 	window:                   Window_Config,
+	firewall:                 Firewall_Config,
 }
 
 Identity :: struct {
@@ -466,6 +473,7 @@ destroy_config :: proc(c: ^App_Config, allocator := context.allocator) {
 	delete(c.avatar, allocator)
 	delete(c.signaling_url, allocator)
 	delete(c.room_name, allocator)
+	delete(c.firewall.executable, allocator)
 	destroy_theme(&c.theme, allocator)
 	for s in c.audio_exclusions.processes { delete(s, allocator) }
 	delete(c.audio_exclusions.processes)
@@ -722,6 +730,7 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 		Audio_Exclusions,
 		Theme,
 		Window,
+		Firewall,
 		Share_Group,
 		Stream_Preset_Sec,
 		Other,
@@ -790,6 +799,7 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 			case "audio_exclusions": section = .Audio_Exclusions
 			case "theme":            section = .Theme
 			case "window":           section = .Window
+			case "firewall":         section = .Firewall
 			case:                    section = .Other
 			}
 			continue
@@ -844,6 +854,8 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 				_ = assign_string(&cfg.signaling_url, val_str, allocator)
 			case "room_name":
 				_ = assign_string(&cfg.room_name, val_str, allocator)
+			case "last_update_check":
+				if n, nok := strconv.parse_i64(val_str); nok && n >= 0 { cfg.last_update_check = n }
 			}
 		case .Stream:
 			switch key {
@@ -976,6 +988,13 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 				if n, nok := strconv.parse_i64(val_str); nok && n >= 150 && n <= 420 {
 					cfg.window.rail_width = i32(n)
 				}
+			}
+		case .Firewall:
+			switch key {
+			case "executable":
+				_ = assign_string(&cfg.firewall.executable, val_str, allocator)
+			case "dismissed":
+				if b, bok := parse_bool(val_str); bok { cfg.firewall.dismissed = b }
 			}
 		case .Share_Group:
 			gi := len(cfg.share_groups) - 1
@@ -1126,7 +1145,11 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 	strings.write_byte(&b, '\n')
 	fmt.sbprintf(&b, "profile_setup_complete = %v\n", c.profile_setup_complete)
 	fmt.sbprintf(&b, "volume_step_percent = %d\n", c.volume_step_percent)
-	fmt.sbprintf(&b, "process_priority = \"%s\"\n\n", c.process_priority == .Normal ? "normal" : "above_normal")
+	fmt.sbprintf(&b, "process_priority = \"%s\"\n", c.process_priority == .Normal ? "normal" : "above_normal")
+	if c.last_update_check > 0 {
+		fmt.sbprintf(&b, "last_update_check = %d\n", c.last_update_check)
+	}
+	strings.write_byte(&b, '\n')
 
 	strings.write_string(&b, "[stream]\n")
 	codec_str := "avc"
@@ -1198,6 +1221,12 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 		c.window.width, c.window.height, c.window.maximized, rail_mode_to_str(c.window.rail_mode), rw)
 	if c.window.has_position {
 		fmt.sbprintf(&b, "x = %d\ny = %d\n", c.window.x, c.window.y)
+	}
+
+	if len(c.firewall.executable) > 0 || c.firewall.dismissed {
+		strings.write_string(&b, "\n[firewall]\nexecutable = ")
+		write_toml_quoted(&b, c.firewall.executable)
+		fmt.sbprintf(&b, "\ndismissed = %v\n", c.firewall.dismissed)
 	}
 
 	for &g in c.share_groups {

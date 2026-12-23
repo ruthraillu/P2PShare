@@ -220,6 +220,10 @@ test_stream_presets_and_encoder_tuning_roundtrip :: proc(t: ^testing.T) {
 	append(&cfg.stream_presets, capture_stream_preset("4K Crisp", cfg.stream))
 	cfg.stream_presets[len(cfg.stream_presets) - 1].width = 3840
 	cfg.stream_presets[len(cfg.stream_presets) - 1].height = 2160
+	cfg.last_update_check = 1798000123
+	delete(cfg.firewall.executable)
+	cfg.firewall.executable = "C:\\Portable\\P2PShare\\P2PShare.exe"
+	cfg.firewall.dismissed = true
 
 	doc := serialize_toml(&cfg)
 	defer delete(doc)
@@ -237,4 +241,8 @@ test_stream_presets_and_encoder_tuning_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.stream_presets[3].nvenc_aq, true)
 	testing.expect_value(t, parsed.stream_presets[4].name, "4K Crisp")
 	testing.expect_value(t, parsed.stream_presets[4].height, u32(2160))
+	testing.expect_value(t, parsed.last_update_check, i64(1798000123))
+	testing.expect_value(t, parsed.firewall.executable, "C:\\Portable\\P2PShare\\P2PShare.exe")
+	testing.expect_value(t, parsed.firewall.dismissed, true)
+	cfg.firewall.executable = "" // literal above not heap-allocated
 }

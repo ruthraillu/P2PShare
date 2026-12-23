@@ -4,7 +4,7 @@
 Produces a bundle strictly compatible with the Rust v0.13.x updater allowlist:
   - P2PShare.exe
   - config.example.toml
-  - codecs/* (FFmpeg DLLs + SDL3.dll + datachannel.dll + notices)
+  - app/* (FFmpeg DLLs + SDL3.dll + datachannel.dll + notices)
   - data/assets/* (fonts & icon font)
   - data/updates/managed.json (SHA-256 inventory of every other ZIP entry)
 """
@@ -66,8 +66,8 @@ def is_managed_name(name: str) -> bool:
             return False
     if name in ("P2PShare.exe", "config.example.toml"):
         return True
-    if name.startswith("codecs/"):
-        leaf = name[len("codecs/"):]
+    if name.startswith("app/") or name.startswith("codecs/"):
+        leaf = name.split("/", 1)[1]
         return bool(leaf) and "/" not in leaf
     if name.startswith("licenses/"):
         return bool(name[len("licenses/"):])
@@ -94,9 +94,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", default=str(ROOT / "dist"), help="Output directory for release artifacts")
     parser.add_argument("--exe", default=str(ROOT / "P2PShare.exe"), help="Path to P2PShare.exe")
-    parser.add_argument("--sdl-dll", default=str(ROOT / "SDL3.dll"), help="Path to SDL3.dll")
-    parser.add_argument("--datachannel-dll", default=str(ROOT / "datachannel.dll"), help="Path to datachannel.dll")
-    parser.add_argument("--codec-dir", default="", help="Directory containing pinned FFmpeg DLLs (defaults to ROOT/codecs)")
+    parser.add_argument("--sdl-dll", default="", help="Path to SDL3.dll (defaults to ROOT/app/SDL3.dll or ROOT/SDL3.dll)")
+    parser.add_argument("--datachannel-dll", default="", help="Path to datachannel.dll (defaults to ROOT/app/datachannel.dll or ROOT/datachannel.dll)")
+    parser.add_argument("--codec-dir", default="", help="Directory containing pinned FFmpeg DLLs (defaults to ROOT/app or ROOT/codecs)")
     parser.add_argument("--seed-zip", default="", help="Previous release ZIP containing pinned FFmpeg DLLs")
     parser.add_argument("--version", default="", help="Override release version")
     args = parser.parse_args()
@@ -110,10 +110,15 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     exe_path = Path(args.exe).resolve()
-    sdl_path = Path(args.sdl_dll).resolve()
-    dc_path = Path(args.datachannel_dll).resolve()
+    app_meta_dir = ROOT / "app" if (ROOT / "app").is_dir() else ROOT / "codecs"
+    sdl_path = Path(args.sdl_dll).resolve() if args.sdl_dll else (
+        (app_meta_dir / "SDL3.dll") if (app_meta_dir / "SDL3.dll").is_file() else (ROOT / "SDL3.dll")
+    )
+    dc_path = Path(args.datachannel_dll).resolve() if args.datachannel_dll else (
+        (app_meta_dir / "datachannel.dll") if (app_meta_dir / "datachannel.dll").is_file() else (ROOT / "datachannel.dll")
+    )
     cfg_example = ROOT / "config.example.toml"
-    codecs_meta_dir = ROOT / "codecs"
+    codecs_meta_dir = app_meta_dir
     assets_dir = ROOT / "assets"
 
     build_info = json.loads((codecs_meta_dir / "build-info.json").read_text(encoding="utf-8"))
@@ -165,12 +170,12 @@ def main() -> int:
         add_file(zf, "P2PShare.exe", exe_path)
         add_file(zf, "config.example.toml", cfg_example)
 
-        # Runtime DLLs placed in codecs/ (delay-loaded via SetDllDirectoryW("<exe>/codecs")).
-        add_file(zf, "codecs/SDL3.dll", sdl_path)
-        add_file(zf, "codecs/datachannel.dll", dc_path)
+        # Runtime DLLs placed in app/ (delay-loaded via SetDllDirectoryW("<exe>/app")).
+        add_file(zf, "app/SDL3.dll", sdl_path)
+        add_file(zf, "app/datachannel.dll", dc_path)
 
         for meta_name in ("README.txt", "build-info.json", "ffmpeg-build-configuration.txt", "FFmpeg-COPYING.GPLv3.txt"):
-            add_file(zf, f"codecs/{meta_name}", codecs_meta_dir / meta_name)
+            add_file(zf, f"app/{meta_name}", codecs_meta_dir / meta_name)
 
         if args.seed_zip:
             seed_path = Path(args.seed_zip).resolve()
@@ -180,8 +185,9 @@ def main() -> int:
                 raise ValueError(f"Seed ZIP SHA-256 mismatch: expected {seed_meta['sha256']}, got {actual_seed}")
             with zipfile.ZipFile(seed_path, "r") as seed_zf:
                 for dll_name, expected in build_info["files"].items():
-                    with seed_zf.open(f"codecs/{dll_name}", "r") as stream:
-                        add_bytes(zf, f"codecs/{dll_name}", verify_and_read_bytes(stream, expected, dll_name))
+                    src_entry = f"app/{dll_name}" if f"app/{dll_name}" in seed_zf.namelist() else f"codecs/{dll_name}"
+                    with seed_zf.open(src_entry, "r") as stream:
+                        add_bytes(zf, f"app/{dll_name}", verify_and_read_bytes(stream, expected, dll_name))
         else:
             codec_dir = Path(args.codec_dir).resolve() if args.codec_dir else codecs_meta_dir
             for dll_name, expected in build_info["files"].items():
@@ -189,7 +195,7 @@ def main() -> int:
                 if not dll_path.is_file():
                     raise FileNotFoundError(f"Missing codec DLL: {dll_path}")
                 with dll_path.open("rb") as stream:
-                    add_bytes(zf, f"codecs/{dll_name}", verify_and_read_bytes(stream, expected, dll_name))
+                    add_bytes(zf, f"app/{dll_name}", verify_and_read_bytes(stream, expected, dll_name))
 
         add_file(zf, "data/assets/Inter-Regular.ttf", assets_dir / "Inter-Regular.ttf")
         add_file(zf, "data/assets/JetBrainsMono-Regular.ttf", assets_dir / "JetBrainsMono-Regular.ttf")

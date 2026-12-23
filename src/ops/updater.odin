@@ -73,6 +73,7 @@ Update_Status_Snapshot :: struct {
 	available_size:    u64,
 	download_received: u64,
 	download_total:    u64,
+	last_check_unix:   i64,
 	status_text:       string,
 	last_error:        string,
 }
@@ -94,6 +95,7 @@ Updater :: struct {
 	staged_dir:        string,
 	download_received: u64,
 	download_total:    u64,
+	last_check_unix:   i64,
 	status_text:       string,
 	last_error:        string,
 	worker_busy:       bool,
@@ -240,6 +242,7 @@ updater_snapshot :: proc(u: ^Updater, allocator := context.allocator) -> Update_
 		available_size    = u.has_payload ? u.payload.size : 0,
 		download_received = u.download_received,
 		download_total    = u.download_total,
+		last_check_unix   = u.last_check_unix,
 		status_text       = strings.clone(u.status_text, allocator),
 		last_error        = strings.clone(u.last_error, allocator),
 	}
@@ -248,14 +251,6 @@ updater_snapshot :: proc(u: ^Updater, allocator := context.allocator) -> Update_
 should_auto_check_updates :: proc(data_dir: string) -> bool {
 	_ = data_dir
 	return true
-}
-
-record_update_check_time :: proc(data_dir: string) {
-	udir, _ := filepath.join({data_dir, "updates"}, context.temp_allocator)
-	_ = os.make_directory_all(udir)
-	p, _ := filepath.join({udir, "last_check.txt"}, context.temp_allocator)
-	now_s := fmt.tprintf("%d", time.to_unix_seconds(time.now()))
-	_ = os.write_entire_file(p, transmute([]u8)now_s)
 }
 
 @(private)
@@ -369,7 +364,7 @@ updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
 		}
 
 		sync.mutex_lock(&up.mu)
-		record_update_check_time(up.data_dir)
+		up.last_check_unix = time.to_unix_seconds(time.now())
 		if !got_payload {
 			up.phase = .Error
 			delete(up.last_error, up.allocator)
@@ -619,6 +614,60 @@ remove_dir_if_empty :: proc(dir: string) {
 	}
 }
 
+// Read legacy data/updates/last_check.txt timestamp (0 if absent/invalid).
+load_legacy_update_check_time :: proc(data_dir: string) -> i64 {
+	if len(data_dir) == 0 { return 0 }
+	p, err := filepath.join({data_dir, "updates", "last_check.txt"}, context.temp_allocator)
+	if err != nil || !os.exists(p) { return 0 }
+	raw, rerr := os.read_entire_file(p, context.temp_allocator)
+	if rerr != nil || len(raw) == 0 || len(raw) > 64 { return 0 }
+	v, ok := strconv.parse_i64(strings.trim_space(string(raw)))
+	if !ok || v < 0 { return 0 }
+	return v
+}
+
+// Migrates older install layouts (codecs/ + root SDL3.dll/datachannel.dll) into app/
+// BEFORE any delay-loaded or FFmpeg DLL is mapped into the process.
+// Safe on failure: if a rename/move fails, older paths remain intact and fallback loaders still work.
+migrate_runtime_dll_layout :: proc(base_dir: string) {
+	if len(base_dir) == 0 { return }
+	app_dir, aerr := filepath.join({base_dir, "app"}, context.temp_allocator)
+	codecs_dir, cerr := filepath.join({base_dir, "codecs"}, context.temp_allocator)
+	if aerr != nil || cerr != nil { return }
+
+	if !os.is_directory(app_dir) && os.is_directory(codecs_dir) {
+		_ = os.rename(codecs_dir, app_dir)
+	} else if os.is_directory(app_dir) && os.is_directory(codecs_dir) {
+		if infos, rerr := os.read_all_directory_by_path(codecs_dir, context.temp_allocator); rerr == nil {
+			for info in infos {
+				if info.type == .Directory { continue }
+				src, serr := filepath.join({codecs_dir, info.name}, context.temp_allocator)
+				dst, derr := filepath.join({app_dir, info.name}, context.temp_allocator)
+				if serr != nil || derr != nil { continue }
+				if !os.exists(dst) {
+					_ = os.rename(src, dst)
+				}
+			}
+		}
+		if avc, ok_err := filepath.join({app_dir, "avcodec-63.dll"}, context.temp_allocator); ok_err == nil && os.exists(avc) {
+			_ = os.remove_all(codecs_dir)
+		}
+	}
+
+	if os.is_directory(app_dir) {
+		for dll in ([?]string{"SDL3.dll", "datachannel.dll"}) {
+			root_dll, rerr := filepath.join({base_dir, dll}, context.temp_allocator)
+			app_dll, derr := filepath.join({app_dir, dll}, context.temp_allocator)
+			if rerr != nil || derr != nil || !os.exists(root_dll) { continue }
+			if os.exists(app_dll) {
+				_ = os.remove(root_dll)
+			} else {
+				_ = os.rename(root_dll, app_dll)
+			}
+		}
+	}
+}
+
 cleanup_legacy_rust_install :: proc(base_dir, data_dir: string, remove_old_themes: bool) {
 	if len(base_dir) > 0 {
 		if p, err := filepath.join({base_dir, "START-HERE.txt"}, context.temp_allocator); err == nil && os.exists(p) {
@@ -629,6 +678,21 @@ cleanup_legacy_rust_install :: proc(base_dir, data_dir: string, remove_old_theme
 		}
 		if lic_dir, err := filepath.join({base_dir, "licenses"}, context.temp_allocator); err == nil && os.is_directory(lic_dir) {
 			remove_dir_if_empty(lic_dir)
+		}
+		// Remove legacy codecs/ and root runtime DLLs once app/ has replaced them.
+		if app_dir, err := filepath.join({base_dir, "app"}, context.temp_allocator); err == nil && os.is_directory(app_dir) {
+			if app_avc, aerr := filepath.join({app_dir, "avcodec-63.dll"}, context.temp_allocator); aerr == nil && os.exists(app_avc) {
+				if old_codecs, cerr := filepath.join({base_dir, "codecs"}, context.temp_allocator); cerr == nil && os.is_directory(old_codecs) {
+					_ = os.remove_all(old_codecs)
+				}
+			}
+			for dll in ([?]string{"SDL3.dll", "datachannel.dll"}) {
+				app_dll, derr := filepath.join({app_dir, dll}, context.temp_allocator)
+				root_dll, rerr := filepath.join({base_dir, dll}, context.temp_allocator)
+				if derr == nil && rerr == nil && os.exists(app_dll) && os.exists(root_dll) {
+					_ = os.remove(root_dll)
+				}
+			}
 		}
 	}
 
@@ -642,6 +706,7 @@ cleanup_legacy_rust_install :: proc(base_dir, data_dir: string, remove_old_theme
 
 		legacy_files := [?]string{
 			"firewall-preference.toml",
+			"firewall-state.json",
 			"hardware-capabilities.json",
 			"identity.room.json",
 			"identity.room.presence-clock",
@@ -656,6 +721,9 @@ cleanup_legacy_rust_install :: proc(base_dir, data_dir: string, remove_old_theme
 		}
 
 		if udir, err := filepath.join({data_dir, "updates"}, context.temp_allocator); err == nil && os.is_directory(udir) {
+			if lc, lerr := filepath.join({udir, "last_check.txt"}, context.temp_allocator); lerr == nil && os.exists(lc) {
+				_ = os.remove(lc)
+			}
 			if infos, rerr := os.read_all_directory_by_path(udir, context.temp_allocator); rerr == nil {
 				for info in infos {
 					if info.type != .Directory || !strings.has_prefix(info.name, "stage-") { continue }
@@ -667,6 +735,7 @@ cleanup_legacy_rust_install :: proc(base_dir, data_dir: string, remove_old_theme
 					}
 				}
 			}
+			remove_dir_if_empty(udir)
 		}
 	}
 

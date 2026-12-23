@@ -190,6 +190,7 @@ test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
 	make_file({data_dir, "logs", "app.log"})
 	make_file({data_dir, "firewall", "state.json"})
 	make_file({data_dir, "firewall-preference.toml"})
+	make_file({data_dir, "firewall-state.json"})
 	make_file({data_dir, "hardware-capabilities.json"})
 	make_file({data_dir, "identity.room.json"})
 	make_file({data_dir, "identity.room.presence-clock"})
@@ -197,7 +198,10 @@ test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
 	make_file({data_dir, "validated-stream-profiles.json"})
 	make_file({data_dir, "window-state.toml"})
 	make_file({data_dir, "updates", "stage-42-999", "installed"})
+	make_file({data_dir, "updates", "last_check.txt"})
 	make_file({root, "themes", "OldTheme.toml"})
+	make_file({root, "codecs", "avcodec-63.dll"})
+	make_file({root, "SDL3.dll"})
 
 	// Preserved items that must survive.
 	make_file({root, "config.toml"})
@@ -207,7 +211,8 @@ test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
 	make_file({data_dir, "diagnostics", "run.jsonl"})
 	make_file({data_dir, "updates", "managed.json"})
 	make_file({data_dir, "assets", "Inter-Regular.ttf"})
-	make_file({root, "codecs", "avcodec-63.dll"})
+	make_file({root, "app", "avcodec-63.dll"})
+	make_file({root, "app", "SDL3.dll"})
 
 	cleanup_legacy_rust_install(root, data_dir, true)
 
@@ -219,6 +224,7 @@ test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
 		{data_dir, "logs"},
 		{data_dir, "firewall"},
 		{data_dir, "firewall-preference.toml"},
+		{data_dir, "firewall-state.json"},
 		{data_dir, "hardware-capabilities.json"},
 		{data_dir, "identity.room.json"},
 		{data_dir, "identity.room.presence-clock"},
@@ -226,8 +232,11 @@ test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
 		{data_dir, "validated-stream-profiles.json"},
 		{data_dir, "window-state.toml"},
 		{data_dir, "updates", "stage-42-999"},
+		{data_dir, "updates", "last_check.txt"},
 		{root, "themes", "OldTheme.toml"},
 		{root, "themes"},
+		{root, "codecs"},
+		{root, "SDL3.dll"},
 	}
 	for parts in check_gone {
 		p, _ := filepath.join(parts, context.temp_allocator)
@@ -242,12 +251,65 @@ test_cleanup_legacy_rust_install :: proc(t: ^testing.T) {
 		{data_dir, "diagnostics", "run.jsonl"},
 		{data_dir, "updates", "managed.json"},
 		{data_dir, "assets", "Inter-Regular.ttf"},
-		{root, "codecs", "avcodec-63.dll"},
+		{root, "app", "avcodec-63.dll"},
+		{root, "app", "SDL3.dll"},
 	}
 	for parts in check_kept {
 		p, _ := filepath.join(parts, context.temp_allocator)
 		testing.expect(t, os.exists(p), p)
 	}
+}
+
+@(test)
+test_migrate_runtime_dll_layout_and_legacy_update_check :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	tmp_base, _ := os.temp_dir(context.temp_allocator)
+	root, _ := filepath.join({tmp_base, "p2pshare_layout_migrate_test"}, context.temp_allocator)
+	_ = os.remove_all(root)
+	defer _ = os.remove_all(root)
+
+	make_file :: proc(parts: []string, content: string = "x") {
+		p, _ := filepath.join(parts, context.temp_allocator)
+		_ = os.make_directory_all(filepath.dir(p))
+		_ = os.write_entire_file(p, transmute([]u8)content)
+	}
+
+	// Case 1: Older install with codecs/ + root SDL3.dll & datachannel.dll (no app/ yet).
+	make_file({root, "codecs", "avcodec-63.dll"}, "avc")
+	make_file({root, "codecs", "avutil-61.dll"}, "avu")
+	make_file({root, "SDL3.dll"}, "sdl")
+	make_file({root, "datachannel.dll"}, "dc")
+	make_file({root, "data", "updates", "last_check.txt"}, "1798000555\n")
+
+	data_dir, _ := filepath.join({root, "data"}, context.temp_allocator)
+	testing.expect_value(t, load_legacy_update_check_time(data_dir), i64(1798000555))
+
+	migrate_runtime_dll_layout(root)
+
+	p_codecs, _ := filepath.join({root, "codecs"}, context.temp_allocator)
+	p_root_sdl, _ := filepath.join({root, "SDL3.dll"}, context.temp_allocator)
+	p_root_dc, _ := filepath.join({root, "datachannel.dll"}, context.temp_allocator)
+	p_app_avc, _ := filepath.join({root, "app", "avcodec-63.dll"}, context.temp_allocator)
+	p_app_sdl, _ := filepath.join({root, "app", "SDL3.dll"}, context.temp_allocator)
+	p_app_dc, _ := filepath.join({root, "app", "datachannel.dll"}, context.temp_allocator)
+
+	testing.expect(t, !os.exists(p_codecs), "codecs/ renamed to app/")
+	testing.expect(t, !os.exists(p_root_sdl), "root SDL3.dll moved to app/")
+	testing.expect(t, !os.exists(p_root_dc), "root datachannel.dll moved to app/")
+	testing.expect(t, os.exists(p_app_avc), "app/avcodec-63.dll exists")
+	testing.expect(t, os.exists(p_app_sdl), "app/SDL3.dll exists")
+	testing.expect(t, os.exists(p_app_dc), "app/datachannel.dll exists")
+
+	// Case 2: Both app/ and leftover codecs/ + stale root SDL3.dll (after auto-update from v0.15.5).
+	make_file({root, "codecs", "avcodec-63.dll"}, "old_avc")
+	make_file({root, "codecs", "extra_notice.txt"}, "note")
+	make_file({root, "SDL3.dll"}, "old_sdl")
+	migrate_runtime_dll_layout(root)
+	testing.expect(t, !os.exists(p_codecs), "leftover codecs/ removed")
+	testing.expect(t, !os.exists(p_root_sdl), "stale root SDL3.dll removed")
+	p_extra, _ := filepath.join({root, "app", "extra_notice.txt"}, context.temp_allocator)
+	testing.expect(t, os.exists(p_extra), "missing file from codecs/ preserved into app/")
 }
 
 @(test)
@@ -271,6 +333,10 @@ test_firewall_helpers_and_preference_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, is_firewall_access_denied("Acesso negado ao ActiveStore"), "pt-BR access denied")
 	testing.expect(t, is_firewall_access_denied("Access is denied (0x80070005)"), "en-US access denied")
 	testing.expect(t, !is_firewall_access_denied("Windows Firewall setup was canceled"), "cancel is not access denied")
+
+	testing.expect(t, firewall_pref_matches(verbatim, true, exe), "config pref matches normalized path")
+	testing.expect(t, !firewall_pref_matches(verbatim, false, exe), "config pref requires dismissed=true")
+	testing.expect(t, !firewall_pref_matches(verbatim, true, `D:\Other\P2PShare.exe`), "config pref rejects different exe")
 
 	testing.expect(t, !load_firewall_dismissed(data_dir, exe), "initially not dismissed")
 	save_firewall_dismissed(data_dir, verbatim, true)

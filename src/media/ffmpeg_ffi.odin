@@ -1,6 +1,7 @@
 package media
 
 import "core:c"
+import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
@@ -86,7 +87,10 @@ ffmpeg_init_from_base :: proc(base_dir: string) -> (err_msg: string, ok: bool) {
 	if aerr != nil {
 		abs_base = base_dir
 	}
-	codecs_dir, _ := filepath.join({abs_base, "codecs"}, context.temp_allocator)
+	codecs_dir, _ := filepath.join({abs_base, "app"}, context.temp_allocator)
+	if !os.is_directory(codecs_dir) {
+		codecs_dir, _ = filepath.join({abs_base, "codecs"}, context.temp_allocator)
+	}
 	util_p, _ := filepath.join({codecs_dir, "avutil-61.dll"}, context.temp_allocator)
 	codec_p, _ := filepath.join({codecs_dir, "avcodec-63.dll"}, context.temp_allocator)
 	scale_p, _ := filepath.join({codecs_dir, "swscale-10.dll"}, context.temp_allocator)

@@ -366,6 +366,18 @@ start_firewall_apply :: proc(app_s: ^App_State) {
 	start_firewall_worker(app_s, true, false)
 }
 
+save_firewall_state_in_config :: proc(app_s: ^App_State, exe_path: string, dismissed: bool) {
+	if app_s == nil || len(exe_path) == 0 { return }
+	norm := ops.normalize_firewall_exe_path(exe_path, context.temp_allocator)
+	if app_s.cfg.firewall.dismissed == dismissed && strings.equal_fold(app_s.cfg.firewall.executable, norm) {
+		return
+	}
+	delete(app_s.cfg.firewall.executable)
+	app_s.cfg.firewall.executable = strings.clone(norm)
+	app_s.cfg.firewall.dismissed = dismissed
+	persist_config_now(app_s)
+}
+
 poll_app_state :: proc(app_s: ^App_State) {
 	pick_path := ""
 	pick_ready := false
@@ -411,20 +423,24 @@ poll_app_state :: proc(app_s: ^App_State) {
 		}
 		if was_applying && app_s.fw_status.configured {
 			if exe, eok := exe_path_for_app(app_s, context.temp_allocator); eok {
-				ops.save_firewall_dismissed(app_s.data_dir, exe, true)
+				save_firewall_state_in_config(app_s, exe, true)
 			}
 			app_s.fw_modal_open = false
 			ui.toast_push(&app_s.toasts, "Firewall", config.tr(app_s.cfg.language, .Firewall_Ok), .Success)
 		} else if app_s.fw_status.configured {
 			if exe, eok := exe_path_for_app(app_s, context.temp_allocator); eok {
-				ops.save_firewall_dismissed(app_s.data_dir, exe, true)
+				save_firewall_state_in_config(app_s, exe, true)
 			}
 		}
 	}
 
-	if !app_s.smoke_test && !app_s.update_auto_prompted && app_s.active_dialog == .None && !app_s.fw_modal_open {
+	if !app_s.smoke_test {
 		up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
-		if up.phase == .Available {
+		if up.last_check_unix > app_s.cfg.last_update_check {
+			app_s.cfg.last_update_check = up.last_check_unix
+			persist_config_now(app_s)
+		}
+		if !app_s.update_auto_prompted && app_s.active_dialog == .None && !app_s.fw_modal_open && up.phase == .Available {
 			app_s.update_auto_prompted = true
 			app_s.active_dialog = .Update_Prompt
 		}
@@ -850,11 +866,14 @@ foreign kernel32_rt {
 configure_runtime_dll_dir :: proc() {
 	base, ok := config.exe_dir(context.temp_allocator)
 	if !ok { return }
-	codecs_dir, jerr := filepath.join({base, "codecs"}, context.temp_allocator)
-	if jerr != nil { return }
-	if os.is_directory(codecs_dir) {
-		if wdir := win.utf8_to_wstring(codecs_dir, context.temp_allocator); wdir != nil {
-			_ = ps_set_dll_directory_w(wdir)
+	for sub in ([?]string{"app", "codecs"}) {
+		dll_dir, jerr := filepath.join({base, sub}, context.temp_allocator)
+		if jerr != nil { continue }
+		if os.is_directory(dll_dir) {
+			if wdir := win.utf8_to_wstring(dll_dir, context.temp_allocator); wdir != nil {
+				_ = ps_set_dll_directory_w(wdir)
+			}
+			return
 		}
 	}
 }
@@ -1238,6 +1257,25 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		prev_ticks = sdl3.GetPerformanceCounter()
 		_ = ui.install_live_resize(&app_s.live_resize_hook, window, &ctx, on_main_live_resize, &app_s)
 
+		// Migrate legacy data/firewall-state.json and data/updates/last_check.txt into config.toml
+		// BEFORE bg_init_thread runs cleanup_legacy_rust_install so there is no delete-vs-read race.
+		if app_s.cfg.last_update_check == 0 {
+			if legacy_ts := ops.load_legacy_update_check_time(app_s.data_dir); legacy_ts > 0 {
+				app_s.cfg.last_update_check = legacy_ts
+				persist_config_now(&app_s)
+			}
+		}
+		fw_auto_check := true
+		if exe, eok := exe_path_for_app(&app_s, context.temp_allocator); eok {
+			if ops.firewall_pref_matches(app_s.cfg.firewall.executable, app_s.cfg.firewall.dismissed, exe) {
+				fw_auto_check = false
+			} else if ops.load_firewall_dismissed(app_s.data_dir, exe) {
+				save_firewall_state_in_config(&app_s, exe, true)
+				fw_auto_check = false
+			}
+		}
+		start_firewall_check(&app_s, fw_auto_check)
+
 		// Defer heavy DLL loading (114 MB avcodec-63.dll), rtcPreload, GPU enum, legacy cleanup,
 		// firewall check, and update check until AFTER the window is visible and painted.
 		Bg_Init_Job :: struct {
@@ -1271,12 +1309,6 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 			ev := sdl3.Event{type = .USER}
 			_ = sdl3.PushEvent(&ev)
 		})
-
-		fw_auto_check := true
-		if exe, eok := exe_path_for_app(&app_s, context.temp_allocator); eok && ops.load_firewall_dismissed(app_s.data_dir, exe) {
-			fw_auto_check = false
-		}
-		start_firewall_check(&app_s, fw_auto_check)
 		if preview_update {
 			ops.updater_set_preview_available(&app_s.updater, "0.15.0")
 		} else {
@@ -1514,7 +1546,6 @@ redact_ws_url_queries :: proc(msg: string, allocator := context.temp_allocator) 
 
 main :: proc() {
 	_ = runtime.default_context()
-	configure_runtime_dll_dir()
 	smoke := false
 	preview_update := false
 	for arg, idx in os.args {
@@ -1546,6 +1577,18 @@ main :: proc() {
 			os.exit(1)
 		}
 	}
+
+	// Migrate older codecs/ + root DLL layouts into app/ before any delay-loaded DLL is mapped
+	// (skip in dev source tree and --smoke-test).
+	if !smoke {
+		if base, bok := config.exe_dir(context.temp_allocator); bok {
+			dev_marker, derr := filepath.join({base, "src", "main.odin"}, context.temp_allocator)
+			if derr != nil || !os.exists(dev_marker) {
+				ops.migrate_runtime_dll_layout(base)
+			}
+		}
+	}
+	configure_runtime_dll_dir()
 
 	ok := false
 	when ODIN_DEBUG {

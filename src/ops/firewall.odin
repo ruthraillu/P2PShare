@@ -141,6 +141,13 @@ Firewall_Pref_Json :: struct {
 	dismissed:  bool   `json:"dismissed"`,
 }
 
+firewall_pref_matches :: proc(saved_exe: string, dismissed: bool, current_exe: string) -> bool {
+	if !dismissed || len(saved_exe) == 0 || len(current_exe) == 0 { return false }
+	a := normalize_firewall_exe_path(saved_exe, context.temp_allocator)
+	b := normalize_firewall_exe_path(current_exe, context.temp_allocator)
+	return strings.equal_fold(a, b)
+}
+
 load_firewall_dismissed :: proc(data_dir, exe_path: string) -> bool {
 	if len(data_dir) == 0 || len(exe_path) == 0 { return false }
 	pref_path, _ := filepath.join({data_dir, "firewall-state.json"}, context.temp_allocator)
