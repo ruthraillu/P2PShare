@@ -142,6 +142,10 @@ App_State :: struct {
 	preset_name_input:   ui.Line_Edit_State,
 	preset_del_confirm_open: bool,
 	preset_del_anchor_key:   ui.Key,
+	share_init_stream:       config.Stream_Config,
+	share_init_audio:        config.Audio_Config,
+	share_init_playback:     config.Playback_Config,
+	share_init_excl_enabled: bool,
 	settings_tab:        int,
 	selected_source_idx: int,
 	picker_sources:      [dynamic]platform.Capture_Source,
@@ -1287,7 +1291,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		bg_job := new(Bg_Init_Job)
 		bg_job^ = Bg_Init_Job{
 			app_s           = &app_s,
-			base_dir        = strings.clone(base_ok ? base : "."),
+			base_dir        = strings.clone(len(app_s.exe_dir_path) > 0 ? app_s.exe_dir_path : "."),
 			data_dir        = strings.clone(app_s.data_dir),
 			migrated_legacy = init_migrated_legacy,
 		}
@@ -1300,7 +1304,8 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 				free(j)
 			}
 			ops.cleanup_legacy_rust_install(j.base_dir, j.data_dir, j.migrated_legacy)
-			_, _ = media.ffmpeg_init_from_base(j.base_dir)
+			ff_err, ff_ok := media.ffmpeg_init_from_base(j.base_dir)
+			ops.diag_log_event(&j.app_s.diag_logger, "ffmpeg_init", fmt.tprintf("ok=%v err=%s", ff_ok, ff_err))
 			_ = net.rtc_ensure_loaded()
 			gpus := media.enumerate_gpus(context.temp_allocator)
 			for g in gpus {

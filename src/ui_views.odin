@@ -307,6 +307,10 @@ open_share_dialog :: proc(app_s: ^App_State, settings_only: bool) {
 	sync_ui_from_config(app_s)
 	refresh_source_picker_list(app_s)
 	app_s.share_settings_only = settings_only
+	app_s.share_init_stream = app_s.cfg.stream
+	app_s.share_init_audio = app_s.cfg.audio
+	app_s.share_init_playback = app_s.cfg.playback
+	app_s.share_init_excl_enabled = app_s.cfg.audio_exclusions.enabled
 	app_s.open_select_key = 0
 	app_s.preset_creating = false
 	app_s.preset_del_confirm_open = false
@@ -1663,11 +1667,15 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				pct := clamp(int(math.round(f64(up.download_received) * 100.0 / f64(up.download_total))), 0, 100)
 				top_upd_txt = fmt.tprintf("%s %d%%", top_upd_txt, pct)
 			}
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_upd", top_upd_txt), .Secondary, ui.ICON_DOWNLOAD)) {
+			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_upd", top_upd_txt), .Ghost, ui.ICON_DOWNLOAD)) {
 				app_s.active_dialog = .Update
+			}
+			if app_s.snap.in_room || app_s.snap.busy {
+				ui.separator(ctx, .Vertical, 8)
 			}
 		}
 
+		// Option 3: Ultra-Minimal Ghost Strip — flat borderless controls separated by vertical hairlines.
 		if app_s.snap.in_room {
 			has_remote := false
 			all_muted := true
@@ -1682,17 +1690,11 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if has_remote {
 				mute_icon := all_muted ? ui.ICON_VOLUME_X : ui.ICON_VOLUME_2
 				mute_lbl := all_muted ? config.tr(lang, .Unmute_Short) : config.tr(lang, .Mute_All)
-				mute_clicked := false
-				if compact {
-					msig := ui.icon_button(ctx, "##top_mute", mute_icon, all_muted ? .Destructive : .Secondary, bm.control_h)
-					if ui.hovering(msig) {
-						ui.tooltip(ctx, msig.key, mute_lbl)
-					}
-					mute_clicked = ui.clicked(msig)
-				} else {
-					mute_clicked = ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_mute", mute_lbl), all_muted ? .Destructive : .Secondary, mute_icon))
+				msig := ui.icon_button(ctx, "##top_mute", mute_icon, all_muted ? .Destructive : .Ghost, bm.control_h)
+				if ui.hovering(msig) {
+					ui.tooltip(ctx, msig.key, mute_lbl)
 				}
-				if mute_clicked {
+				if ui.clicked(msig) {
 					target := !all_muted
 					for mem in app_s.snap.members {
 						if mem.id == app_s.snap.local_id { continue }
@@ -1704,41 +1706,33 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				}
 			}
 
-			q_clicked := false
-			if compact {
-				qsig := ui.icon_button(ctx, "##top_quality", ui.ICON_SLIDERS_HORIZONTAL, .Secondary, bm.control_h)
-				if ui.hovering(qsig) {
-					ui.tooltip(ctx, qsig.key, config.tr(lang, .Stream_Settings))
-				}
-				q_clicked = ui.clicked(qsig)
-			} else {
-				q_clicked = ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_quality", config.tr(lang, .Quality_Short)), .Secondary, ui.ICON_SLIDERS_HORIZONTAL))
-			}
-			if q_clicked {
-				open_share_dialog(app_s, true)
+			if has_remote {
+				ui.separator(ctx, .Vertical, 8)
 			}
 
+			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_share", config.tr(lang, .Stream_Short)), .Ghost, ui.ICON_MONITOR, "", pub_st.active)) {
+				open_share_dialog(app_s, false)
+			}
 			if pub_st.active {
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_share", config.tr(lang, .Stop_Short)), .Secondary, ui.ICON_MONITOR)) {
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_stop", config.tr(lang, .Stop_Short)), .Ghost, ui.ICON_SQUARE)) {
 					app.video_publisher_stop(&app_s.publisher)
-				}
-			} else {
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_share", config.tr(lang, .Share_Short)), .Secondary, ui.ICON_MONITOR)) {
-					open_share_dialog(app_s, false)
 				}
 			}
 		}
 
 		if app_s.snap.in_room || app_s.snap.busy {
+			if app_s.snap.in_room {
+				ui.separator(ctx, .Vertical, 8)
+			}
 			leave_clicked := false
 			if compact {
-				lsig := ui.icon_button(ctx, "##top_leave", ui.ICON_LOG_OUT, .Secondary, bm.control_h)
+				lsig := ui.icon_button(ctx, "##top_leave", ui.ICON_LOG_OUT, .Ghost, bm.control_h)
 				if ui.hovering(lsig) {
 					ui.tooltip(ctx, lsig.key, config.tr(lang, .Leave_Room))
 				}
 				leave_clicked = ui.clicked(lsig)
 			} else {
-				leave_clicked = ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_leave", config.tr(lang, .Leave_Short)), .Secondary, ui.ICON_LOG_OUT))
+				leave_clicked = ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_leave", config.tr(lang, .Leave_Short)), .Ghost, ui.ICON_LOG_OUT))
 			}
 			if leave_clicked {
 				app.video_publisher_stop(&app_s.publisher)
@@ -3043,19 +3037,52 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		}
 
 		ui.hairline(ctx, 0)
-		if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, layoutDirection = .LeftToRight}}) {
+		if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
 			if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_cancel", config.tr(lang, .Cancel)), .Ghost)) {
 				app_s.active_dialog = .None
 			}
+
+			settings_changed := app_s.cfg.stream != app_s.share_init_stream ||
+				app_s.cfg.audio != app_s.share_init_audio ||
+				app_s.cfg.playback != app_s.share_init_playback ||
+				app_s.cfg.audio_exclusions.enabled != app_s.share_init_excl_enabled
+
+			ui.push_disabled(ctx, !settings_changed)
+			save_sig := ui.button(ctx, fmt.tprintf("%s##sh_save", config.tr(lang, .Save_Settings)), settings_changed ? .Secondary : .Ghost)
+			ui.pop_disabled(ctx)
+			if settings_changed && ui.clicked(save_sig) {
+				persist_config_now(app_s)
+				apply_live_stream_settings(app_s)
+				app_s.share_init_stream = app_s.cfg.stream
+				app_s.share_init_audio = app_s.cfg.audio
+				app_s.share_init_playback = app_s.cfg.playback
+				app_s.share_init_excl_enabled = app_s.cfg.audio_exclusions.enabled
+				app_s.active_dialog = .None
+			}
+
 			pub_active := app.video_publisher_stats(&app_s.publisher, context.temp_allocator).active
 			has_selected_source := (app_s.picker_tab == 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.cfg.share_groups)) ||
 				(app_s.picker_tab != 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.picker_sources))
-			can_switch_live := app_s.share_settings_only && pub_active && has_selected_source
-			btn_lbl := !app_s.share_settings_only ? config.tr(lang, .Start_Sharing) : (can_switch_live ? config.tr(lang, .Switch_Screen) : config.tr(lang, .Save_Settings))
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_go", btn_lbl), .Primary)) {
+			btn_lbl := (pub_active && has_selected_source) ? config.tr(lang, .Switch_Screen) : config.tr(lang, .Start_Sharing)
+
+			// Outline-style subtle highlight for Start Stream: neutral background, slightly lighter border/text/icon.
+			lerp_c :: proc(a, b: [4]f32, t: f32) -> [4]f32 {
+				return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t}
+			}
+			orig_p := ctx.base_palette
+			hi_p := orig_p
+			is_dark := orig_p.bg_0.r < 0.5
+			hi_target := is_dark ? [4]f32{1, 1, 1, 1} : [4]f32{0, 0, 0, 1}
+			hi_p.secondary_btn_border = lerp_c(orig_p.secondary_btn_border, orig_p.text_primary, 0.55)
+			hi_p.text_primary = lerp_c(orig_p.text_primary, hi_target, 0.45)
+			ui.set_palette(ctx, hi_p)
+			go_sig := ui.button(ctx, fmt.tprintf("%s##sh_go", btn_lbl), .Secondary, ui.ICON_MONITOR)
+			ui.set_palette(ctx, orig_p)
+
+			if ui.clicked(go_sig) {
 				persist_config_now(app_s)
-				if !app_s.share_settings_only || can_switch_live {
+				if has_selected_source {
 					app_s.stream_bitrate_dirty = false
 					excl := app_s.cfg.audio_exclusions.enabled ? app_s.cfg.audio_exclusions.processes[:] : nil
 					if app_s.picker_tab == 2 {
@@ -3074,9 +3101,6 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						}
 						app_s.active_dialog = .None
 					}
-				} else {
-					apply_live_stream_settings(app_s)
-					app_s.active_dialog = .None
 				}
 			}
 		}
