@@ -232,7 +232,9 @@ test_stream_presets_and_encoder_tuning_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.stream.nvenc_preset, 3)
 	testing.expect_value(t, parsed.stream.nvenc_aq, true)
 	testing.expect_value(t, parsed.stream.amf_rc, 1)
-	testing.expect_value(t, len(parsed.stream_presets), 4)
-	testing.expect_value(t, parsed.stream_presets[3].name, "4K Crisp")
-	testing.expect_value(t, parsed.stream_presets[3].height, u32(2160))
+	testing.expect_value(t, len(parsed.stream_presets), 5)
+	testing.expect_value(t, parsed.stream_presets[3].name, "Text & Browser")
+	testing.expect_value(t, parsed.stream_presets[3].nvenc_aq, true)
+	testing.expect_value(t, parsed.stream_presets[4].name, "4K Crisp")
+	testing.expect_value(t, parsed.stream_presets[4].height, u32(2160))
 }

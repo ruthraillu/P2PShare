@@ -354,7 +354,7 @@ extern "C" Codec *ps_ff_encoder_ex(const char *name, int width, int height, int 
             if (cuda_gpu < 0) { result = AVERROR(ENODEV); goto fail; }
             av_opt_set_int(c->priv_data, "gpu", cuda_gpu, 0);
         }
-        if (codec->id == AV_CODEC_ID_H264) av_opt_set(c->priv_data, "profile", "baseline", 0);
+        if (codec->id == AV_CODEC_ID_H264) av_opt_set(c->priv_data, "profile", "high", 0);
     } else if (strstr(name, "amf")) {
         int aq = opts.amf_quality >= 0 && opts.amf_quality < 3 ? opts.amf_quality : 0;
         int arc = opts.amf_rc >= 0 && opts.amf_rc < 3 ? opts.amf_rc : 0;

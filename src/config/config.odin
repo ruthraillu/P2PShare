@@ -257,6 +257,24 @@ default_stream_presets :: proc(allocator := context.allocator) -> [dynamic]Strea
 		sw_preset               = 2,
 		software_encode_threads = 2,
 	})
+	append(&presets, Stream_Preset{
+		name                    = strings.clone("Text & Browser", allocator),
+		width                   = 0,
+		height                  = 0,
+		fps                     = 30,
+		bitrate_kbps            = 10000,
+		codec                   = .Auto,
+		encoder                 = .Auto,
+		nvenc_preset            = 3,
+		nvenc_rc                = 0,
+		nvenc_aq                = true,
+		amf_quality             = 2,
+		amf_rc                  = 0,
+		amf_preanalysis         = true,
+		qsv_preset              = 2,
+		sw_preset               = 3,
+		software_encode_threads = 2,
+	})
 	return presets
 }
 
