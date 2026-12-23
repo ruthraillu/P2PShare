@@ -785,11 +785,11 @@ format_codec_label :: proc(codec: string) -> string {
 
 format_bitrate_label :: proc(bitrate_kbps: u32, allocator := context.temp_allocator) -> string {
 	if bitrate_kbps >= 1000 {
-		s := fmt.tprintf("%.1f Mbps", f32(bitrate_kbps) / 1000.0)
+		s := fmt.tprintf("%.1fMbps", f32(bitrate_kbps) / 1000.0)
 		return allocator == context.temp_allocator ? s : strings.clone(s, allocator)
 	}
 	if bitrate_kbps > 0 {
-		s := fmt.tprintf("%d kbps", bitrate_kbps)
+		s := fmt.tprintf("%dkbps", bitrate_kbps)
 		return allocator == context.temp_allocator ? s : strings.clone(s, allocator)
 	}
 	return ""
@@ -800,19 +800,19 @@ format_stream_stats :: proc(w, h: u32, codec: string, bitrate_kbps: u32, fps: u3
 	if w > 0 && h > 0 {
 		fmt.sbprintf(&b, "%dx%d", w, h)
 	}
-	codec_lbl := format_codec_label(codec)
-	if len(codec_lbl) > 0 {
-		if strings.builder_len(b) > 0 { strings.write_string(&b, " · ") }
-		strings.write_string(&b, codec_lbl)
+	if fps > 0 {
+		if strings.builder_len(b) > 0 { strings.write_byte(&b, ' ') }
+		fmt.sbprintf(&b, "%dfps", fps)
 	}
 	br_lbl := format_bitrate_label(bitrate_kbps)
 	if len(br_lbl) > 0 {
-		if strings.builder_len(b) > 0 { strings.write_string(&b, " · ") }
+		if strings.builder_len(b) > 0 { strings.write_byte(&b, ' ') }
 		strings.write_string(&b, br_lbl)
 	}
-	if fps > 0 {
-		if strings.builder_len(b) > 0 { strings.write_string(&b, " · ") }
-		fmt.sbprintf(&b, "%d FPS", fps)
+	codec_lbl := format_codec_label(codec)
+	if len(codec_lbl) > 0 {
+		if strings.builder_len(b) > 0 { strings.write_byte(&b, ' ') }
+		strings.write_string(&b, codec_lbl)
 	}
 	res := strings.to_string(b)
 	return allocator == context.temp_allocator ? res : strings.clone(res, allocator)
@@ -852,13 +852,15 @@ collect_stream_tiles :: proc(app_s: ^App_State, allocator := context.temp_alloca
 		if m.id == app_s.snap.local_id || !m.sharing { continue }
 		rw := m.width
 		rh := m.height
+		rfps := u32(0)
 		if v, vok := app.video_receiver_get_view(&app_s.receiver, m.id); vok && v.width > 0 {
 			rw = v.width
 			rh = v.height
+			rfps = v.fps
 		}
 		peer_codec := m.has_stream_info && len(m.stream_info.codec) > 0 ? m.stream_info.codec : m.codec
 		peer_kbps := m.has_stream_info ? m.stream_info.bitrate_kbps : u32(0)
-		stat_str := format_stream_stats(rw, rh, peer_codec, peer_kbps, 0, allocator)
+		stat_str := format_stream_stats(rw, rh, peer_codec, peer_kbps, rfps, allocator)
 		append(&items, Stream_Tile_Item{
 			peer_id  = m.id,
 			name     = m.name,

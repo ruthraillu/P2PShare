@@ -439,7 +439,8 @@ render_detached_window_one :: proc(app_s: ^App_State, dw: ^Detached_Window, dt: 
 					}) {
 						clay.TextDynamic(dw.peer_name, clay.TextElementConfig{textColor = p.text_primary, fontSize = m.font_size_md, wrapMode = .None})
 						if dw.last_w > 0 && dw.last_h > 0 {
-							stats_txt := format_stream_stats(dw.last_w, dw.last_h, peer_codec, peer_kbps)
+							det_fps := has_view ? view.fps : u32(0)
+							stats_txt := format_stream_stats(dw.last_w, dw.last_h, peer_codec, peer_kbps, det_fps)
 							clay.TextDynamic(stats_txt, clay.TextElementConfig{textColor = p.text_secondary, fontId = ui.FONT_ID_MONO, fontSize = m.font_size_sm, wrapMode = .None})
 						}
 					}

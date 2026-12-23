@@ -1774,6 +1774,9 @@ Peer_Video_Slot :: struct {
 	texture:                   media.Video_Texture,
 	decoded_frames:            u64,
 	last_frame_tick:           time.Tick,
+	fps_window_start:          time.Tick,
+	fps_window_frames:         u32,
+	measured_fps:              u32,
 	hardware:                  bool,
 	gpu_zero_copy:             bool,
 	width:                     u32,
@@ -1788,6 +1791,7 @@ Peer_Video_View :: struct {
 	hardware:      bool,
 	gpu_zero_copy: bool,
 	frames:        u64,
+	fps:           u32,
 }
 
 Video_Receiver :: struct {
@@ -1911,7 +1915,22 @@ video_receiver_tick :: proc(
 			_, _ = media.video_texture_upload(&slot.texture, host, backend, &frame)
 			slot.decoded_frames += 1
 			vr.stats_decoded += 1
-			slot.last_frame_tick = time.tick_now()
+			now_f := time.tick_now()
+			slot.last_frame_tick = now_f
+			if slot.fps_window_start._nsec == 0 {
+				slot.fps_window_start = now_f
+				slot.fps_window_frames = 1
+			} else {
+				slot.fps_window_frames += 1
+				elapsed_ms := time.duration_milliseconds(time.tick_diff(slot.fps_window_start, now_f))
+				if elapsed_ms >= 1000.0 {
+					slot.measured_fps = u32(f64(slot.fps_window_frames) * 1000.0 / elapsed_ms + 0.5)
+					slot.fps_window_start = now_f
+					slot.fps_window_frames = 0
+				} else if slot.measured_fps == 0 && elapsed_ms >= 250.0 && slot.fps_window_frames >= 3 {
+					slot.measured_fps = u32(f64(slot.fps_window_frames) * 1000.0 / elapsed_ms + 0.5)
+				}
+			}
 			slot.width = frame.width
 			slot.height = frame.height
 			media.decoded_frame_release(&frame, context.temp_allocator)
@@ -1954,5 +1973,6 @@ video_receiver_get_view :: proc(vr: ^Video_Receiver, peer_id: string) -> (view: 
 		hardware      = slot.hardware,
 		gpu_zero_copy = slot.gpu_zero_copy,
 		frames        = slot.decoded_frames,
+		fps           = slot.measured_fps,
 	}, true
 }
