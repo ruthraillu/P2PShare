@@ -74,6 +74,27 @@ Tr_Key :: enum {
 	Start_Sharing,
 	Switch_Screen,
 	Save_Settings,
+	Share_Tab_Quality,
+	Share_Tab_Encoder,
+	Share_Tab_Playback,
+	Presets_Upper,
+	Preset_Custom,
+	Preset_Name_Placeholder,
+	Preset_New_Tip,
+	Preset_Delete_Tip,
+	Encoder_Advanced_Upper,
+	Encoder_Reset_Defaults,
+	Encoder_Auto_Hint,
+	Encoder_Preset_Label,
+	Encoder_Rc_Label,
+	Encoder_Quality_Label,
+	Encoder_Threads_Label,
+	Encoder_Spatial_Aq,
+	Encoder_Preanalysis,
+	Encoder_Lookahead,
+	Amf_Speed,
+	Amf_Balanced,
+	Amf_Quality,
 	// Settings Modal
 	Settings,
 	Tab_Profile,
@@ -333,7 +354,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Codec_Upper:             return "CODEC"
 	case .Encoder_Upper:           return pt ? "CODIFICADOR" : "ENCODER"
 	case .Playback_Buffer_Upper:   return pt ? "BUFFER DE REPRODUÇÃO" : "PLAYBACK BUFFER"
-	case .Playback_Buffer_Hint:    return pt ? "0–1000 ms · adiciona atraso para suavizar micro-engasgos." : "0–1000 ms · adds receive delay to absorb brief stutters."
+	case .Playback_Buffer_Hint:    return pt ? "0–1000 ms (passos de 100 ms) · adiciona atraso para suavizar micro-engasgos." : "0–1000 ms (100 ms steps) · adds receive delay to absorb brief stutters."
 	case .Reset:                   return pt ? "Zerar" : "Reset"
 	case .Share_Audio_Label:       return pt ? "Compartilhar áudio" : "Share audio"
 	case .Show_Cursor_Label:       return pt ? "Mostrar cursor do mouse" : "Show mouse pointer"
@@ -341,6 +362,27 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Start_Sharing:           return pt ? "Iniciar transmissão" : "Start sharing"
 	case .Switch_Screen:           return pt ? "Trocar tela" : "Switch screen"
 	case .Save_Settings:           return pt ? "Salvar configurações" : "Save settings"
+	case .Share_Tab_Quality:       return pt ? "Qualidade" : "Quality"
+	case .Share_Tab_Encoder:       return pt ? "Codificador" : "Encoder"
+	case .Share_Tab_Playback:      return pt ? "Reprodução" : "Playback"
+	case .Presets_Upper:           return "PRESETS"
+	case .Preset_Custom:           return pt ? "Personalizado" : "Custom"
+	case .Preset_Name_Placeholder: return pt ? "Nome do preset..." : "Preset name..."
+	case .Preset_New_Tip:          return pt ? "Salvar como novo preset" : "Save as new preset"
+	case .Preset_Delete_Tip:       return pt ? "Excluir preset" : "Delete preset"
+	case .Encoder_Advanced_Upper:  return pt ? "AJUSTES DO CODIFICADOR" : "ENCODER TUNING"
+	case .Encoder_Reset_Defaults:  return pt ? "Restaurar padrões" : "Reset defaults"
+	case .Encoder_Auto_Hint:       return pt ? "Seleciona automaticamente o melhor codificador de hardware disponível. Escolha um codificador acima para ajustes avançados." : "Automatically picks the best available hardware encoder. Choose a specific encoder above for advanced tuning."
+	case .Encoder_Preset_Label:    return "Preset"
+	case .Encoder_Rc_Label:        return pt ? "Controle de taxa" : "Rate control"
+	case .Encoder_Quality_Label:   return pt ? "Qualidade" : "Quality"
+	case .Encoder_Threads_Label:   return "Threads"
+	case .Encoder_Spatial_Aq:      return "Spatial AQ"
+	case .Encoder_Preanalysis:     return pt ? "Pré-análise" : "Pre-analysis"
+	case .Encoder_Lookahead:       return "Look-ahead"
+	case .Amf_Speed:               return pt ? "Velocidade" : "Speed"
+	case .Amf_Balanced:            return pt ? "Equilibrado" : "Balanced"
+	case .Amf_Quality:             return pt ? "Qualidade" : "Quality"
 	case .Settings:                return pt ? "Configurações" : "Settings"
 	case .Tab_Profile:             return pt ? "Perfil" : "Profile"
 	case .Tab_Appearance:          return pt ? "Aparência" : "Appearance"
@@ -560,6 +602,8 @@ tr_updater_status :: proc(lang: Language, raw: string) -> string {
 		return "Ainda não verificado"
 	case "Checking for updates...":
 		return "Verificando atualizações..."
+	case "Extracting update...":
+		return "Extraindo atualização..."
 	case "Signature verification failed":
 		return "Falha na verificação de assinatura"
 	case "Update checksum mismatch":

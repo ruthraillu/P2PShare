@@ -315,11 +315,22 @@ video_encoder_open :: proc(
 	threads := stream.software_encode_threads == 0 ? c.int(0) : c.int(stream.software_encode_threads)
 	bitrate := c.int(stream.bitrate_kbps) * 1000
 	err_buf: [512]u8
+	enc_opts := FF_Encoder_Opts{
+		nvenc_preset    = c.int(clamp(stream.nvenc_preset, 0, 4)),
+		nvenc_rc        = c.int(clamp(stream.nvenc_rc, 0, 1)),
+		nvenc_aq        = c.int(stream.nvenc_aq ? 1 : 0),
+		amf_quality     = c.int(clamp(stream.amf_quality, 0, 2)),
+		amf_rc          = c.int(clamp(stream.amf_rc, 0, 2)),
+		amf_preanalysis = c.int(stream.amf_preanalysis ? 1 : 0),
+		qsv_preset      = c.int(clamp(stream.qsv_preset, 0, 3)),
+		qsv_lookahead   = c.int(stream.qsv_lookahead ? 1 : 0),
+		sw_preset       = c.int(clamp(stream.sw_preset, 0, 4)),
+	}
 
 	for cand in cands {
 		name_c := strings.clone_to_cstring(cand.name, context.temp_allocator)
 		dev_arg := cand.use_gpu ? device : nil
-		h := ps_ff_encoder(name_c, c.int(out_w), c.int(out_h), c.int(stream.fps), bitrate, threads, dev_arg, c.int(cand.adapter), &err_buf[0], c.int(len(err_buf)))
+		h := ps_ff_encoder_ex(name_c, c.int(out_w), c.int(out_h), c.int(stream.fps), bitrate, threads, &enc_opts, dev_arg, c.int(cand.adapter), &err_buf[0], c.int(len(err_buf)))
 		if h != nil {
 			if cand.use_gpu && !gpu_nv12_init(&enc.nv12, device, ctx, src_w, src_h, out_w, out_h, stream.fps) {
 				ps_ff_close(h)

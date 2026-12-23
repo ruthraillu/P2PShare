@@ -135,12 +135,16 @@ sync_ui_from_config :: proc(app_s: ^App_State) {
 	}
 	if app_s.cfg.stream.width == 0 && app_s.cfg.stream.height == 0 {
 		app_s.res_idx = 0
-	} else if app_s.cfg.stream.height <= 720 {
+	} else if app_s.cfg.stream.height <= 480 {
 		app_s.res_idx = 1
-	} else if app_s.cfg.stream.height <= 1080 {
+	} else if app_s.cfg.stream.height <= 720 {
 		app_s.res_idx = 2
-	} else {
+	} else if app_s.cfg.stream.height <= 1080 {
 		app_s.res_idx = 3
+	} else if app_s.cfg.stream.height <= 1440 {
+		app_s.res_idx = 4
+	} else {
+		app_s.res_idx = 5
 	}
 	switch app_s.cfg.stream.fps {
 	case 24:  app_s.fps_idx = 0
@@ -151,9 +155,10 @@ sync_ui_from_config :: proc(app_s: ^App_State) {
 	case:     app_s.fps_idx = 2
 	}
 	app_s.prio_idx = app_s.cfg.process_priority == .Above_Normal ? 0 : 1
-	app_s.bitrate_f = f32(clamp(app_s.cfg.stream.bitrate_kbps, 500, 50000))
+	app_s.bitrate_f = f32(clamp(int(math.round(f64(app_s.cfg.stream.bitrate_kbps) / 1000.0)), 1, 50))
 	app_s.audio_bitrate_f = f32(clamp(app_s.cfg.audio.bitrate_kbps, 24, 256))
-	app_s.buffer_ms_f = f32(clamp(app_s.cfg.playback.buffer_ms, 0, 1000))
+	buf_snapped := clamp(int(math.round(f64(app_s.cfg.playback.buffer_ms) / 100.0)) * 100, 0, 1000)
+	app_s.buffer_ms_f = f32(buf_snapped)
 
 	app_s.theme_base_hex = parse_hex_color(app_s.cfg.theme.background, ui.THEME_CUI_DARK.base_hex)
 	app_s.theme_accent_hex = parse_hex_color(app_s.cfg.theme.accent, ui.THEME_CUI_DARK.accent_hex)
@@ -303,6 +308,8 @@ open_share_dialog :: proc(app_s: ^App_State, settings_only: bool) {
 	refresh_source_picker_list(app_s)
 	app_s.share_settings_only = settings_only
 	app_s.open_select_key = 0
+	app_s.preset_creating = false
+	ui.line_edit_set(&app_s.preset_name_input, "")
 	ui.line_edit_set(&app_s.source_search_input, "")
 	app_s.active_dialog = .Share
 }
@@ -1648,7 +1655,12 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		// Conditional Update button
 		up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
 		if up.phase == .Available || up.phase == .Downloading || up.phase == .Ready_To_Install {
-			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_upd", config.tr_updater_status(lang, up.status_text)), .Secondary, ui.ICON_DOWNLOAD)) {
+			top_upd_txt := config.tr_updater_status(lang, up.status_text)
+			if up.phase == .Downloading && up.download_total > 0 {
+				pct := clamp(int(math.round(f64(up.download_received) * 100.0 / f64(up.download_total))), 0, 100)
+				top_upd_txt = fmt.tprintf("%s %d%%", top_upd_txt, pct)
+			}
+			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_upd", top_upd_txt), .Secondary, ui.ICON_DOWNLOAD)) {
 				app_s.active_dialog = .Update
 			}
 		}
@@ -2387,7 +2399,16 @@ render_update_prompt_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			}
 		}
 
-		if up.phase == .Downloading || up.phase == .Checking {
+		if up.phase == .Downloading {
+			frac: f32 = up.download_total > 0 ? clamp(f32(f64(up.download_received) / f64(up.download_total)), 0.0, 1.0) : 0.0
+			dl_lbl := config.tr_updater_status(lang, up.status_text)
+			if up.download_total > 0 {
+				recv_mb := f64(up.download_received) / (1024.0 * 1024.0)
+				tot_mb := f64(up.download_total) / (1024.0 * 1024.0)
+				dl_lbl = ui.frame_fmt(ctx, "%s  ·  %.1f / %.1f MB", dl_lbl, recv_mb, tot_mb)
+			}
+			ui.progress_bar(ctx, dl_lbl, frac)
+		} else if up.phase == .Checking {
 			if clay.UI()({
 				layout = {
 					sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
@@ -2558,13 +2579,13 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	m := ui.metrics(ctx)
 	p := ui.palette(ctx)
 	open := app_s.active_dialog == .Share
-	modal_w: f32 = 1075
+	modal_w: f32 = 1096
 
 	if ui.modal_dialog(ctx, "##share_modal", config.tr(lang, .Share_Dialog_Title), &open, modal_w) {
 		clay.TextDynamic(config.tr(lang, .Share_Dialog_Subtitle), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_sm})
 
 		body_h: f32 = min(math.round(645 * m.scale), max(ctx.window_h - math.round(190 * m.scale), math.round(300 * m.scale)))
-		right_w: f32 = math.round(288 * m.scale)
+		right_w: f32 = math.round(318 * m.scale)
 		modal_card_w := min(math.round(modal_w * m.scale), max(ctx.window_w - math.round(32 * m.scale), 260))
 		modal_pad_x := max(math.round(18 * m.scale), 12)
 		col_gap := max(math.round(12 * m.scale), 8)
@@ -2723,90 +2744,272 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				backgroundColor = p.border_default,
 			}) {}
 
-			// Right Column: Quality Settings matching Rust dialogs.rs lines 310-475
+			// Right Column: 3-Tab Stream Settings (Quality / Encoder / Playback)
 			if clay.UI()({
 				layout = {
 					sizing          = {width = clay.SizingFixed(right_w), height = clay.SizingGrow()},
+					childGap        = u16(m.gap),
 					layoutDirection = .TopToBottom,
 				},
 			}) {
+				right_tab_items := []ui.Tab_Item{
+					{label = config.tr(lang, .Share_Tab_Quality)},
+					{label = config.tr(lang, .Share_Tab_Encoder)},
+					{label = config.tr(lang, .Share_Tab_Playback)},
+				}
+				prev_rtab := app_s.share_right_tab
+				_ = ui.tabs(ctx, "##sh_rtabs", right_tab_items, &app_s.share_right_tab, .Pill, full_width = true)
+				if app_s.share_right_tab != prev_rtab {
+					app_s.open_select_key = 0
+				}
+
 				if ui.scroll_area(ctx, "##sh_qual_scroll", &app_s.share_qual_scroll, 0) {
-					ui.section_label(ctx, config.tr(lang, .Resolution_Upper))
-					res_opts := [4]string{config.tr(lang, .Res_Native), "720p", "1080p", "1440p"}
-					if ui.select(ctx, "##sh_res", res_opts[:], &app_s.res_idx, &app_s.open_select_key) {
-						switch app_s.res_idx {
-						case 0: app_s.cfg.stream.width = 0; app_s.cfg.stream.height = 0
-						case 1: app_s.cfg.stream.width = 1280; app_s.cfg.stream.height = 720
-						case 2: app_s.cfg.stream.width = 1920; app_s.cfg.stream.height = 1080
-						case 3: app_s.cfg.stream.width = 2560; app_s.cfg.stream.height = 1440
-						}
-						apply_live_stream_settings(app_s)
-					}
-
-					ui.section_label(ctx, config.tr(lang, .Fps_Upper))
-					if ui.select(ctx, "##sh_fps", []string{"24 FPS", "30 FPS", "60 FPS", "90 FPS", "120 FPS"}, &app_s.fps_idx, &app_s.open_select_key) {
-						fps_vals := [5]u32{24, 30, 60, 90, 120}
-						app_s.cfg.stream.fps = fps_vals[app_s.fps_idx]
-						apply_live_stream_settings(app_s)
-					}
-
-					ui.section_label(ctx, config.tr(lang, .Bitrate_Upper))
-					if ui.slider(ctx, "##sh_btr", "", &app_s.bitrate_f, 500, 50000, " kbps") {
-						app_s.cfg.stream.bitrate_kbps = u32(app_s.bitrate_f)
-						app_s.stream_bitrate_dirty = true
-						app_s.stream_bitrate_change_ms = sdl3.GetTicks()
-					}
-
-					ui.section_label(ctx, config.tr(lang, .Codec_Upper))
-					codec_opts := [3]string{config.tr(lang, .Codec_Avc_Compat), config.tr(lang, .Codec_Hevc_Eff), config.tr(lang, .Codec_Auto_Hevc)}
-					if ui.select(ctx, "##sh_codec", codec_opts[:], &app_s.codec_idx, &app_s.open_select_key) {
-						switch app_s.codec_idx {
-						case 0: app_s.cfg.stream.codec = .Avc
-						case 1: app_s.cfg.stream.codec = .Hevc
-						case 2: app_s.cfg.stream.codec = .Auto
-						}
-						apply_live_stream_settings(app_s)
-					}
-
-					ui.section_label(ctx, config.tr(lang, .Encoder_Upper))
-					if ui.select(ctx, "##sh_enc", []string{"Auto", "NVIDIA NVENC", "AMD AMF", "Intel QSV", "Software"}, &app_s.enc_idx, &app_s.open_select_key) {
-						switch app_s.enc_idx {
-						case 0: app_s.cfg.stream.encoder = .Auto
-						case 1: app_s.cfg.stream.encoder = .Nvenc
-						case 2: app_s.cfg.stream.encoder = .Amf
-						case 3: app_s.cfg.stream.encoder = .Qsv
-						case 4: app_s.cfg.stream.encoder = .Software
-						}
-						apply_live_stream_settings(app_s)
-					}
-
-					ui.section_label(ctx, config.tr(lang, .Playback_Buffer_Upper))
-					if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
-						if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
-							if ui.slider(ctx, "##sh_buf", "", &app_s.buffer_ms_f, 0, 1000, " ms") {
-								app_s.cfg.playback.buffer_ms = u32(app_s.buffer_ms_f)
-								net.session_set_playback_delay_ms(&app_s.session, app_s.cfg.playback.buffer_ms)
-								mixer_buf := app_s.cfg.playback.buffer_ms > 0 ? u32(10) : max(app_s.cfg.audio.playback_buffer_ms, u32(30))
-								app.audio_runtime_set_buffer_ms(&app_s.audio_rt, mixer_buf)
+					switch app_s.share_right_tab {
+					case 0:
+						// Tab 0: Quality (Presets, 3x2 Resolution Grid, FPS Segmented, Bitrate Mbps, Options)
+						ui.section_label(ctx, config.tr(lang, .Presets_Upper))
+						matched_preset := -1
+						for sp, pi in app_s.cfg.stream_presets {
+							if config.stream_preset_matches(sp, app_s.cfg.stream) {
+								matched_preset = pi
+								break
 							}
 						}
-						if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_buf_rst", config.tr(lang, .Reset)), .Secondary)) {
-							app_s.buffer_ms_f = 0
-							app_s.cfg.playback.buffer_ms = 0
-							net.session_set_playback_delay_ms(&app_s.session, 0)
-							app.audio_runtime_set_buffer_ms(&app_s.audio_rt, max(app_s.cfg.audio.playback_buffer_ms, u32(30)))
+						preset_opts := make([dynamic]string, context.temp_allocator)
+						for sp in app_s.cfg.stream_presets {
+							append(&preset_opts, sp.name)
 						}
-					}
-					clay.TextDynamic(config.tr(lang, .Playback_Buffer_Hint), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+						custom_idx := len(preset_opts)
+						if matched_preset < 0 {
+							append(&preset_opts, config.tr(lang, .Preset_Custom))
+						}
+						sel_preset := matched_preset >= 0 ? matched_preset : custom_idx
 
-					if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_aud", config.tr(lang, .Share_Audio_Label)), &app_s.cfg.audio.enabled).flags {
-						apply_live_stream_settings(app_s)
-					}
-					if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_cur", config.tr(lang, .Show_Cursor_Label)), &app_s.cfg.stream.show_cursor).flags {
-						apply_live_stream_settings(app_s)
-					}
-					if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_excl", config.tr(lang, .Exclude_App_Audio_Label)), &app_s.cfg.audio_exclusions.enabled).flags {
-						apply_live_stream_settings(app_s)
+						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+							if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
+								if ui.select(ctx, "##sh_preset", preset_opts[:], &sel_preset, &app_s.open_select_key, full_width = true) {
+									if sel_preset >= 0 && sel_preset < len(app_s.cfg.stream_presets) {
+										config.apply_stream_preset(&app_s.cfg.stream, app_s.cfg.stream_presets[sel_preset])
+										sync_ui_from_config(app_s)
+										apply_live_stream_settings(app_s)
+										persist_config_now(app_s)
+									}
+								}
+							}
+							add_psig := ui.icon_button(ctx, "##sh_preset_add", ui.ICON_PLUS, app_s.preset_creating ? .Primary : .Secondary, m.control_h)
+							if ui.hovering(add_psig) { ui.tooltip(ctx, add_psig.key, config.tr(lang, .Preset_New_Tip)) }
+							if ui.clicked(add_psig) {
+								app_s.preset_creating = !app_s.preset_creating
+								if app_s.preset_creating {
+									ui.line_edit_set(&app_s.preset_name_input, "")
+								}
+							}
+							if matched_preset >= 0 && len(app_s.cfg.stream_presets) > 1 {
+								del_psig := ui.icon_button(ctx, "##sh_preset_del", ui.ICON_TRASH_2, .Ghost, m.control_h)
+								if ui.hovering(del_psig) { ui.tooltip(ctx, del_psig.key, config.tr(lang, .Preset_Delete_Tip)) }
+								if ui.clicked(del_psig) {
+									config.destroy_stream_preset(&app_s.cfg.stream_presets[matched_preset])
+									ordered_remove(&app_s.cfg.stream_presets, matched_preset)
+									persist_config_now(app_s)
+								}
+							}
+						}
+
+						if app_s.preset_creating {
+							if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+								p_sig: ui.Signal
+								if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
+									p_sig = ui.line_edit(ctx, "##sh_preset_name", &app_s.preset_name_input, config.tr(lang, .Preset_Name_Placeholder))
+								}
+								save_p := (.Commit in p_sig.flags) || ui.clicked(ui.icon_button(ctx, "##sh_preset_ok", ui.ICON_CHECK, .Primary, m.control_h))
+								if save_p {
+									pname := strings.trim_space(ui.line_edit_str(&app_s.preset_name_input))
+									if len(pname) > 0 {
+										updated_existing := false
+										for &sp in app_s.cfg.stream_presets {
+											if strings.equal_fold(sp.name, pname) {
+												old_name := sp.name
+												sp = config.capture_stream_preset(old_name, app_s.cfg.stream)
+												delete(old_name)
+												updated_existing = true
+												break
+											}
+										}
+										if !updated_existing {
+											append(&app_s.cfg.stream_presets, config.capture_stream_preset(pname, app_s.cfg.stream))
+										}
+										persist_config_now(app_s)
+										app_s.preset_creating = false
+										ui.line_edit_set(&app_s.preset_name_input, "")
+									}
+								}
+								if ui.clicked(ui.icon_button(ctx, "##sh_preset_cancel", ui.ICON_X, .Ghost, m.control_h)) {
+									app_s.preset_creating = false
+									ui.line_edit_set(&app_s.preset_name_input, "")
+								}
+							}
+						}
+
+						ui.section_label(ctx, config.tr(lang, .Resolution_Upper))
+						res_items := [6]ui.Choice_Card_Item{
+							{label = config.tr(lang, .Res_Native)},
+							{label = "480p"},
+							{label = "720p"},
+							{label = "1080p"},
+							{label = "1440p"},
+							{label = "2160p"},
+						}
+						res_dims := [6][2]u32{{0, 0}, {854, 480}, {1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}}
+						if ui.choice_cards(ctx, "##sh_res_cards", res_items[:], &app_s.res_idx, columns = 3, compact = true) {
+							ri := clamp(app_s.res_idx, 0, len(res_dims) - 1)
+							app_s.cfg.stream.width = res_dims[ri][0]
+							app_s.cfg.stream.height = res_dims[ri][1]
+							apply_live_stream_settings(app_s)
+						}
+
+						ui.section_label(ctx, config.tr(lang, .Fps_Upper))
+						if ui.segmented_control(ctx, "##sh_fps", []string{"24", "30", "60", "90", "120"}, &app_s.fps_idx, full_width = true) {
+							fps_vals := [5]u32{24, 30, 60, 90, 120}
+							app_s.cfg.stream.fps = fps_vals[app_s.fps_idx]
+							apply_live_stream_settings(app_s)
+						}
+
+						ui.section_label(ctx, config.tr(lang, .Bitrate_Upper))
+						if ui.slider(ctx, "##sh_btr", "", &app_s.bitrate_f, 1, 50, " Mbps", 0) {
+							mbps := clamp(int(math.round(f64(app_s.bitrate_f))), 1, 50)
+							app_s.bitrate_f = f32(mbps)
+							app_s.cfg.stream.bitrate_kbps = u32(mbps) * 1000
+							app_s.stream_bitrate_dirty = true
+							app_s.stream_bitrate_change_ms = sdl3.GetTicks()
+						}
+
+						ui.hairline(ctx, 0)
+						if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_aud", config.tr(lang, .Share_Audio_Label)), &app_s.cfg.audio.enabled).flags {
+							apply_live_stream_settings(app_s)
+						}
+						if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_cur", config.tr(lang, .Show_Cursor_Label)), &app_s.cfg.stream.show_cursor).flags {
+							apply_live_stream_settings(app_s)
+						}
+						if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_excl", config.tr(lang, .Exclude_App_Audio_Label)), &app_s.cfg.audio_exclusions.enabled).flags {
+							apply_live_stream_settings(app_s)
+						}
+
+					case 1:
+						// Tab 1: Encoder (Codec, Backend, Per-Encoder Advanced Card + Reset Defaults)
+						ui.section_label(ctx, config.tr(lang, .Codec_Upper))
+						codec_opts := [3]string{config.tr(lang, .Codec_Avc_Compat), config.tr(lang, .Codec_Hevc_Eff), config.tr(lang, .Codec_Auto_Hevc)}
+						if ui.select(ctx, "##sh_codec", codec_opts[:], &app_s.codec_idx, &app_s.open_select_key, full_width = true) {
+							switch app_s.codec_idx {
+							case 0: app_s.cfg.stream.codec = .Avc
+							case 1: app_s.cfg.stream.codec = .Hevc
+							case 2: app_s.cfg.stream.codec = .Auto
+							}
+							apply_live_stream_settings(app_s)
+						}
+
+						ui.section_label(ctx, config.tr(lang, .Encoder_Upper))
+						if ui.select(ctx, "##sh_enc", []string{"Auto", "NVIDIA NVENC", "AMD AMF", "Intel QSV", "Software"}, &app_s.enc_idx, &app_s.open_select_key, full_width = true) {
+							switch app_s.enc_idx {
+							case 0: app_s.cfg.stream.encoder = .Auto
+							case 1: app_s.cfg.stream.encoder = .Nvenc
+							case 2: app_s.cfg.stream.encoder = .Amf
+							case 3: app_s.cfg.stream.encoder = .Qsv
+							case 4: app_s.cfg.stream.encoder = .Software
+							}
+							apply_live_stream_settings(app_s)
+						}
+
+						if ui.card(ctx) {
+							if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+								ui.section_label(ctx, config.tr(lang, .Encoder_Advanced_Upper))
+								if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+								if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_enc_rst", config.tr(lang, .Encoder_Reset_Defaults)), .Ghost, ui.ICON_REFRESH_CW)) {
+									config.reset_encoder_defaults(&app_s.cfg.stream, app_s.cfg.stream.encoder)
+									apply_live_stream_settings(app_s)
+								}
+							}
+							ui.hairline(ctx, 0)
+
+							switch app_s.cfg.stream.encoder {
+							case .Auto:
+								clay.TextDynamic(config.tr(lang, .Encoder_Auto_Hint), clay.TextElementConfig{
+									textColor = p.text_secondary,
+									fontSize  = m.font_size_xs,
+								})
+							case .Nvenc:
+								clay.TextDynamic(config.tr(lang, .Encoder_Preset_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+								nv_presets := [5]string{"P1 (Fastest)", "P2", "P3", "P4 (Balanced)", "P5 (Quality)"}
+								if ui.select(ctx, "##sh_nv_pre", nv_presets[:], &app_s.cfg.stream.nvenc_preset, &app_s.open_select_key, full_width = true) {
+									apply_live_stream_settings(app_s)
+								}
+								clay.TextDynamic(config.tr(lang, .Encoder_Rc_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+								if ui.segmented_control(ctx, "##sh_nv_rc", []string{"CBR", "VBR"}, &app_s.cfg.stream.nvenc_rc, full_width = true) {
+									apply_live_stream_settings(app_s)
+								}
+								if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_nv_aq", config.tr(lang, .Encoder_Spatial_Aq)), &app_s.cfg.stream.nvenc_aq).flags {
+									apply_live_stream_settings(app_s)
+								}
+							case .Amf:
+								clay.TextDynamic(config.tr(lang, .Encoder_Quality_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+								amf_quals := [3]string{config.tr(lang, .Amf_Speed), config.tr(lang, .Amf_Balanced), config.tr(lang, .Amf_Quality)}
+								if ui.segmented_control(ctx, "##sh_amf_q", amf_quals[:], &app_s.cfg.stream.amf_quality, full_width = true) {
+									apply_live_stream_settings(app_s)
+								}
+								clay.TextDynamic(config.tr(lang, .Encoder_Rc_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+								if ui.select(ctx, "##sh_amf_rc", []string{"CBR", "VBR Latency", "VBR Peak"}, &app_s.cfg.stream.amf_rc, &app_s.open_select_key, full_width = true) {
+									apply_live_stream_settings(app_s)
+								}
+								if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_amf_pa", config.tr(lang, .Encoder_Preanalysis)), &app_s.cfg.stream.amf_preanalysis).flags {
+									apply_live_stream_settings(app_s)
+								}
+							case .Qsv:
+								clay.TextDynamic(config.tr(lang, .Encoder_Preset_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+								if ui.select(ctx, "##sh_qsv_pre", []string{"Veryfast", "Faster", "Fast", "Medium"}, &app_s.cfg.stream.qsv_preset, &app_s.open_select_key, full_width = true) {
+									apply_live_stream_settings(app_s)
+								}
+								if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_qsv_la", config.tr(lang, .Encoder_Lookahead)), &app_s.cfg.stream.qsv_lookahead).flags {
+									apply_live_stream_settings(app_s)
+								}
+							case .Software:
+								clay.TextDynamic(config.tr(lang, .Encoder_Preset_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+								if ui.select(ctx, "##sh_sw_pre", []string{"Ultrafast", "Superfast", "Veryfast", "Faster", "Fast"}, &app_s.cfg.stream.sw_preset, &app_s.open_select_key, full_width = true) {
+									apply_live_stream_settings(app_s)
+								}
+								clay.TextDynamic(config.tr(lang, .Encoder_Threads_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+								thr_vals := [7]int{0, 1, 2, 3, 4, 6, 8}
+								thr_idx := 0
+								for tv, ti in thr_vals {
+									if tv == app_s.cfg.stream.software_encode_threads { thr_idx = ti; break }
+								}
+								if ui.select(ctx, "##sh_sw_thr", []string{"Auto", "1", "2", "3", "4", "6", "8"}, &thr_idx, &app_s.open_select_key, full_width = true) {
+									app_s.cfg.stream.software_encode_threads = thr_vals[thr_idx]
+									apply_live_stream_settings(app_s)
+								}
+							}
+						}
+
+					case 2:
+						// Tab 2: Playback (Buffer in 100 ms steps + Reset, no predefined quick buttons)
+						ui.section_label(ctx, config.tr(lang, .Playback_Buffer_Upper))
+						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+							if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
+								if ui.slider(ctx, "##sh_buf", "", &app_s.buffer_ms_f, 0, 1000, " ms", 0) {
+									snapped := clamp(int(math.round(f64(app_s.buffer_ms_f) / 100.0)) * 100, 0, 1000)
+									app_s.buffer_ms_f = f32(snapped)
+									app_s.cfg.playback.buffer_ms = u32(snapped)
+									net.session_set_playback_delay_ms(&app_s.session, app_s.cfg.playback.buffer_ms)
+									mixer_buf := app_s.cfg.playback.buffer_ms > 0 ? u32(10) : max(app_s.cfg.audio.playback_buffer_ms, u32(30))
+									app.audio_runtime_set_buffer_ms(&app_s.audio_rt, mixer_buf)
+								}
+							}
+							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_buf_rst", config.tr(lang, .Reset)), .Secondary)) {
+								app_s.buffer_ms_f = 0
+								app_s.cfg.playback.buffer_ms = 0
+								net.session_set_playback_delay_ms(&app_s.session, 0)
+								app.audio_runtime_set_buffer_ms(&app_s.audio_rt, max(app_s.cfg.audio.playback_buffer_ms, u32(30)))
+							}
+						}
+						clay.TextDynamic(config.tr(lang, .Playback_Buffer_Hint), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
 					}
 				}
 			}
@@ -3422,7 +3625,30 @@ render_update_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	if ui.modal_dialog(ctx, "##update_modal", config.tr(lang, .Updates), &open, 440) {
 		up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
 		clay.TextDynamic(fmt.tprintf(config.tr(lang, .Current_Version_Fmt), ops.APP_VERSION), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_sm})
-		clay.TextDynamic(config.tr_updater_status(lang, up.status_text), clay.TextElementConfig{textColor = p.text_primary, fontSize = m.font_size_md})
+		if up.phase == .Downloading {
+			frac: f32 = up.download_total > 0 ? clamp(f32(f64(up.download_received) / f64(up.download_total)), 0.0, 1.0) : 0.0
+			dl_lbl := config.tr_updater_status(lang, up.status_text)
+			if up.download_total > 0 {
+				recv_mb := f64(up.download_received) / (1024.0 * 1024.0)
+				tot_mb := f64(up.download_total) / (1024.0 * 1024.0)
+				dl_lbl = ui.frame_fmt(ctx, "%s  ·  %.1f / %.1f MB", dl_lbl, recv_mb, tot_mb)
+			}
+			ui.progress_bar(ctx, dl_lbl, frac)
+		} else if up.phase == .Checking {
+			if clay.UI()({
+				layout = {
+					sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+					childGap        = 8,
+					childAlignment  = {y = .Center},
+					layoutDirection = .LeftToRight,
+				},
+			}) {
+				ui.spinner(ctx, 16)
+				clay.TextDynamic(config.tr_updater_status(lang, up.status_text), clay.TextElementConfig{textColor = p.text_primary, fontSize = m.font_size_md})
+			}
+		} else {
+			clay.TextDynamic(config.tr_updater_status(lang, up.status_text), clay.TextElementConfig{textColor = p.text_primary, fontSize = m.font_size_md})
+		}
 
 		ui.hairline(ctx, 0)
 		if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, layoutDirection = .LeftToRight}}) {

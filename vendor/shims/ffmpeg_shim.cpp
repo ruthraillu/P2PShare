@@ -263,8 +263,27 @@ static int nvidia_gpu_ordinal(int adapter) {
 }
 extern "C" ID3D11Device *ps_ff_device(int index);
 extern "C" long long ps_ff_device_luid(ID3D11Device *device);
-extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps, int bitrate, int threads,
-                                  ID3D11Device *device, int adapter, char *error, int cap) {
+struct FFEncoderOpts {
+    int nvenc_preset;     // 0=p1, 1=p2, 2=p3, 3=p4, 4=p5
+    int nvenc_rc;         // 0=cbr, 1=vbr
+    int nvenc_aq;         // 0/1 spatial-aq
+    int amf_quality;      // 0=speed, 1=balanced, 2=quality
+    int amf_rc;           // 0=cbr, 1=vbr_latency, 2=vbr_peak
+    int amf_preanalysis;  // 0/1
+    int qsv_preset;       // 0=veryfast, 1=faster, 2=fast, 3=medium
+    int qsv_lookahead;    // 0/1
+    int sw_preset;        // 0=ultrafast, 1=superfast, 2=veryfast, 3=faster, 4=fast
+};
+extern "C" Codec *ps_ff_encoder_ex(const char *name, int width, int height, int fps, int bitrate, int threads,
+                                     const FFEncoderOpts *opts_in, ID3D11Device *device, int adapter, char *error, int cap) {
+    FFEncoderOpts opts{};
+    opts.sw_preset = 2; // veryfast
+    if (opts_in) opts = *opts_in;
+    static const char *NVENC_PRESETS[] = {"p1", "p2", "p3", "p4", "p5"};
+    static const char *AMF_QUALS[] = {"speed", "balanced", "quality"};
+    static const char *AMF_RCS[] = {"cbr", "vbr_latency", "vbr_peak"};
+    static const char *QSV_PRESETS[] = {"veryfast", "faster", "fast", "medium"};
+    static const char *SW_PRESETS[] = {"ultrafast", "superfast", "veryfast", "faster", "fast"};
     last_diagnostic[0] = 0;
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec) { snprintf(error, cap, "Encoder not bundled: %s", name); return NULL; }
@@ -274,9 +293,13 @@ extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps
     AVCodecContext *c = s->ctx;
     c->width = width; c->height = height; c->time_base = AVRational{1, 1000000}; c->framerate = AVRational{fps, 1};
     c->bit_rate = bitrate; c->rc_max_rate = bitrate;
-    int64_t vbv_time = (int64_t)bitrate / 4;
+    // 500ms VBV gives initial IDRs and sudden text/UI page switches enough headroom
+    // to stay sharp without adding frame delay (max_b_frames=0, lookahead=0, async_depth=1).
+    int64_t vbv_time = (int64_t)bitrate / 2;
     int64_t vbv_frames = fps > 0 ? ((int64_t)bitrate / fps) * 4 : vbv_time;
     c->rc_buffer_size = (int)(vbv_time > vbv_frames ? vbv_time : vbv_frames);
+    c->qmin = 16;
+    c->qmax = 36;
     // Preserve existing low-latency levels through 1080p. Larger presets need
     // the encoder to choose a level matching both dimensions and frame rate.
     if (codec->id == AV_CODEC_ID_H264 && (int64_t)width * height <= 1920LL * 1080)
@@ -318,11 +341,14 @@ extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps
         c->hw_frames_ctx = av_buffer_ref(s->frames); c->pix_fmt = AV_PIX_FMT_D3D11; s->gpu_input = 1;
     }
     if (strstr(name, "nvenc")) {
-        av_opt_set(c->priv_data, "preset", "p1", 0); av_opt_set(c->priv_data, "tune", "ull", 0);
-        av_opt_set(c->priv_data, "rc", "cbr", 0); av_opt_set_int(c->priv_data, "rc-lookahead", 0, 0);
+        int np = opts.nvenc_preset >= 0 && opts.nvenc_preset < 5 ? opts.nvenc_preset : 0;
+        const char *nrc = opts.nvenc_rc == 1 ? "vbr" : "cbr";
+        av_opt_set(c->priv_data, "preset", NVENC_PRESETS[np], 0); av_opt_set(c->priv_data, "tune", "ull", 0);
+        av_opt_set(c->priv_data, "rc", nrc, 0); av_opt_set_int(c->priv_data, "rc-lookahead", 0, 0);
         av_opt_set_int(c->priv_data, "zerolatency", 1, 0); av_opt_set_int(c->priv_data, "delay", 0, 0);
         av_opt_set_int(c->priv_data, "forced-idr", 1, 0);
         av_opt_set_int(c->priv_data, "no-scenecut", 1, 0);
+        if (opts.nvenc_aq) av_opt_set_int(c->priv_data, "spatial-aq", 1, 0);
         if (!device) {
             int cuda_gpu = nvidia_gpu_ordinal(adapter);
             if (cuda_gpu < 0) { result = AVERROR(ENODEV); goto fail; }
@@ -330,23 +356,34 @@ extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps
         }
         if (codec->id == AV_CODEC_ID_H264) av_opt_set(c->priv_data, "profile", "baseline", 0);
     } else if (strstr(name, "amf")) {
-        av_opt_set(c->priv_data, "usage", "ultralowlatency", 0); av_opt_set(c->priv_data, "quality", "speed", 0);
-        av_opt_set(c->priv_data, "rc", "cbr", 0); av_opt_set_int(c->priv_data, "preanalysis", 0, 0);
+        int aq = opts.amf_quality >= 0 && opts.amf_quality < 3 ? opts.amf_quality : 0;
+        int arc = opts.amf_rc >= 0 && opts.amf_rc < 3 ? opts.amf_rc : 0;
+        av_opt_set(c->priv_data, "usage", "ultralowlatency", 0); av_opt_set(c->priv_data, "quality", AMF_QUALS[aq], 0);
+        av_opt_set(c->priv_data, "rc", AMF_RCS[arc], 0);
+        av_opt_set_int(c->priv_data, "preanalysis", opts.amf_preanalysis ? 1 : 0, 0);
         av_opt_set_int(c->priv_data, "async_depth", 1, 0); av_opt_set_int(c->priv_data, "header_insertion_mode", 2, 0);
+        av_opt_set_int(c->priv_data, "skip_frame", 0, 0);
+        av_opt_set_int(c->priv_data, "filler_data", 0, 0);
+        av_opt_set_int(c->priv_data, "min_qp_i", 18, 0);
+        av_opt_set_int(c->priv_data, "min_qp_p", 18, 0);
+        av_opt_set_int(c->priv_data, "max_qp_i", 34, 0);
+        av_opt_set_int(c->priv_data, "max_qp_p", 36, 0);
+        av_opt_set_int(c->priv_data, "vbaq", 1, 0);
         // AMF defaults requested I frames to non-IDR frames. New/recovering
         // viewers need a true IDR plus SPS/PPS (VPS/SPS/PPS for HEVC).
         // FFmpeg inserts those headers when forced_idr is enabled.
         result = av_opt_set_int(c->priv_data, "forced_idr", 1, 0);
         if (result < 0) goto fail;
         if (codec->id == AV_CODEC_ID_H264) {
-            result = av_opt_set(c->priv_data, "profile", "constrained_baseline", 0);
-            if (result < 0) goto fail;
+            av_opt_set(c->priv_data, "profile", "constrained_baseline", 0);
         }
     } else if (strstr(name, "qsv")) {
-        av_opt_set(c->priv_data, "preset", "veryfast", 0); av_opt_set_int(c->priv_data, "async_depth", 1, 0);
-        av_opt_set_int(c->priv_data, "look_ahead", 0, 0); av_opt_set_int(c->priv_data, "forced_idr", 1, 0);
+        int qp = opts.qsv_preset >= 0 && opts.qsv_preset < 4 ? opts.qsv_preset : 0;
+        av_opt_set(c->priv_data, "preset", QSV_PRESETS[qp], 0); av_opt_set_int(c->priv_data, "async_depth", 1, 0);
+        av_opt_set_int(c->priv_data, "look_ahead", opts.qsv_lookahead ? 1 : 0, 0); av_opt_set_int(c->priv_data, "forced_idr", 1, 0);
     } else {
-        av_opt_set(c->priv_data, "preset", "veryfast", 0); av_opt_set(c->priv_data, "tune", "zerolatency", 0);
+        int sp = opts.sw_preset >= 0 && opts.sw_preset < 5 ? opts.sw_preset : 2;
+        av_opt_set(c->priv_data, "preset", SW_PRESETS[sp], 0); av_opt_set(c->priv_data, "tune", "zerolatency", 0);
         // A recovery/join frame must be independently decodable, not merely I-coded.
         av_opt_set_int(c->priv_data, "forced-idr", 1, 0);
         if (codec->id == AV_CODEC_ID_H264) {
@@ -366,6 +403,10 @@ extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps
     return s;
 fail:
     message(error, cap, name, result); ps_ff_close(s); return NULL;
+}
+extern "C" Codec *ps_ff_encoder(const char *name, int width, int height, int fps, int bitrate, int threads,
+                                  ID3D11Device *device, int adapter, char *error, int cap) {
+    return ps_ff_encoder_ex(name, width, height, fps, bitrate, threads, NULL, device, adapter, error, cap);
 }
 extern "C" int ps_ff_encode(Codec *s, const unsigned char *bgra, int stride, ID3D11Texture2D *texture,
                               int64_t micros, int keyframe, char *error, int cap) {

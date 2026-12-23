@@ -46,6 +46,35 @@ Stream_Config :: struct {
 	show_cursor:             bool,
 	log_per_frame:           bool,
 	preview_interval_secs:   u32,
+	nvenc_preset:            int,  // 0=p1 .. 4=p5
+	nvenc_rc:                int,  // 0=cbr, 1=vbr
+	nvenc_aq:                bool, // spatial-aq
+	amf_quality:             int,  // 0=speed, 1=balanced, 2=quality
+	amf_rc:                  int,  // 0=cbr, 1=vbr_latency, 2=vbr_peak
+	amf_preanalysis:         bool,
+	qsv_preset:              int,  // 0=veryfast, 1=faster, 2=fast, 3=medium
+	qsv_lookahead:           bool,
+	sw_preset:               int,  // 0=ultrafast, 1=superfast, 2=veryfast, 3=faster, 4=fast
+}
+
+Stream_Preset :: struct {
+	name:                    string,
+	width:                   u32,
+	height:                  u32,
+	fps:                     u32,
+	bitrate_kbps:            u32,
+	codec:                   Codec,
+	encoder:                 Encoder_Backend,
+	nvenc_preset:            int,
+	nvenc_rc:                int,
+	nvenc_aq:                bool,
+	amf_quality:             int,
+	amf_rc:                  int,
+	amf_preanalysis:         bool,
+	qsv_preset:              int,
+	qsv_lookahead:           bool,
+	sw_preset:               int,
+	software_encode_threads: int,
 }
 
 Audio_Config :: struct {
@@ -145,6 +174,7 @@ App_Config :: struct {
 	playback:                 Playback_Config,
 	audio_exclusions:         Audio_Exclusions,
 	share_groups:             [dynamic]Share_Group,
+	stream_presets:           [dynamic]Stream_Preset,
 	window:                   Window_Config,
 }
 
@@ -192,6 +222,141 @@ default_share_groups :: proc(allocator := context.allocator) -> [dynamic]Share_G
 	return groups
 }
 
+default_stream_presets :: proc(allocator := context.allocator) -> [dynamic]Stream_Preset {
+	presets := make([dynamic]Stream_Preset, allocator)
+	append(&presets, Stream_Preset{
+		name                    = strings.clone("Balanced", allocator),
+		width                   = 1920,
+		height                  = 1080,
+		fps                     = 60,
+		bitrate_kbps            = 8000,
+		codec                   = .Avc,
+		encoder                 = .Auto,
+		sw_preset               = 2,
+		software_encode_threads = 2,
+	})
+	append(&presets, Stream_Preset{
+		name                    = strings.clone("Performance", allocator),
+		width                   = 1280,
+		height                  = 720,
+		fps                     = 60,
+		bitrate_kbps            = 4000,
+		codec                   = .Avc,
+		encoder                 = .Auto,
+		sw_preset               = 1,
+		software_encode_threads = 2,
+	})
+	append(&presets, Stream_Preset{
+		name                    = strings.clone("Quality", allocator),
+		width                   = 2560,
+		height                  = 1440,
+		fps                     = 60,
+		bitrate_kbps            = 16000,
+		codec                   = .Hevc,
+		encoder                 = .Auto,
+		sw_preset               = 2,
+		software_encode_threads = 2,
+	})
+	return presets
+}
+
+destroy_stream_preset :: proc(p: ^Stream_Preset, allocator := context.allocator) {
+	delete(p.name, allocator)
+	p.name = ""
+}
+
+reset_encoder_defaults :: proc(s: ^Stream_Config, enc: Encoder_Backend) {
+	if s == nil { return }
+	switch enc {
+	case .Nvenc:
+		s.nvenc_preset = 0
+		s.nvenc_rc = 0
+		s.nvenc_aq = false
+	case .Amf:
+		s.amf_quality = 0
+		s.amf_rc = 0
+		s.amf_preanalysis = false
+	case .Qsv:
+		s.qsv_preset = 0
+		s.qsv_lookahead = false
+	case .Software:
+		s.sw_preset = 2
+		s.software_encode_threads = 2
+	case .Auto:
+		s.nvenc_preset = 0
+		s.nvenc_rc = 0
+		s.nvenc_aq = false
+		s.amf_quality = 0
+		s.amf_rc = 0
+		s.amf_preanalysis = false
+		s.qsv_preset = 0
+		s.qsv_lookahead = false
+		s.sw_preset = 2
+		s.software_encode_threads = 2
+	}
+}
+
+apply_stream_preset :: proc(s: ^Stream_Config, p: Stream_Preset) {
+	if s == nil { return }
+	s.width = p.width
+	s.height = p.height
+	s.fps = p.fps
+	s.bitrate_kbps = p.bitrate_kbps
+	s.codec = p.codec
+	s.encoder = p.encoder
+	s.nvenc_preset = clamp(p.nvenc_preset, 0, 4)
+	s.nvenc_rc = clamp(p.nvenc_rc, 0, 1)
+	s.nvenc_aq = p.nvenc_aq
+	s.amf_quality = clamp(p.amf_quality, 0, 2)
+	s.amf_rc = clamp(p.amf_rc, 0, 2)
+	s.amf_preanalysis = p.amf_preanalysis
+	s.qsv_preset = clamp(p.qsv_preset, 0, 3)
+	s.qsv_lookahead = p.qsv_lookahead
+	s.sw_preset = clamp(p.sw_preset, 0, 4)
+	s.software_encode_threads = clamp(p.software_encode_threads, 0, 8)
+}
+
+capture_stream_preset :: proc(name: string, s: Stream_Config, allocator := context.allocator) -> Stream_Preset {
+	return Stream_Preset{
+		name                    = strings.clone(name, allocator),
+		width                   = s.width,
+		height                  = s.height,
+		fps                     = s.fps,
+		bitrate_kbps            = s.bitrate_kbps,
+		codec                   = s.codec,
+		encoder                 = s.encoder,
+		nvenc_preset            = s.nvenc_preset,
+		nvenc_rc                = s.nvenc_rc,
+		nvenc_aq                = s.nvenc_aq,
+		amf_quality             = s.amf_quality,
+		amf_rc                  = s.amf_rc,
+		amf_preanalysis         = s.amf_preanalysis,
+		qsv_preset              = s.qsv_preset,
+		qsv_lookahead           = s.qsv_lookahead,
+		sw_preset               = s.sw_preset,
+		software_encode_threads = s.software_encode_threads,
+	}
+}
+
+stream_preset_matches :: proc(p: Stream_Preset, s: Stream_Config) -> bool {
+	return p.width == s.width &&
+		p.height == s.height &&
+		p.fps == s.fps &&
+		p.bitrate_kbps == s.bitrate_kbps &&
+		p.codec == s.codec &&
+		p.encoder == s.encoder &&
+		p.nvenc_preset == s.nvenc_preset &&
+		p.nvenc_rc == s.nvenc_rc &&
+		p.nvenc_aq == s.nvenc_aq &&
+		p.amf_quality == s.amf_quality &&
+		p.amf_rc == s.amf_rc &&
+		p.amf_preanalysis == s.amf_preanalysis &&
+		p.qsv_preset == s.qsv_preset &&
+		p.qsv_lookahead == s.qsv_lookahead &&
+		p.sw_preset == s.sw_preset &&
+		p.software_encode_threads == s.software_encode_threads
+}
+
 default_config :: proc(allocator := context.allocator) -> App_Config {
 	ex := Audio_Exclusions{
 		enabled   = true,
@@ -226,6 +391,7 @@ default_config :: proc(allocator := context.allocator) -> App_Config {
 			show_cursor             = true,
 			log_per_frame           = false,
 			preview_interval_secs   = 10,
+			sw_preset               = 2,
 		},
 		audio = {
 			enabled            = true,
@@ -237,6 +403,7 @@ default_config :: proc(allocator := context.allocator) -> App_Config {
 		},
 		audio_exclusions = ex,
 		share_groups     = default_share_groups(allocator),
+		stream_presets   = default_stream_presets(allocator),
 		window = {
 			width        = 1200,
 			height       = 760,
@@ -286,6 +453,8 @@ destroy_config :: proc(c: ^App_Config, allocator := context.allocator) {
 	delete(c.audio_exclusions.processes)
 	for &g in c.share_groups { destroy_share_group(&g, allocator) }
 	delete(c.share_groups)
+	for &sp in c.stream_presets { destroy_stream_preset(&sp, allocator) }
+	delete(c.stream_presets)
 	c^ = {}
 }
 
@@ -536,11 +705,13 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 		Theme,
 		Window,
 		Share_Group,
+		Stream_Preset_Sec,
 		Other,
 	}
 
 	section := Section.Root
 	saw_share_groups := false
+	saw_stream_presets := false
 	has_win_x := false
 	has_win_y := false
 	has_audio_procs := make([dynamic]bool, context.temp_allocator)
@@ -568,6 +739,24 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 				})
 				append(&has_audio_procs, false)
 				section = .Share_Group
+			} else if name == "stream_presets" {
+				if !saw_stream_presets {
+					for &sp in cfg.stream_presets { destroy_stream_preset(&sp, allocator) }
+					clear(&cfg.stream_presets)
+					saw_stream_presets = true
+				}
+				append(&cfg.stream_presets, Stream_Preset{
+					name                    = strings.clone("", allocator),
+					width                   = 1920,
+					height                  = 1080,
+					fps                     = 60,
+					bitrate_kbps            = 8000,
+					codec                   = .Avc,
+					encoder                 = .Auto,
+					sw_preset               = 2,
+					software_encode_threads = 2,
+				})
+				section = .Stream_Preset_Sec
 			} else {
 				section = .Other
 			}
@@ -667,15 +856,33 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 			case "fps":
 				if n, nok := strconv.parse_u64(val_str); nok && n >= 1 && n <= 120 { cfg.stream.fps = u32(n) }
 			case "width":
-				if n, nok := strconv.parse_u64(val_str); nok && n >= 64 && n <= 3840 { cfg.stream.width = u32(n) }
+				if n, nok := strconv.parse_u64(val_str); nok && (n == 0 || (n >= 64 && n <= 3840)) { cfg.stream.width = u32(n) }
 			case "height":
-				if n, nok := strconv.parse_u64(val_str); nok && n >= 64 && n <= 3840 { cfg.stream.height = u32(n) }
+				if n, nok := strconv.parse_u64(val_str); nok && (n == 0 || (n >= 64 && n <= 3840)) { cfg.stream.height = u32(n) }
 			case "show_cursor":
 				if b, bok := parse_bool(val_str); bok { cfg.stream.show_cursor = b }
 			case "log_per_frame":
 				if b, bok := parse_bool(val_str); bok { cfg.stream.log_per_frame = b }
 			case "preview_interval_secs":
 				if n, nok := strconv.parse_u64(val_str); nok && n >= 10 && n <= 60 { cfg.stream.preview_interval_secs = u32(n) }
+			case "nvenc_preset":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.nvenc_preset = clamp(int(n), 0, 4) }
+			case "nvenc_rc":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.nvenc_rc = clamp(int(n), 0, 1) }
+			case "nvenc_aq":
+				if b, bok := parse_bool(val_str); bok { cfg.stream.nvenc_aq = b }
+			case "amf_quality":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.amf_quality = clamp(int(n), 0, 2) }
+			case "amf_rc":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.amf_rc = clamp(int(n), 0, 2) }
+			case "amf_preanalysis":
+				if b, bok := parse_bool(val_str); bok { cfg.stream.amf_preanalysis = b }
+			case "qsv_preset":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.qsv_preset = clamp(int(n), 0, 3) }
+			case "qsv_lookahead":
+				if b, bok := parse_bool(val_str); bok { cfg.stream.qsv_lookahead = b }
+			case "sw_preset":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.sw_preset = clamp(int(n), 0, 4) }
 			}
 		case .Audio:
 			switch key {
@@ -765,6 +972,52 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 					if parse_toml_string_array(val_str, &g.audio_processes, allocator) {
 						has_audio_procs[gi] = true
 					}
+				}
+			}
+		case .Stream_Preset_Sec:
+			pi := len(cfg.stream_presets) - 1
+			if pi >= 0 {
+				sp := &cfg.stream_presets[pi]
+				switch key {
+				case "name":
+					_ = assign_string(&sp.name, val_str, allocator)
+				case "width":
+					if n, nok := strconv.parse_u64(val_str); nok && (n == 0 || (n >= 64 && n <= 3840)) { sp.width = u32(n) }
+				case "height":
+					if n, nok := strconv.parse_u64(val_str); nok && (n == 0 || (n >= 64 && n <= 3840)) { sp.height = u32(n) }
+				case "fps":
+					if n, nok := strconv.parse_u64(val_str); nok && n >= 1 && n <= 120 { sp.fps = u32(n) }
+				case "bitrate_kbps":
+					if n, nok := strconv.parse_u64(val_str); nok && n >= 100 && n <= 50000 { sp.bitrate_kbps = u32(n) }
+				case "codec":
+					if v, vok := parse_toml_string(val_str, context.temp_allocator); vok {
+						switch v {
+						case "hevc": sp.codec = .Hevc
+						case "auto": sp.codec = .Auto
+						case:        sp.codec = .Avc
+						}
+					}
+				case "encoder":
+					if v, vok := parse_toml_string(val_str, context.temp_allocator); vok {
+						switch v {
+						case "nvenc":    sp.encoder = .Nvenc
+						case "amf":      sp.encoder = .Amf
+						case "qsv":      sp.encoder = .Qsv
+						case "software": sp.encoder = .Software
+						case:            sp.encoder = .Auto
+						}
+					}
+				case "nvenc_preset":    if n, nok := strconv.parse_i64(val_str); nok { sp.nvenc_preset = clamp(int(n), 0, 4) }
+				case "nvenc_rc":        if n, nok := strconv.parse_i64(val_str); nok { sp.nvenc_rc = clamp(int(n), 0, 1) }
+				case "nvenc_aq":        if b, bok := parse_bool(val_str); bok { sp.nvenc_aq = b }
+				case "amf_quality":     if n, nok := strconv.parse_i64(val_str); nok { sp.amf_quality = clamp(int(n), 0, 2) }
+				case "amf_rc":          if n, nok := strconv.parse_i64(val_str); nok { sp.amf_rc = clamp(int(n), 0, 2) }
+				case "amf_preanalysis": if b, bok := parse_bool(val_str); bok { sp.amf_preanalysis = b }
+				case "qsv_preset":      if n, nok := strconv.parse_i64(val_str); nok { sp.qsv_preset = clamp(int(n), 0, 3) }
+				case "qsv_lookahead":   if b, bok := parse_bool(val_str); bok { sp.qsv_lookahead = b }
+				case "sw_preset":       if n, nok := strconv.parse_i64(val_str); nok { sp.sw_preset = clamp(int(n), 0, 4) }
+				case "software_encode_threads":
+					if t, tok := parse_thread_count(val_str); tok { sp.software_encode_threads = t }
 				}
 			}
 		case .Other:
@@ -883,9 +1136,13 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 	} else {
 		fmt.sbprintf(&b, "software_decode_threads = %d\n", c.stream.software_decode_threads)
 	}
-	fmt.sbprintf(&b, "bitrate_kbps = %d\nfps = %d\nwidth = %d\nheight = %d\nshow_cursor = %v\nlog_per_frame = %v\npreview_interval_secs = %d\n\n",
+	fmt.sbprintf(&b, "bitrate_kbps = %d\nfps = %d\nwidth = %d\nheight = %d\nshow_cursor = %v\nlog_per_frame = %v\npreview_interval_secs = %d\n",
 		c.stream.bitrate_kbps, c.stream.fps, c.stream.width, c.stream.height,
 		c.stream.show_cursor, c.stream.log_per_frame, c.stream.preview_interval_secs)
+	fmt.sbprintf(&b, "nvenc_preset = %d\nnvenc_rc = %d\nnvenc_aq = %v\namf_quality = %d\namf_rc = %d\namf_preanalysis = %v\nqsv_preset = %d\nqsv_lookahead = %v\nsw_preset = %d\n\n",
+		c.stream.nvenc_preset, c.stream.nvenc_rc, c.stream.nvenc_aq,
+		c.stream.amf_quality, c.stream.amf_rc, c.stream.amf_preanalysis,
+		c.stream.qsv_preset, c.stream.qsv_lookahead, c.stream.sw_preset)
 
 	strings.write_string(&b, "[audio]\n")
 	fmt.sbprintf(&b, "enabled = %v\nbitrate_kbps = %d\nplayback_buffer_ms = %d\n\n",
@@ -933,6 +1190,31 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 		strings.write_string(&b, "\naudio_processes = ")
 		write_toml_array(&b, g.audio_processes[:])
 		strings.write_byte(&b, '\n')
+	}
+
+	for &sp in c.stream_presets {
+		if len(strings.trim_space(sp.name)) == 0 { continue }
+		pc := "avc"
+		switch sp.codec {
+		case .Avc:  pc = "avc"
+		case .Hevc: pc = "hevc"
+		case .Auto: pc = "auto"
+		}
+		pe := "auto"
+		switch sp.encoder {
+		case .Auto:     pe = "auto"
+		case .Nvenc:    pe = "nvenc"
+		case .Amf:      pe = "amf"
+		case .Qsv:      pe = "qsv"
+		case .Software: pe = "software"
+		}
+		strings.write_string(&b, "\n[[stream_presets]]\nname = ")
+		write_toml_quoted(&b, sp.name)
+		fmt.sbprintf(&b, "\nwidth = %d\nheight = %d\nfps = %d\nbitrate_kbps = %d\ncodec = \"%s\"\nencoder = \"%s\"\nnvenc_preset = %d\nnvenc_rc = %d\nnvenc_aq = %v\namf_quality = %d\namf_rc = %d\namf_preanalysis = %v\nqsv_preset = %d\nqsv_lookahead = %v\nsw_preset = %d\nsoftware_encode_threads = %d\n",
+			sp.width, sp.height, sp.fps, sp.bitrate_kbps, pc, pe,
+			sp.nvenc_preset, sp.nvenc_rc, sp.nvenc_aq,
+			sp.amf_quality, sp.amf_rc, sp.amf_preanalysis,
+			sp.qsv_preset, sp.qsv_lookahead, sp.sw_preset, sp.software_encode_threads)
 	}
 
 	return strings.to_string(b)

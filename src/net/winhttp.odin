@@ -12,6 +12,7 @@ WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET      :: 114
 WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE       :: 116
 WINHTTP_DISABLE_REDIRECTS                 :: win.DWORD(0x00000002)
 WINHTTP_DISABLE_COOKIES                   :: win.DWORD(0x00000001)
+WINHTTP_QUERY_CONTENT_LENGTH              :: win.DWORD(5)
 
 WINHTTP_WEB_SOCKET_BUFFER_TYPE :: enum win.DWORD {
 	BINARY_MESSAGE  = 0,
@@ -155,6 +156,8 @@ Http_Header :: struct {
 	value: string,
 }
 
+Http_Progress_Proc :: #type proc(received: u64, total: u64, userdata: rawptr)
+
 Http_Response :: struct {
 	status_code: u32,
 	body:        []u8,
@@ -168,6 +171,8 @@ http_request :: proc(
 	timeout_ms: i32 = 30_000,
 	allow_redirects: bool = true,
 	allocator := context.allocator,
+	on_progress: Http_Progress_Proc = nil,
+	progress_userdata: rawptr = nil,
 ) -> (resp: Http_Response, ok: bool) {
 	u, uok := parse_url(raw_url, context.temp_allocator)
 	if !uok {
@@ -245,8 +250,25 @@ http_request :: proc(
 	}
 	resp.status_code = u32(status)
 
+	content_len: u64 = 0
+	cl_val: win.DWORD = 0
+	cl_size := win.DWORD(size_of(cl_val))
+	if win.WinHttpQueryHeaders(
+		req,
+		WINHTTP_QUERY_CONTENT_LENGTH | win.WINHTTP_QUERY_FLAG_NUMBER,
+		nil,
+		&cl_val,
+		&cl_size,
+		nil,
+	) {
+		content_len = u64(cl_val)
+	}
+
 	buf: [dynamic]u8
 	buf.allocator = allocator
+	if content_len > 0 && content_len <= 256 * 1024 * 1024 {
+		reserve(&buf, int(content_len))
+	}
 	chunk: [16384]u8
 	for {
 		read: win.DWORD
@@ -258,6 +280,9 @@ http_request :: proc(
 			break
 		}
 		append(&buf, ..chunk[:read])
+		if on_progress != nil {
+			on_progress(u64(len(buf)), content_len, progress_userdata)
+		}
 	}
 	resp.body = buf[:]
 	return resp, true

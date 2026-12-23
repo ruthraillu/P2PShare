@@ -136,6 +136,9 @@ App_State :: struct {
 	active_dialog:       Active_Dialog,
 	share_settings_only: bool,
 	picker_tab:          int,
+	share_right_tab:     int,
+	preset_creating:     bool,
+	preset_name_input:   ui.Line_Edit_State,
 	settings_tab:        int,
 	selected_source_idx: int,
 	picker_sources:      [dynamic]platform.Capture_Source,
@@ -1274,6 +1277,10 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 	mix_u64(&h, u64(app_s.active_dialog))
 	mix_u64(&h, u64(app_s.fw_modal_open ? 1 : 0))
 	mix_u64(&h, u64(app_s.toasts.count))
+	up := ops.updater_snapshot(&app_s.updater, context.temp_allocator)
+	mix_u64(&h, u64(up.phase))
+	mix_u64(&h, up.download_received)
+	mix_u64(&h, up.download_total)
 	return h
 }
 

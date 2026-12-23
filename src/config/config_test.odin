@@ -199,3 +199,40 @@ video = "#101117"
 	testing.expect_value(t, cfg.theme.semantic_outline, true)
 	testing.expect_value(t, cfg.theme.active_theme, "")
 }
+
+@(test)
+test_stream_presets_and_encoder_tuning_roundtrip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	cfg := default_config()
+	defer destroy_config(&cfg)
+
+	cfg.stream.width = 0
+	cfg.stream.height = 0
+	cfg.stream.bitrate_kbps = 12000
+	cfg.stream.nvenc_preset = 3
+	cfg.stream.nvenc_rc = 1
+	cfg.stream.nvenc_aq = true
+	cfg.stream.amf_quality = 2
+	cfg.stream.amf_rc = 1
+	cfg.stream.amf_preanalysis = true
+	cfg.stream.sw_preset = 0
+	append(&cfg.stream_presets, capture_stream_preset("4K Crisp", cfg.stream))
+	cfg.stream_presets[len(cfg.stream_presets) - 1].width = 3840
+	cfg.stream_presets[len(cfg.stream_presets) - 1].height = 2160
+
+	doc := serialize_toml(&cfg)
+	defer delete(doc)
+
+	parsed, _, ok := parse_toml(doc)
+	defer destroy_config(&parsed)
+	testing.expect(t, ok, "presets roundtrip parse should succeed")
+	testing.expect_value(t, parsed.stream.width, u32(0))
+	testing.expect_value(t, parsed.stream.height, u32(0))
+	testing.expect_value(t, parsed.stream.nvenc_preset, 3)
+	testing.expect_value(t, parsed.stream.nvenc_aq, true)
+	testing.expect_value(t, parsed.stream.amf_rc, 1)
+	testing.expect_value(t, len(parsed.stream_presets), 4)
+	testing.expect_value(t, parsed.stream_presets[3].name, "4K Crisp")
+	testing.expect_value(t, parsed.stream_presets[3].height, u32(2160))
+}

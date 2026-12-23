@@ -26,6 +26,18 @@ FF_Gpu_Info :: struct {
 	name:       [128]c.wchar_t,
 }
 
+FF_Encoder_Opts :: struct {
+	nvenc_preset:    c.int,
+	nvenc_rc:        c.int,
+	nvenc_aq:        c.int,
+	amf_quality:     c.int,
+	amf_rc:          c.int,
+	amf_preanalysis: c.int,
+	qsv_preset:      c.int,
+	qsv_lookahead:   c.int,
+	sw_preset:       c.int,
+}
+
 @(default_calling_convention = "c")
 foreign ffmpeg_shim {
 	ps_ff_init            :: proc(util: windows.LPCWSTR, codec: windows.LPCWSTR, scale: windows.LPCWSTR, err: [^]u8, cap: c.int) -> c.int ---
@@ -36,6 +48,7 @@ foreign ffmpeg_shim {
 	ps_ff_device_luid     :: proc(device: ^d3d11.IDevice) -> c.longlong ---
 	ps_ff_gpu             :: proc(index: c.int, info: ^FF_Gpu_Info) -> c.int ---
 	ps_ff_encoder         :: proc(name: cstring, width, height, fps, bitrate, threads: c.int, device: ^d3d11.IDevice, adapter: c.int, err: [^]u8, cap: c.int) -> FF_Codec_Handle ---
+	ps_ff_encoder_ex      :: proc(name: cstring, width, height, fps, bitrate, threads: c.int, opts: ^FF_Encoder_Opts, device: ^d3d11.IDevice, adapter: c.int, err: [^]u8, cap: c.int) -> FF_Codec_Handle ---
 	ps_ff_encode          :: proc(s: FF_Codec_Handle, bgra: [^]u8, stride: c.int, texture: ^d3d11.ITexture2D, micros: c.int64_t, keyframe: c.int, err: [^]u8, cap: c.int) -> c.int ---
 	ps_ff_packet          :: proc(s: FF_Codec_Handle, data: ^([^]u8), size: ^c.int, micros: ^c.int64_t, keyframe: ^c.int, err: [^]u8, cap: c.int) -> c.int ---
 	ps_ff_decoder         :: proc(hevc, threads, hardware, adapter: c.int, device: ^d3d11.IDevice, err: [^]u8, cap: c.int) -> FF_Codec_Handle ---

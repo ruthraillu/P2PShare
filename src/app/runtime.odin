@@ -999,7 +999,16 @@ encoder_cfg_changed :: proc(a, b: config.Stream_Config) -> bool {
 		a.height != b.height ||
 		a.fps != b.fps ||
 		a.bitrate_kbps != b.bitrate_kbps ||
-		a.software_encode_threads != b.software_encode_threads
+		a.software_encode_threads != b.software_encode_threads ||
+		a.nvenc_preset != b.nvenc_preset ||
+		a.nvenc_rc != b.nvenc_rc ||
+		a.nvenc_aq != b.nvenc_aq ||
+		a.amf_quality != b.amf_quality ||
+		a.amf_rc != b.amf_rc ||
+		a.amf_preanalysis != b.amf_preanalysis ||
+		a.qsv_preset != b.qsv_preset ||
+		a.qsv_lookahead != b.qsv_lookahead ||
+		a.sw_preset != b.sw_preset
 }
 
 @(private)
@@ -1182,7 +1191,9 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 	tx_frames_enc := u64(0)
 	tx_frames_sent := u64(0)
 	tx_skipped_codec := u64(0)
+	tx_bytes_enc := u64(0)
 	last_vtx_stats := time.tick_now()
+	next_frame_tick := time.tick_now()
 	last_frame_tex: ^d3d11.ITexture2D
 	last_frame_w: u32
 	last_frame_h: u32
@@ -1329,6 +1340,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				tx_frames_enc = 0
 				tx_frames_sent = 0
 				tx_skipped_codec = 0
+				tx_bytes_enc = 0
+				next_frame_tick = time.tick_now()
 				last_vtx_stats = time.tick_now()
 				reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h)
 				audio_runtime_set_capture(vp.audio_runtime, false, .Plain_Desktop, 0, nil, nil, 96)
@@ -1363,6 +1376,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			tx_frames_enc = 0
 			tx_frames_sent = 0
 			tx_skipped_codec = 0
+			tx_bytes_enc = 0
+			next_frame_tick = time.tick_now()
 			last_vtx_stats = time.tick_now()
 			reset_media(vp, &cap, &enc, &sr, &cap_host, &has_cap_host, &was_sharing, &last_frame_tex, &last_frame_w, &last_frame_h, keep_session_sharing = true)
 			if ch, chok := platform.d3d11_headless_init(); chok {
@@ -1685,6 +1700,7 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				if encoded {
 					for &p in pkts {
 						tx_frames_enc += 1
+						tx_bytes_enc += u64(len(p.data))
 						sent, skipped := net.session_send_video_frame(vp.session, p.data, u64(p.micros))
 						tx_frames_sent += u64(sent)
 						tx_skipped_codec += u64(skipped)
@@ -1694,16 +1710,20 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 				}
 
 				vnow := time.tick_now()
-				if time.tick_diff(last_vtx_stats, vnow) >= 5 * time.Second {
+				vdiff := time.tick_diff(last_vtx_stats, vnow)
+				if vdiff >= 5 * time.Second {
 					last_vtx_stats = vnow
 					codec_str := enc.format == .Hevc ? "hevc" : "h264"
+					elapsed_ms := max(u64(time.duration_milliseconds(vdiff)), 1)
+					enc_kbps := (tx_bytes_enc * 8) / elapsed_ms
 					publisher_log(vp, "video_tx_stats", fmt.tprintf(
-						"codec=%s backend=%s size=%dx%d frames=%d tx_frames=%d skipped_codec=%d",
-						codec_str, enc.backend, enc.out_w, enc.out_h, tx_frames_enc, tx_frames_sent, tx_skipped_codec,
+						"codec=%s backend=%s size=%dx%d frames=%d tx_frames=%d enc_kbps=%d skipped_codec=%d",
+						codec_str, enc.backend, enc.out_w, enc.out_h, tx_frames_enc, tx_frames_sent, enc_kbps, tx_skipped_codec,
 					))
 					tx_frames_enc = 0
 					tx_frames_sent = 0
 					tx_skipped_codec = 0
+					tx_bytes_enc = 0
 				}
 
 				preview_gap := time.Duration(max(scfg.preview_interval_secs, 5)) * time.Second
@@ -1729,8 +1749,19 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 			frame.texture->Release()
 		}
 
-		frame_ms := max(int(1000 / max(scfg.fps, 1)), 4)
-		time.sleep(time.Duration(frame_ms) * time.Millisecond)
+		frame_interval := time.Second / time.Duration(max(scfg.fps, 1))
+		next_frame_tick._nsec += i64(frame_interval)
+		now_after := time.tick_now()
+		remaining := time.tick_diff(now_after, next_frame_tick)
+		if remaining > 0 {
+			if remaining > frame_interval * 2 {
+				next_frame_tick = now_after
+			} else {
+				time.sleep(remaining)
+			}
+		} else if -remaining > frame_interval * 2 {
+			next_frame_tick = now_after
+		}
 	}
 }
 

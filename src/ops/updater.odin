@@ -71,6 +71,8 @@ Update_Status_Snapshot :: struct {
 	phase:             Update_Phase,
 	available_version: string,
 	available_size:    u64,
+	download_received: u64,
+	download_total:    u64,
 	status_text:       string,
 	last_error:        string,
 }
@@ -90,6 +92,8 @@ Updater :: struct {
 	has_payload:       bool,
 	payload:           Update_Payload,
 	staged_dir:        string,
+	download_received: u64,
+	download_total:    u64,
 	status_text:       string,
 	last_error:        string,
 	worker_busy:       bool,
@@ -234,6 +238,8 @@ updater_snapshot :: proc(u: ^Updater, allocator := context.allocator) -> Update_
 		phase             = u.phase,
 		available_version = strings.clone(u.payload.version, allocator),
 		available_size    = u.has_payload ? u.payload.size : 0,
+		download_received = u.download_received,
+		download_total    = u.download_total,
 		status_text       = strings.clone(u.status_text, allocator),
 		last_error        = strings.clone(u.last_error, allocator),
 	}
@@ -405,11 +411,14 @@ updater_download_async :: proc(u: ^Updater) {
 	}
 	u.worker_busy = true
 	u.phase = .Downloading
+	u.download_received = 0
+	u.download_total = u.payload.size
 	delete(u.status_text, u.allocator)
 	u.status_text = fmt.aprintf("Downloading v%s...", u.payload.version, allocator = u.allocator)
 	delete(u.last_error, u.allocator)
 	u.last_error = ""
 	sync.mutex_unlock(&u.mu)
+	updater_wake(u)
 
 	t := thread.create_and_start_with_data(u, proc(data: rawptr) {
 		defer free_all(context.temp_allocator)
@@ -443,7 +452,35 @@ updater_download_async :: proc(u: ^Updater) {
 			return
 		}
 
-		zip_resp, zok := net.http_request("GET", zip_url, hdrs, nil, 120_000, true, context.temp_allocator)
+		Download_Progress_Ctx :: struct {
+			up:           ^Updater,
+			fallback_len: u64,
+			last_wake_ns: i64,
+		}
+		pctx := Download_Progress_Ctx{
+			up           = up,
+			fallback_len = payload.size,
+			last_wake_ns = 0,
+		}
+		on_dl_progress :: proc(received: u64, total: u64, userdata: rawptr) {
+			c := (^Download_Progress_Ctx)(userdata)
+			if c == nil || c.up == nil { return }
+			eff_total := total > 0 ? total : c.fallback_len
+			sync.mutex_lock(&c.up.mu)
+			c.up.download_received = received
+			c.up.download_total = eff_total
+			sync.mutex_unlock(&c.up.mu)
+			now_ns := time.to_unix_nanoseconds(time.now())
+			if c.last_wake_ns == 0 || (now_ns - c.last_wake_ns) >= 60_000_000 || (eff_total > 0 && received >= eff_total) {
+				c.last_wake_ns = now_ns
+				updater_wake(c.up)
+			}
+		}
+
+		zip_resp, zok := net.http_request(
+			"GET", zip_url, hdrs, nil, 120_000, true, context.temp_allocator,
+			on_dl_progress, &pctx,
+		)
 		defer delete(zip_resp.body, context.temp_allocator)
 		if !zok || zip_resp.status_code != 200 || !verify_zip_checksum(zip_resp.body, payload.sha256, payload.size) {
 			sync.mutex_lock(&up.mu)
@@ -457,6 +494,14 @@ updater_download_async :: proc(u: ^Updater) {
 			updater_wake(up)
 			return
 		}
+
+		sync.mutex_lock(&up.mu)
+		up.download_received = payload.size
+		up.download_total = payload.size
+		delete(up.status_text, up.allocator)
+		up.status_text = strings.clone("Extracting update...", up.allocator)
+		sync.mutex_unlock(&up.mu)
+		updater_wake(up)
 
 		stamp := time.to_unix_nanoseconds(time.now())
 		pid := u32(win.GetCurrentProcessId())
