@@ -2851,16 +2851,9 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						}
 
 						ui.section_label(ctx, config.tr(lang, .Resolution_Upper))
-						res_items := [6]ui.Choice_Card_Item{
-							{label = config.tr(lang, .Res_Native)},
-							{label = "480p"},
-							{label = "720p"},
-							{label = "1080p"},
-							{label = "1440p"},
-							{label = "2160p"},
-						}
+						res_labels := [6]string{config.tr(lang, .Res_Native), "480p", "720p", "1080p", "1440p", "2160p"}
 						res_dims := [6][2]u32{{0, 0}, {854, 480}, {1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}}
-						if ui.choice_cards(ctx, "##sh_res_cards", res_items[:], &app_s.res_idx, columns = 3, compact = true) {
+						if ui.segmented_control(ctx, "##sh_res", res_labels[:], &app_s.res_idx, full_width = true, columns = 3) {
 							ri := clamp(app_s.res_idx, 0, len(res_dims) - 1)
 							app_s.cfg.stream.width = res_dims[ri][0]
 							app_s.cfg.stream.height = res_dims[ri][1]
