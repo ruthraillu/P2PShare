@@ -326,6 +326,23 @@ rtc_runtime_init :: proc(level := Rtc_Log_Level.Warning) -> bool {
 	return _rtc_inited
 }
 
+// Ensures rtcPreload() has completed without bumping the refcount if already initialized.
+rtc_ensure_loaded :: proc(level := Rtc_Log_Level.Warning) -> bool {
+	sync.mutex_lock(&_rtc_mu)
+	defer sync.mutex_unlock(&_rtc_mu)
+	if !_rtc_inited {
+		if _rtc_log_fn != nil {
+			rtcInitLogger(_rtc_log_level, _rtc_log_trampoline)
+		} else {
+			_rtc_log_level = level
+			rtcInitLogger(level, nil)
+		}
+		_rtc_inited = rtcPreload()
+		if _rtc_inited && _rtc_refs == 0 { _rtc_refs = 1 }
+	}
+	return _rtc_inited
+}
+
 rtc_runtime_shutdown :: proc() {
 	sync.mutex_lock(&_rtc_mu)
 	defer sync.mutex_unlock(&_rtc_mu)

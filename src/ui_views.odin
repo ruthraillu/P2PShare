@@ -309,6 +309,7 @@ open_share_dialog :: proc(app_s: ^App_State, settings_only: bool) {
 	app_s.share_settings_only = settings_only
 	app_s.open_select_key = 0
 	app_s.preset_creating = false
+	app_s.preset_del_confirm_open = false
 	ui.line_edit_set(&app_s.preset_name_input, "")
 	ui.line_edit_set(&app_s.source_search_input, "")
 	app_s.active_dialog = .Share
@@ -2761,6 +2762,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				_ = ui.tabs(ctx, "##sh_rtabs", right_tab_items, &app_s.share_right_tab, .Pill, full_width = true)
 				if app_s.share_right_tab != prev_rtab {
 					app_s.open_select_key = 0
+					app_s.preset_del_confirm_open = false
 				}
 
 				if ui.scroll_area(ctx, "##sh_qual_scroll", &app_s.share_qual_scroll, 0) {
@@ -2790,6 +2792,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 								if ui.select(ctx, "##sh_preset", preset_opts[:], &sel_preset, &app_s.open_select_key, full_width = true) {
 									if sel_preset >= 0 && sel_preset < len(app_s.cfg.stream_presets) {
 										config.apply_stream_preset(&app_s.cfg.stream, app_s.cfg.stream_presets[sel_preset])
+										app_s.preset_del_confirm_open = false
 										sync_ui_from_config(app_s)
 										apply_live_stream_settings(app_s)
 										persist_config_now(app_s)
@@ -2800,17 +2803,46 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							if ui.hovering(add_psig) { ui.tooltip(ctx, add_psig.key, config.tr(lang, .Preset_New_Tip)) }
 							if ui.clicked(add_psig) {
 								app_s.preset_creating = !app_s.preset_creating
+								app_s.preset_del_confirm_open = false
 								if app_s.preset_creating {
 									ui.line_edit_set(&app_s.preset_name_input, "")
 								}
 							}
 							if matched_preset >= 0 && len(app_s.cfg.stream_presets) > 1 {
-								del_psig := ui.icon_button(ctx, "##sh_preset_del", ui.ICON_TRASH_2, .Ghost, m.control_h)
+								del_psig := ui.icon_button(ctx, "##sh_preset_del", ui.ICON_TRASH_2, app_s.preset_del_confirm_open ? .Secondary : .Ghost, m.control_h)
 								if ui.hovering(del_psig) { ui.tooltip(ctx, del_psig.key, config.tr(lang, .Preset_Delete_Tip)) }
 								if ui.clicked(del_psig) {
-									config.destroy_stream_preset(&app_s.cfg.stream_presets[matched_preset])
-									ordered_remove(&app_s.cfg.stream_presets, matched_preset)
-									persist_config_now(app_s)
+									app_s.preset_del_anchor_key = del_psig.key
+									app_s.preset_del_confirm_open = !app_s.preset_del_confirm_open
+									app_s.preset_creating = false
+									app_s.open_select_key = 0
+								}
+							} else if app_s.preset_del_confirm_open {
+								app_s.preset_del_confirm_open = false
+							}
+						}
+
+						if app_s.preset_del_confirm_open && matched_preset >= 0 && matched_preset < len(app_s.cfg.stream_presets) {
+							if ui.popover(ctx, "##sh_preset_del_pop", app_s.preset_del_anchor_key, &app_s.preset_del_confirm_open, 250, .Bottom, true, true) {
+								clay.TextDynamic(config.tr(lang, .Preset_Delete_Confirm_Title), clay.TextElementConfig{
+									textColor = p.text_primary,
+									fontSize  = m.font_size_md,
+								})
+								clay.TextDynamic(fmt.tprintf(config.tr(lang, .Preset_Delete_Confirm_Desc_Fmt), app_s.cfg.stream_presets[matched_preset].name), clay.TextElementConfig{
+									textColor = p.text_secondary,
+									fontSize  = m.font_size_sm,
+								})
+								if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, layoutDirection = .LeftToRight}}) {
+									if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+									if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_pdel_cancel", config.tr(lang, .Cancel)), .Ghost)) {
+										app_s.preset_del_confirm_open = false
+									}
+									if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_pdel_ok", config.tr(lang, .Delete_Action)), .Destructive)) {
+										config.destroy_stream_preset(&app_s.cfg.stream_presets[matched_preset])
+										ordered_remove(&app_s.cfg.stream_presets, matched_preset)
+										persist_config_now(app_s)
+										app_s.preset_del_confirm_open = false
+									}
 								}
 							}
 						}

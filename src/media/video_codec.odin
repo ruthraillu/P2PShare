@@ -307,6 +307,7 @@ video_encoder_open :: proc(
 	ctx: ^d3d11.IDeviceContext = nil,
 	allocator := context.allocator,
 ) -> (enc: Video_Encoder, ok: bool) {
+	if !ffmpeg_wait_ready() { return {}, false }
 	out_w, out_h := compute_output_size(src_w, src_h, stream.width, stream.height)
 	gpus := enumerate_gpus(context.temp_allocator)
 	disp_luid := device != nil ? i64(ps_ff_device_luid(device)) : 0
@@ -432,6 +433,7 @@ Video_Decoder :: struct {
 }
 
 video_decoder_open :: proc(format: Video_Format, threads: int, display_device: ^d3d11.IDevice = nil, allow_hw := true) -> (dec: Video_Decoder, ok: bool) {
+	if !ffmpeg_wait_ready() { return {}, false }
 	hevc_flag := c.int(format == .Hevc ? 1 : 0)
 	t_arg := c.int(max(threads, 0))
 	err_buf: [512]u8

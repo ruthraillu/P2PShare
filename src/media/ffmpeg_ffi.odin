@@ -3,6 +3,7 @@ package media
 import "core:c"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:sys/windows"
 import "vendor:directx/d3d11"
 
@@ -60,7 +61,27 @@ foreign ffmpeg_shim {
 	ps_ff_display_release :: proc(lease: FF_Display_Lease) ---
 }
 
+@(private)
+_ff_init_mu: sync.Mutex
+@(private)
+_ff_init_done: bool
+@(private)
+_ff_init_ok: bool
+
+ffmpeg_is_ready :: proc() -> bool {
+	return sync.atomic_load(&_ff_init_ok)
+}
+
+ffmpeg_wait_ready :: proc() -> bool {
+	sync.mutex_lock(&_ff_init_mu)
+	defer sync.mutex_unlock(&_ff_init_mu)
+	return _ff_init_ok
+}
+
 ffmpeg_init_from_base :: proc(base_dir: string) -> (err_msg: string, ok: bool) {
+	sync.mutex_lock(&_ff_init_mu)
+	defer sync.mutex_unlock(&_ff_init_mu)
+	if _ff_init_done { return "", _ff_init_ok }
 	abs_base, aerr := filepath.abs(base_dir, context.temp_allocator)
 	if aerr != nil {
 		abs_base = base_dir
@@ -76,9 +97,12 @@ ffmpeg_init_from_base :: proc(base_dir: string) -> (err_msg: string, ok: bool) {
 
 	err_buf: [512]u8
 	rc := ps_ff_init(util_w, codec_w, scale_w, &err_buf[0], c.int(len(err_buf)))
+	_ff_init_done = true
 	if rc != 0 {
+		sync.atomic_store(&_ff_init_ok, false)
 		msg := strings.clone(string(cstring(&err_buf[0])), context.temp_allocator)
 		return msg, false
 	}
+	sync.atomic_store(&_ff_init_ok, true)
 	return "", true
 }

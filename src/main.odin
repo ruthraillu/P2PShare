@@ -114,6 +114,7 @@ App_State :: struct {
 	fw_has_result:     bool,
 	fw_pending_result: ops.Firewall_Status,
 	update_auto_prompted: bool,
+	bg_init_thread:    ^thread.Thread,
 
 	// Inputs & lists
 	room_input:          ui.Line_Edit_State,
@@ -139,6 +140,8 @@ App_State :: struct {
 	share_right_tab:     int,
 	preset_creating:     bool,
 	preset_name_input:   ui.Line_Edit_State,
+	preset_del_confirm_open: bool,
+	preset_del_anchor_key:   ui.Key,
 	settings_tab:        int,
 	selected_source_idx: int,
 	picker_sources:      [dynamic]platform.Capture_Source,
@@ -442,6 +445,9 @@ poll_app_state :: proc(app_s: ^App_State) {
 			_ = config.profile_history_save(&app_s.profile_history, app_s.profile_history_path)
 		}
 	}
+	if !app_s.ffmpeg_ok && media.ffmpeg_is_ready() {
+		app_s.ffmpeg_ok = true
+	}
 	if app_s.ffmpeg_ok {
 		app.video_receiver_tick(&app_s.receiver, &app_s.session, app_s.host, app_s.backend, &app_s.snap, int(app_s.cfg.stream.software_decode_threads))
 	}
@@ -671,7 +677,7 @@ on_main_live_resize :: proc(userdata: rawptr, dt: f32, now_s: f64) {
 	render_frame(app_s, app_s.main_ctx, dt, now_s)
 }
 
-render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
+render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64, present: bool = true) {
 	defer free_all(context.temp_allocator)
 
 	sync_main_window_size(app_s, ctx)
@@ -727,7 +733,7 @@ render_frame :: proc(app_s: ^App_State, ctx: ^ui.Context, dt: f32, now_s: f64) {
 		win_btns_rect = !app_s.fullscreen ? app_s.win_btns_rect : ui.Rect{},
 	}
 
-	ui.end_frame_and_render(ctx, !app_s.smoke_test)
+	ui.end_frame_and_render(ctx, present && !app_s.smoke_test)
 }
 
 run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
@@ -885,6 +891,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	init_data_dir: string
 	init_cfg_path: string
 	init_identity: config.Identity
+	init_migrated_legacy := false
 	pre_owned := true
 	defer if pre_owned {
 		delete(init_exe_dir)
@@ -907,7 +914,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		init_cfg_path = config.config_path_for_base(base)
 		cfg, migrated_legacy, cok := config.load_or_create_config_ex(init_cfg_path)
 		init_cfg = cok ? cfg : config.default_config()
-		ops.cleanup_legacy_rust_install(base, init_data_dir, migrated_legacy)
+		init_migrated_legacy = migrated_legacy
 		id_path := config.identity_path_for_base(base, context.temp_allocator)
 		id, iok := config.load_or_create_identity(id_path)
 		if iok {
@@ -938,19 +945,10 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	sdl3.SetWindowMinimumSize(window, 840, 560)
 	_ = sdl3.StartTextInput(window)
 
-	if !smoke {
-		if init_has_pos {
-			_ = sdl3.SetWindowPosition(window, c.int(init_x), c.int(init_y))
-		}
-		if init_max {
-			_ = sdl3.MaximizeWindow(window)
-		}
-		_ = sdl3.ShowWindow(window)
-		_ = sdl3.SyncWindow(window)
-		if init_max && !(.MAXIMIZED in sdl3.GetWindowFlags(window)) {
-			_ = sdl3.MaximizeWindow(window)
-			_ = sdl3.SyncWindow(window)
-		}
+	// Keep the window hidden during D3D11, font, FFmpeg, and WebRTC init so Windows
+	// never displays an unpainted black surface or triggers a ghost "Not Responding" state.
+	if !smoke && init_has_pos {
+		_ = sdl3.SetWindowPosition(window, c.int(init_x), c.int(init_y))
 	}
 
 	host, host_ok := platform.d3d11_host_init(window)
@@ -978,21 +976,22 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	ui.update_window_metrics(&ctx, window)
 
 	ffmpeg_ok := false
-	if base_ok {
-		_, ffmpeg_ok = media.ffmpeg_init_from_base(base)
-	} else {
-		_, ffmpeg_ok = media.ffmpeg_init_from_base(".")
+	rtc_ok := false
+	if smoke {
+		if base_ok {
+			_, ffmpeg_ok = media.ffmpeg_init_from_base(base)
+		} else {
+			_, ffmpeg_ok = media.ffmpeg_init_from_base(".")
+		}
+		rtc_ok = net.rtc_runtime_init()
 	}
-
-	rtc_ok := net.rtc_runtime_init()
-	defer if rtc_ok { net.rtc_runtime_shutdown() }
 
 	app_s := App_State{
 		running             = true,
 		smoke_test          = smoke,
 		rtc_ok              = rtc_ok,
 		ffmpeg_ok           = ffmpeg_ok,
-		tb_maximized        = !smoke && (.MAXIMIZED in sdl3.GetWindowFlags(window)),
+		tb_maximized        = !smoke && init_max,
 		normal_win_x        = init_x,
 		normal_win_y        = init_y,
 		normal_win_w        = init_w,
@@ -1039,6 +1038,11 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		sync.mutex_lock(&g_theme_dlg_mu)
 		g_theme_dlg_target = nil
 		sync.mutex_unlock(&g_theme_dlg_mu)
+		if app_s.bg_init_thread != nil {
+			thread.join(app_s.bg_init_thread)
+			thread.destroy(app_s.bg_init_thread)
+			app_s.bg_init_thread = nil
+		}
 		if app_s.fw_thread != nil {
 			thread.join(app_s.fw_thread)
 			thread.destroy(app_s.fw_thread)
@@ -1061,6 +1065,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		delete(app_s.exe_dir_path)
 		ops.updater_destroy(&app_s.updater)
 		net.rtc_set_log_handler(nil, nil, .Warning)
+		net.rtc_runtime_shutdown()
 		ops.diag_logger_destroy(&app_s.diag_logger)
 		ops.destroy_firewall_status(&app_s.fw_status)
 		platform.destroy_sources(&app_s.picker_sources)
@@ -1116,12 +1121,6 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		if ud == nil { return }
 		ops.diag_log_event((^ops.Diag_Logger)(ud), ev, detail)
 	}, &app_s.diag_logger)
-	if !smoke {
-		gpus := media.enumerate_gpus(context.temp_allocator)
-		for g in gpus {
-			ops.diag_log_event(&app_s.diag_logger, "hardware_adapter", fmt.tprintf("adapter=%d vendor=0x%04X device=0x%04X luid=%d driver=%d name=%s", g.index, g.vendor, g.device, g.luid, g.driver, g.name))
-		}
-	}
 	net.session_set_playback_delay_ms(&app_s.session, app_s.cfg.playback.buffer_ms)
 	mixer_buf := app_s.cfg.playback.buffer_ms > 0 ? u32(10) : max(app_s.cfg.audio.playback_buffer_ms, u32(30))
 	app.audio_runtime_init(&app_s.audio_rt, &app_s.session, mixer_buf)
@@ -1196,11 +1195,6 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		app_s.active_dialog = .Onboarding
 	}
 
-	fw_auto_check := true
-	if exe, eok := exe_path_for_app(&app_s, context.temp_allocator); eok && ops.load_firewall_dismissed(app_s.data_dir, exe) {
-		fw_auto_check = false
-	}
-	start_firewall_check(&app_s, fw_auto_check)
 
 	cur_arrow := sdl3.CreateSystemCursor(.DEFAULT)
 	cur_hand  := sdl3.CreateSystemCursor(.POINTER)
@@ -1217,17 +1211,77 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	last_cursor_mode := -1
 
 	ops.diag_log_event(&app_s.diag_logger, "app_start", fmt.tprintf("v%s", ops.APP_VERSION))
-	if preview_update {
-		ops.updater_set_preview_available(&app_s.updater, "0.15.0")
-	} else {
-		ops.updater_check_async(&app_s.updater, true)
-	}
 
 	freq := f64(sdl3.GetPerformanceFrequency())
 	prev_ticks := sdl3.GetPerformanceCounter()
 	main_wid := app_s.main_wid
 	if !smoke {
+		// Pre-render 1 layout settle frame without VSync while hidden, then show/maximize and present.
+		ui.sync_window_theme(window, ctx.base_palette, ui.is_flush(&ctx), shape)
+		ui.paint_window_background(window, ctx.base_palette.bg_0)
+		app_s.in_render = true
+		render_frame(&app_s, &ctx, 1.0 / 60.0, 0.0, false)
+		app_s.in_render = false
+		if init_max {
+			_ = sdl3.MaximizeWindow(window)
+		}
+		_ = sdl3.ShowWindow(window)
+		_ = sdl3.SyncWindow(window)
+		if init_max && !(.MAXIMIZED in sdl3.GetWindowFlags(window)) {
+			_ = sdl3.MaximizeWindow(window)
+			_ = sdl3.SyncWindow(window)
+		}
+		app_s.tb_maximized = (.MAXIMIZED in sdl3.GetWindowFlags(window))
+		app_s.in_render = true
+		render_frame(&app_s, &ctx, 1.0 / 60.0, 2.0 / 60.0)
+		app_s.in_render = false
+		prev_ticks = sdl3.GetPerformanceCounter()
 		_ = ui.install_live_resize(&app_s.live_resize_hook, window, &ctx, on_main_live_resize, &app_s)
+
+		// Defer heavy DLL loading (114 MB avcodec-63.dll), rtcPreload, GPU enum, legacy cleanup,
+		// firewall check, and update check until AFTER the window is visible and painted.
+		Bg_Init_Job :: struct {
+			app_s:           ^App_State,
+			base_dir:        string,
+			data_dir:        string,
+			migrated_legacy: bool,
+		}
+		bg_job := new(Bg_Init_Job)
+		bg_job^ = Bg_Init_Job{
+			app_s           = &app_s,
+			base_dir        = strings.clone(base_ok ? base : "."),
+			data_dir        = strings.clone(app_s.data_dir),
+			migrated_legacy = init_migrated_legacy,
+		}
+		app_s.bg_init_thread = thread.create_and_start_with_data(bg_job, proc(data: rawptr) {
+			defer free_all(context.temp_allocator)
+			j := (^Bg_Init_Job)(data)
+			defer {
+				delete(j.base_dir)
+				delete(j.data_dir)
+				free(j)
+			}
+			ops.cleanup_legacy_rust_install(j.base_dir, j.data_dir, j.migrated_legacy)
+			_, _ = media.ffmpeg_init_from_base(j.base_dir)
+			_ = net.rtc_ensure_loaded()
+			gpus := media.enumerate_gpus(context.temp_allocator)
+			for g in gpus {
+				ops.diag_log_event(&j.app_s.diag_logger, "hardware_adapter", fmt.tprintf("adapter=%d vendor=0x%04X device=0x%04X luid=%d driver=%d name=%s", g.index, g.vendor, g.device, g.luid, g.driver, g.name))
+			}
+			ev := sdl3.Event{type = .USER}
+			_ = sdl3.PushEvent(&ev)
+		})
+
+		fw_auto_check := true
+		if exe, eok := exe_path_for_app(&app_s, context.temp_allocator); eok && ops.load_firewall_dismissed(app_s.data_dir, exe) {
+			fw_auto_check = false
+		}
+		start_firewall_check(&app_s, fw_auto_check)
+		if preview_update {
+			ops.updater_set_preview_available(&app_s.updater, "0.15.0")
+		} else {
+			ops.updater_check_async(&app_s.updater, true)
+		}
 	}
 	defer if !smoke {
 		ui.uninstall_live_resize(&app_s.live_resize_hook)

@@ -841,10 +841,9 @@ init_themes_on_startup :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	ui.set_semantic_outline(ctx, app_s.cfg.theme.semantic_outline)
 	ui.line_edit_set(&app_s.theme_name_input, "Custom Theme")
 
-	refresh_saved_themes(app_s)
-
 	loaded_saved := false
 	if !app_s.smoke_test && len(app_s.cfg.theme.active_theme) > 0 {
+		refresh_saved_themes(app_s)
 		loaded_saved = load_saved_theme_by_file(app_s, ctx, app_s.cfg.theme.active_theme, false)
 	}
 	if !loaded_saved {

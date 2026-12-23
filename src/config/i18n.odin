@@ -82,6 +82,9 @@ Tr_Key :: enum {
 	Preset_Name_Placeholder,
 	Preset_New_Tip,
 	Preset_Delete_Tip,
+	Preset_Delete_Confirm_Title,
+	Preset_Delete_Confirm_Desc_Fmt,
+	Delete_Action,
 	Encoder_Advanced_Upper,
 	Encoder_Reset_Defaults,
 	Encoder_Auto_Hint,
@@ -370,6 +373,9 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Preset_Name_Placeholder: return pt ? "Nome do preset..." : "Preset name..."
 	case .Preset_New_Tip:          return pt ? "Salvar como novo preset" : "Save as new preset"
 	case .Preset_Delete_Tip:       return pt ? "Excluir preset" : "Delete preset"
+	case .Preset_Delete_Confirm_Title:    return pt ? "Excluir preset?" : "Delete preset?"
+	case .Preset_Delete_Confirm_Desc_Fmt: return pt ? "Remover \"%s\" permanentemente?" : "Permanently remove \"%s\"?"
+	case .Delete_Action:           return pt ? "Excluir" : "Delete"
 	case .Encoder_Advanced_Upper:  return pt ? "AJUSTES DO CODIFICADOR" : "ENCODER TUNING"
 	case .Encoder_Reset_Defaults:  return pt ? "Restaurar padrões" : "Reset defaults"
 	case .Encoder_Auto_Hint:       return pt ? "Seleciona automaticamente o melhor codificador de hardware disponível. Escolha um codificador acima para ajustes avançados." : "Automatically picks the best available hardware encoder. Choose a specific encoder above for advanced tuning."

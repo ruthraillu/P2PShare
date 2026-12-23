@@ -2816,6 +2816,8 @@ handle_signaling_text :: proc(s: ^Session, gen: u64, raw: string) {
 signaling_thread_proc :: proc(s: ^Session) {
 	defer free_all(context.temp_allocator)
 
+	_ = rtc_ensure_loaded()
+
 	sync.mutex_lock(&s.mu)
 	gen := s.generation
 	has_inv := s.has_invite
