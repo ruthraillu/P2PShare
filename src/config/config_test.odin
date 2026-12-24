@@ -45,7 +45,7 @@ processes = ["League of Legends.exe", "LeagueClientUx.exe"]
 
 	// Explicit empty audio_processes = [] must be respected.
 	explicit_empty := `
-config_version = 2
+config_version = 3
 [[share_groups]]
 name = "League of Legends"
 processes = ["League of Legends.exe", "LeagueClientUx.exe"]
@@ -245,4 +245,25 @@ test_stream_presets_and_encoder_tuning_roundtrip :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.firewall.executable, "C:\\Portable\\P2PShare\\P2PShare.exe")
 	testing.expect_value(t, parsed.firewall.dismissed, true)
 	cfg.firewall.executable = "" // literal above not heap-allocated
+}
+
+@(test)
+test_v2_to_v3_bitrate_migration :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	v2_doc := `
+config_version = 2
+[stream]
+bitrate_kbps = 7795
+[theme]
+background = "#111111"
+`
+	cfg, upgraded, migrated_legacy, ok := parse_toml_ex(v2_doc)
+	defer destroy_config(&cfg)
+	testing.expect(t, ok, "v2 parse ok")
+	testing.expect(t, upgraded, "v2 config upgrades to v3")
+	testing.expect(t, !migrated_legacy, "v2 config must not trigger v1 legacy theme reset")
+	testing.expect_value(t, cfg.config_version, CONFIG_VERSION_CURRENT)
+	testing.expect_value(t, cfg.stream.bitrate_kbps, u32(8000))
+	testing.expect_value(t, cfg.theme.background, "#111111")
 }

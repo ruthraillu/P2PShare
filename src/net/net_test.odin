@@ -1206,6 +1206,7 @@ test_reconcile_roster_clears_stale_watching :: proc(t: ^testing.T) {
 			delete(m.session, context.allocator)
 			delete(m.name, context.allocator)
 			delete(m.codec, context.allocator)
+			delete(m.version, context.allocator)
 		}
 		delete(s.members)
 		for k, &p in s.peers {
@@ -1230,9 +1231,10 @@ test_reconcile_roster_clears_stale_watching :: proc(t: ^testing.T) {
 
 	// Stopping share in roster must clear stale watching state so next share starts clean.
 	reconcile_roster(&s, 1, []Remote_Member_Wire{
-		{id = "peer1", session = "sess1", name = "Peer 1", sharing = false},
+		{id = "peer1", session = "sess1", name = "Peer 1", sharing = false, version = "v0.15.6-odin"},
 	})
 	testing.expect(t, !("peer1" in s.watching), "stopping share clears peer from s.watching")
+	testing.expect_value(t, s.members[0].version, "v0.15.6-odin")
 }
 
 @(test)
@@ -1258,6 +1260,7 @@ test_session_poll_snapshot_sorts_members_and_viewers_by_username :: proc(t: ^tes
 		for m in s.members {
 			delete(m.id, context.allocator)
 			delete(m.name, context.allocator)
+			delete(m.version, context.allocator)
 		}
 		delete(s.members)
 		delete(s.peers)
@@ -1272,7 +1275,7 @@ test_session_poll_snapshot_sorts_members_and_viewers_by_username :: proc(t: ^tes
 
 	append(&s.members,
 		Remote_Member_Wire{id = strings.clone("id_c", context.allocator), name = strings.clone("zoe", context.allocator)},
-		Remote_Member_Wire{id = strings.clone("id_b", context.allocator), name = strings.clone("Bob", context.allocator)},
+		Remote_Member_Wire{id = strings.clone("id_b", context.allocator), name = strings.clone("Bob", context.allocator), version = strings.clone("v0.15.5-odin", context.allocator)},
 		Remote_Member_Wire{id = strings.clone("id_a2", context.allocator), name = strings.clone("alice", context.allocator)},
 		Remote_Member_Wire{id = strings.clone("id_a1", context.allocator), name = strings.clone("Alice", context.allocator)},
 	)

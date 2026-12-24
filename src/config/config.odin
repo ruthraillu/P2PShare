@@ -158,7 +158,7 @@ rail_mode_to_str :: proc(m: Rail_Mode) -> string {
 	return "hidden"
 }
 
-CONFIG_VERSION_CURRENT :: u32(2)
+CONFIG_VERSION_CURRENT :: u32(3)
 
 App_Config :: struct {
 	config_version:           u32,
@@ -1080,12 +1080,36 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 		}
 	}
 
-	if cfg.config_version < CONFIG_VERSION_CURRENT {
+	if cfg.config_version < 2 {
 		destroy_theme(&cfg.theme, allocator)
 		cfg.theme = default_theme(allocator)
+		migrated_legacy = true
+	}
+
+	if cfg.config_version < 3 {
+		// v3: Video bitrate uses integer Mbps steps (1..50 Mbps); reset older configs to 8 Mbps default.
+		cfg.stream.bitrate_kbps = 8000
+		for &sp in cfg.stream_presets {
+			if sp.bitrate_kbps < 1000 || sp.bitrate_kbps > 50000 || sp.bitrate_kbps % 1000 != 0 {
+				mbps := clamp(int((sp.bitrate_kbps + 500) / 1000), 1, 50)
+				sp.bitrate_kbps = u32(mbps) * 1000
+			}
+		}
+	}
+
+	if cfg.config_version < CONFIG_VERSION_CURRENT {
 		cfg.config_version = CONFIG_VERSION_CURRENT
 		upgraded = true
-		migrated_legacy = true
+	}
+
+	// Always normalize stream.bitrate_kbps to clean integer Mbps (1000..50000).
+	if cfg.stream.bitrate_kbps < 1000 || cfg.stream.bitrate_kbps > 50000 || cfg.stream.bitrate_kbps % 1000 != 0 {
+		mbps := clamp(int((cfg.stream.bitrate_kbps + 500) / 1000), 1, 50)
+		if cfg.stream.bitrate_kbps < 500 {
+			mbps = 8
+		}
+		cfg.stream.bitrate_kbps = u32(mbps) * 1000
+		upgraded = true
 	}
 
 	return cfg, upgraded, migrated_legacy, true

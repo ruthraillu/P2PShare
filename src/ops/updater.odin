@@ -99,6 +99,7 @@ Updater :: struct {
 	status_text:       string,
 	last_error:        string,
 	worker_busy:       bool,
+	worker_thread:     ^thread.Thread,
 	wake_fn:           Updater_Wake_Proc,
 	wake_userdata:     rawptr,
 }
@@ -213,14 +214,15 @@ updater_set_preview_available :: proc(u: ^Updater, version: string, size_bytes: 
 
 updater_destroy :: proc(u: ^Updater) {
 	if u == nil { return }
-	// Wait briefly if a background HTTP call is winding down.
-	for i := 0; i < 50; i += 1 {
-		sync.mutex_lock(&u.mu)
-		busy := u.worker_busy
-		sync.mutex_unlock(&u.mu)
-		if !busy { break }
-		time.sleep(20 * time.Millisecond)
+	sync.mutex_lock(&u.mu)
+	wt := u.worker_thread
+	u.worker_thread = nil
+	sync.mutex_unlock(&u.mu)
+	if wt != nil {
+		thread.join(wt)
+		thread.destroy(wt)
 	}
+
 	sync.mutex_lock(&u.mu)
 	delete(u.data_dir, u.allocator)
 	delete(u.payload.version, u.allocator)
@@ -307,6 +309,8 @@ updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
 		sync.mutex_unlock(&u.mu)
 		return
 	}
+	prev_t := u.worker_thread
+	u.worker_thread = nil
 	u.worker_busy = true
 	u.phase = .Checking
 	delete(u.status_text, u.allocator)
@@ -314,6 +318,10 @@ updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
 	delete(u.last_error, u.allocator)
 	u.last_error = ""
 	sync.mutex_unlock(&u.mu)
+	if prev_t != nil {
+		thread.join(prev_t)
+		thread.destroy(prev_t)
+	}
 
 	t := thread.create_and_start_with_data(u, proc(data: rawptr) {
 		defer free_all(context.temp_allocator)
@@ -394,7 +402,13 @@ updater_check_async :: proc(u: ^Updater, auto_triggered: bool = false) {
 		sync.mutex_unlock(&up.mu)
 		updater_wake(up)
 	})
-	if t != nil { thread.destroy(t) }
+	sync.mutex_lock(&u.mu)
+	if t == nil {
+		u.worker_busy = false
+	} else {
+		u.worker_thread = t
+	}
+	sync.mutex_unlock(&u.mu)
 }
 
 updater_download_async :: proc(u: ^Updater) {
@@ -404,6 +418,8 @@ updater_download_async :: proc(u: ^Updater) {
 		sync.mutex_unlock(&u.mu)
 		return
 	}
+	prev_t := u.worker_thread
+	u.worker_thread = nil
 	u.worker_busy = true
 	u.phase = .Downloading
 	u.download_received = 0
@@ -413,6 +429,10 @@ updater_download_async :: proc(u: ^Updater) {
 	delete(u.last_error, u.allocator)
 	u.last_error = ""
 	sync.mutex_unlock(&u.mu)
+	if prev_t != nil {
+		thread.join(prev_t)
+		thread.destroy(prev_t)
+	}
 	updater_wake(u)
 
 	t := thread.create_and_start_with_data(u, proc(data: rawptr) {
@@ -524,7 +544,13 @@ updater_download_async :: proc(u: ^Updater) {
 		sync.mutex_unlock(&up.mu)
 		updater_wake(up)
 	})
-	if t != nil { thread.destroy(t) }
+	sync.mutex_lock(&u.mu)
+	if t == nil {
+		u.worker_busy = false
+	} else {
+		u.worker_thread = t
+	}
+	sync.mutex_unlock(&u.mu)
 }
 
 updater_launch_staged_install :: proc(u: ^Updater) -> bool {

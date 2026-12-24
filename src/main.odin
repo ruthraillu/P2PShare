@@ -24,6 +24,19 @@ import net "net"
 import "ops"
 import "platform"
 
+STARTUP_TIMING :: #config(STARTUP_TIMING, false)
+
+when STARTUP_TIMING {
+	st_qpc :: proc() -> i64 {
+		v: win.LARGE_INTEGER
+		win.QueryPerformanceCounter(&v)
+		return i64(v)
+	}
+	st_ms :: proc(a, b, freq: i64) -> f64 {
+		return freq > 0 ? f64(b - a) * 1000.0 / f64(freq) : 0.0
+	}
+}
+
 Active_Dialog :: enum {
 	None,
 	Onboarding,
@@ -115,6 +128,8 @@ App_State :: struct {
 	fw_pending_result: ops.Firewall_Status,
 	update_auto_prompted: bool,
 	bg_init_thread:    ^thread.Thread,
+	ffmpeg_init_thread: ^thread.Thread,
+	ffmpeg_init_started: bool,
 
 	// Inputs & lists
 	room_input:          ui.Line_Edit_State,
@@ -302,7 +317,17 @@ Firewall_Job :: struct {
 firewall_worker_proc :: proc(data: rawptr) {
 	defer free_all(context.temp_allocator)
 	j := (^Firewall_Job)(data)
+	when STARTUP_TIMING {
+		fw_t0 := st_qpc()
+		fw_freq: win.LARGE_INTEGER
+		win.QueryPerformanceFrequency(&fw_freq)
+	}
 	st := j.apply ? ops.apply_and_check_firewall(j.exe_path, j.hwnd) : ops.query_firewall_status(j.exe_path, false)
+	when STARTUP_TIMING {
+		fw_t1 := st_qpc()
+		ops.diag_log_event(&j.app_s.diag_logger, "startup_timing",
+			fmt.tprintf("phase=fw_worker apply=%v ms=%.1f configured=%v", j.apply, st_ms(fw_t0, fw_t1, i64(fw_freq)), st.configured))
+	}
 	sync.mutex_lock(&j.app_s.fw_mu)
 	ops.destroy_firewall_status(&j.app_s.fw_pending_result)
 	j.app_s.fw_pending_result = st
@@ -380,6 +405,36 @@ save_firewall_state_in_config :: proc(app_s: ^App_State, exe_path: string, dismi
 	app_s.cfg.firewall.executable = strings.clone(norm)
 	app_s.cfg.firewall.dismissed = dismissed
 	persist_config_now(app_s)
+}
+
+ensure_ffmpeg_loading_async :: proc(app_s: ^App_State) {
+	if app_s == nil || app_s.smoke_test || app_s.ffmpeg_ok || app_s.ffmpeg_init_started { return }
+	app_s.ffmpeg_init_started = true
+	FFmpeg_Init_Job :: struct {
+		app_s:    ^App_State,
+		base_dir: string,
+	}
+	job := new(FFmpeg_Init_Job)
+	job^ = FFmpeg_Init_Job{
+		app_s    = app_s,
+		base_dir = strings.clone(len(app_s.exe_dir_path) > 0 ? app_s.exe_dir_path : "."),
+	}
+	app_s.ffmpeg_init_thread = thread.create_and_start_with_data(job, proc(data: rawptr) {
+		defer free_all(context.temp_allocator)
+		j := (^FFmpeg_Init_Job)(data)
+		defer {
+			delete(j.base_dir)
+			free(j)
+		}
+		ff_err, ff_ok := media.ffmpeg_init_from_base(j.base_dir)
+		ops.diag_log_event(&j.app_s.diag_logger, "ffmpeg_init", fmt.tprintf("ok=%v err=%s", ff_ok, ff_err))
+		gpus := media.enumerate_gpus(context.temp_allocator)
+		for g in gpus {
+			ops.diag_log_event(&j.app_s.diag_logger, "hardware_adapter", fmt.tprintf("adapter=%d vendor=0x%04X device=0x%04X luid=%d driver=%d name=%s", g.index, g.vendor, g.device, g.luid, g.driver, g.name))
+		}
+		ev := sdl3.Event{type = .USER}
+		_ = sdl3.PushEvent(&ev)
+	})
 }
 
 poll_app_state :: proc(app_s: ^App_State) {
@@ -465,6 +520,20 @@ poll_app_state :: proc(app_s: ^App_State) {
 			_ = config.profile_history_save(&app_s.profile_history, app_s.profile_history_path)
 		}
 	}
+	if !app_s.ffmpeg_ok && !app_s.ffmpeg_init_started && !app_s.smoke_test {
+		need_ffmpeg := app.video_publisher_stats(&app_s.publisher, context.temp_allocator).active
+		if !need_ffmpeg {
+			for m in app_s.snap.members {
+				if m.sharing && m.watching && m.id != app_s.snap.local_id {
+					need_ffmpeg = true
+					break
+				}
+			}
+		}
+		if need_ffmpeg {
+			ensure_ffmpeg_loading_async(app_s)
+		}
+	}
 	if !app_s.ffmpeg_ok && media.ffmpeg_is_ready() {
 		app_s.ffmpeg_ok = true
 	}
@@ -522,7 +591,7 @@ poll_app_state :: proc(app_s: ^App_State) {
 		}
 		net.destroy_diagnostics_request(&req, context.temp_allocator)
 
-		t := thread.create_and_start_with_data(job, proc(data: rawptr) {
+		_ = thread.create_and_start_with_data(job, proc(data: rawptr) {
 			defer free_all(context.temp_allocator)
 			j := (^Remote_Diag_Job)(data)
 			_, _ = ops.upload_remote_diagnostics(j.data_dir, j.upload_url, j.upload_token, j.count, j.peer_name)
@@ -531,8 +600,7 @@ poll_app_state :: proc(app_s: ^App_State) {
 			delete(j.upload_token)
 			delete(j.peer_name)
 			free(j)
-		})
-		if t != nil { thread.destroy(t) }
+		}, self_cleanup = true)
 	}
 }
 
@@ -902,9 +970,18 @@ resolve_asset_dir :: proc(base_dir: string, allocator := context.temp_allocator)
 }
 
 run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
+	when STARTUP_TIMING {
+		st_freq_li: win.LARGE_INTEGER
+		win.QueryPerformanceFrequency(&st_freq_li)
+		st_freq := i64(st_freq_li)
+		t_run_start := st_qpc()
+	}
 	if !sdl3.Init({.VIDEO, .EVENTS}) {
 		fmt.eprintln("SDL3 Init failed:", sdl3.GetError())
 		return false
+	}
+	when STARTUP_TIMING {
+		t_sdl_init := st_qpc()
 	}
 	defer sdl3.Quit()
 
@@ -951,6 +1028,9 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		init_cfg = config.default_config()
 		init_data_dir = strings.clone("data")
 	}
+	when STARTUP_TIMING {
+		t_cfg_load := st_qpc()
+	}
 
 	init_w, init_h, init_x, init_y: i32 = 1200, 760, 0, 0
 	init_has_pos, init_max := false, false
@@ -973,6 +1053,9 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	if !smoke && init_has_pos {
 		_ = sdl3.SetWindowPosition(window, c.int(init_x), c.int(init_y))
 	}
+	when STARTUP_TIMING {
+		t_win_create := st_qpc()
+	}
 
 	host, host_ok := platform.d3d11_host_init(window)
 	if !host_ok {
@@ -987,6 +1070,9 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		return false
 	}
 	defer ui.backend_destroy(&backend)
+	when STARTUP_TIMING {
+		t_d3d11 := st_qpc()
+	}
 
 	asset_dir := resolve_asset_dir(base_ok ? base : "", context.temp_allocator)
 	ctx, ctx_ok := ui.init(&backend, ui.THEME_CUI_DARK, asset_dir, 2048)
@@ -995,6 +1081,9 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		return false
 	}
 	defer ui.destroy(&ctx)
+	when STARTUP_TIMING {
+		t_ui_init := st_qpc()
+	}
 
 	ui.update_window_metrics(&ctx, window)
 
@@ -1065,6 +1154,11 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 			thread.join(app_s.bg_init_thread)
 			thread.destroy(app_s.bg_init_thread)
 			app_s.bg_init_thread = nil
+		}
+		if app_s.ffmpeg_init_thread != nil {
+			thread.join(app_s.ffmpeg_init_thread)
+			thread.destroy(app_s.ffmpeg_init_thread)
+			app_s.ffmpeg_init_thread = nil
 		}
 		if app_s.fw_thread != nil {
 			thread.join(app_s.fw_thread)
@@ -1234,17 +1328,36 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	last_cursor_mode := -1
 
 	ops.diag_log_event(&app_s.diag_logger, "app_start", fmt.tprintf("v%s", ops.APP_VERSION))
+	when STARTUP_TIMING {
+		t_app_start := st_qpc()
+		ops.diag_log_event(&app_s.diag_logger, "startup_timing",
+			fmt.tprintf("phase=pre_show sdl_ms=%.1f cfg_ms=%.1f win_ms=%.1f d3d11_ms=%.1f ui_ms=%.1f rest_ms=%.1f total_ms=%.1f",
+				st_ms(t_run_start, t_sdl_init, st_freq),
+				st_ms(t_sdl_init, t_cfg_load, st_freq),
+				st_ms(t_cfg_load, t_win_create, st_freq),
+				st_ms(t_win_create, t_d3d11, st_freq),
+				st_ms(t_d3d11, t_ui_init, st_freq),
+				st_ms(t_ui_init, t_app_start, st_freq),
+				st_ms(t_run_start, t_app_start, st_freq)))
+		t_show_done: i64
+	}
 
 	freq := f64(sdl3.GetPerformanceFrequency())
 	prev_ticks := sdl3.GetPerformanceCounter()
 	main_wid := app_s.main_wid
 	if !smoke {
+		// Load datachannel.dll before ShowWindow so its Loader Lock / DllMain never stalls the visible UI.
+		when STARTUP_TIMING { t_rtc0 := st_qpc() }
+		app_s.rtc_ok = net.rtc_ensure_loaded()
+		when STARTUP_TIMING { t_rtc1 := st_qpc() }
+
 		// Pre-render 1 layout settle frame without VSync while hidden, then show/maximize and present.
 		ui.sync_window_theme(window, ctx.base_palette, ui.is_flush(&ctx), shape)
 		ui.paint_window_background(window, ctx.base_palette.bg_0)
 		app_s.in_render = true
 		render_frame(&app_s, &ctx, 1.0 / 60.0, 0.0, false)
 		app_s.in_render = false
+		when STARTUP_TIMING { t_pre_render := st_qpc() }
 		if init_max {
 			_ = sdl3.MaximizeWindow(window)
 		}
@@ -1255,10 +1368,12 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 			_ = sdl3.SyncWindow(window)
 		}
 		app_s.tb_maximized = (.MAXIMIZED in sdl3.GetWindowFlags(window))
+		when STARTUP_TIMING { t_show := st_qpc(); t_show_done = t_show }
 		app_s.in_render = true
 		render_frame(&app_s, &ctx, 1.0 / 60.0, 2.0 / 60.0)
 		app_s.in_render = false
 		prev_ticks = sdl3.GetPerformanceCounter()
+		when STARTUP_TIMING { t_first_present := st_qpc() }
 		_ = ui.install_live_resize(&app_s.live_resize_hook, window, &ctx, on_main_live_resize, &app_s)
 
 		// Migrate legacy data/firewall-state.json and data/updates/last_check.txt into config.toml
@@ -1280,8 +1395,11 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 		}
 		start_firewall_check(&app_s, fw_auto_check)
 
-		// Defer heavy DLL loading (114 MB avcodec-63.dll), rtcPreload, GPU enum, legacy cleanup,
-		// firewall check, and update check until AFTER the window is visible and painted.
+		// Register FFmpeg base dir for on-demand loading (avutil/avcodec/swscale stay unloaded
+		// until the user watches or shares a stream, saving ~114 MB RAM when idle).
+		media.ffmpeg_set_base_dir(len(app_s.exe_dir_path) > 0 ? app_s.exe_dir_path : ".")
+
+		// Run legacy cleanup in the background on startup.
 		Bg_Init_Job :: struct {
 			app_s:           ^App_State,
 			base_dir:        string,
@@ -1303,14 +1421,13 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 				delete(j.data_dir)
 				free(j)
 			}
-			ops.cleanup_legacy_rust_install(j.base_dir, j.data_dir, j.migrated_legacy)
-			ff_err, ff_ok := media.ffmpeg_init_from_base(j.base_dir)
-			ops.diag_log_event(&j.app_s.diag_logger, "ffmpeg_init", fmt.tprintf("ok=%v err=%s", ff_ok, ff_err))
-			_ = net.rtc_ensure_loaded()
-			gpus := media.enumerate_gpus(context.temp_allocator)
-			for g in gpus {
-				ops.diag_log_event(&j.app_s.diag_logger, "hardware_adapter", fmt.tprintf("adapter=%d vendor=0x%04X device=0x%04X luid=%d driver=%d name=%s", g.index, g.vendor, g.device, g.luid, g.driver, g.name))
+			when STARTUP_TIMING {
+				bg_t0 := st_qpc()
+				bg_freq: win.LARGE_INTEGER
+				win.QueryPerformanceFrequency(&bg_freq)
 			}
+			ops.cleanup_legacy_rust_install(j.base_dir, j.data_dir, j.migrated_legacy)
+			when STARTUP_TIMING { ops.diag_log_event(&j.app_s.diag_logger, "startup_timing", fmt.tprintf("phase=bg_cleanup ms=%.1f", st_ms(bg_t0, st_qpc(), i64(bg_freq)))) }
 			ev := sdl3.Event{type = .USER}
 			_ = sdl3.PushEvent(&ev)
 		})
@@ -1318,6 +1435,17 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 			ops.updater_set_preview_available(&app_s.updater, "0.15.0")
 		} else {
 			ops.updater_check_async(&app_s.updater, true)
+		}
+		when STARTUP_TIMING {
+			t_post_show := st_qpc()
+			ops.diag_log_event(&app_s.diag_logger, "startup_timing",
+				fmt.tprintf("phase=show rtc_ms=%.1f pre_render_ms=%.1f show_ms=%.1f first_present_ms=%.1f post_show_ms=%.1f total_ms=%.1f",
+					st_ms(t_rtc0, t_rtc1, st_freq),
+					st_ms(t_rtc1, t_pre_render, st_freq),
+					st_ms(t_pre_render, t_show, st_freq),
+					st_ms(t_show, t_first_present, st_freq),
+					st_ms(t_first_present, t_post_show, st_freq),
+					st_ms(t_run_start, t_post_show, st_freq)))
 		}
 	}
 	defer if !smoke {
@@ -1375,11 +1503,26 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 	return h
 }
 
+	when STARTUP_TIMING {
+		st_loop_iter := 0
+		st_saw_click := false
+	}
+
 	for app_s.running {
+		when STARTUP_TIMING {
+			t_iter0 := st_qpc()
+			st_waited := false
+			st_ev_count := 0
+			if st_loop_iter == 0 && !smoke {
+				ops.diag_log_event(&app_s.diag_logger, "startup_timing",
+					fmt.tprintf("phase=loop_enter after_show_ms=%.1f", st_ms(t_show_done, t_iter0, st_freq)))
+			}
+		}
 		event: sdl3.Event
 		got_event := false
 		if !ctx.is_animating && app_s.idle_frames >= 2 && !has_active_media(&app_s) {
 			got_event = sdl3.WaitEventTimeout(&event, 100)
+			when STARTUP_TIMING { st_waited = true }
 			if !got_event {
 				prev_sig := idle_poll_signature(&app_s)
 				poll_app_state(&app_s)
@@ -1395,8 +1538,17 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 		} else {
 			got_event = sdl3.PollEvent(&event)
 		}
+		when STARTUP_TIMING { t_after_wait := st_qpc() }
 
 		for got_event {
+			when STARTUP_TIMING {
+				st_ev_count += 1
+				if !st_saw_click && event.type == .MOUSE_BUTTON_DOWN && !smoke {
+					st_saw_click = true
+					ops.diag_log_event(&app_s.diag_logger, "startup_timing",
+						fmt.tprintf("phase=first_click after_show_ms=%.1f", st_ms(t_show_done, st_qpc(), st_freq)))
+				}
+			}
 			app_s.idle_frames = 0
 			if detached_handle_sdl_event(&app_s, &event) {
 				got_event = sdl3.PollEvent(&event)
@@ -1451,6 +1603,7 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 			got_event = sdl3.PollEvent(&event)
 		}
 		if !app_s.running { break }
+		when STARTUP_TIMING { t_after_events := st_qpc() }
 
 		now_ticks := sdl3.GetPerformanceCounter()
 		dt := f32(f64(now_ticks - prev_ticks) / freq)
@@ -1462,6 +1615,21 @@ idle_poll_signature :: proc(app_s: ^App_State) -> u64 {
 		sync_main_fullscreen(&app_s, &ctx, &backend, window)
 		render_detached_windows(&app_s, dt, now_s)
 		app_s.in_render = false
+		when STARTUP_TIMING {
+			t_after_render := st_qpc()
+			after_show := st_ms(t_show_done, t_after_render, st_freq)
+			if !smoke && after_show <= 15000.0 {
+				wait_ms := st_ms(t_iter0, t_after_wait, st_freq)
+				ev_ms := st_ms(t_after_wait, t_after_events, st_freq)
+				rend_ms := st_ms(t_after_events, t_after_render, st_freq)
+				if st_loop_iter < 3 || (!st_waited && wait_ms >= 80.0) || ev_ms >= 80.0 || rend_ms >= 80.0 {
+					ops.diag_log_event(&app_s.diag_logger, "startup_timing",
+						fmt.tprintf("phase=frame iter=%d after_show_ms=%.1f waited=%v wait_ms=%.1f ev_ms=%.1f render_ms=%.1f evs=%d",
+							st_loop_iter, after_show, st_waited, wait_ms, ev_ms, rend_ms, st_ev_count))
+				}
+			}
+			st_loop_iter += 1
+		}
 
 		cursor_mode := 0
 		if ctx.want_resize_ew {

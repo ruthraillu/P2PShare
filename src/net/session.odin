@@ -81,6 +81,7 @@ Member_Snapshot :: struct {
 	width:           u32,
 	height:          u32,
 	codec:           string,
+	version:         string,
 	connected:       bool,
 	watching:        bool,
 	path_version:    string,
@@ -161,6 +162,7 @@ Remote_Member_Wire :: struct {
 	width:   u32    `json:"width"`,
 	height:  u32    `json:"height"`,
 	codec:   string `json:"codec"`,
+	version: string `json:"version"`,
 }
 
 Welcome_Msg :: struct {
@@ -365,6 +367,7 @@ session_destroy :: proc(s: ^Session) {
 		delete(m.session, alloc)
 		delete(m.name, alloc)
 		delete(m.codec, alloc)
+		delete(m.version, alloc)
 	}
 	delete(s.members)
 	for k in s.watching { delete(k, alloc) }
@@ -529,6 +532,7 @@ session_leave :: proc(s: ^Session) {
 		delete(m.session, s.allocator)
 		delete(m.name, s.allocator)
 		delete(m.codec, s.allocator)
+		delete(m.version, s.allocator)
 	}
 	clear(&s.members)
 	for k in s.viewers { delete(k, s.allocator) }
@@ -623,6 +627,7 @@ session_poll_snapshot :: proc(s: ^Session, allocator := context.allocator) -> Se
 			width   = m.width,
 			height  = m.height,
 			codec   = strings.clone(m.codec, allocator),
+			version = strings.clone(m.version, allocator),
 			watching = m.id in s.watching,
 		}
 		if p, found := s.peers[m.id]; found {
@@ -716,6 +721,7 @@ destroy_session_snapshot :: proc(snap: ^Session_Snapshot, allocator := context.a
 		delete(m.id, allocator)
 		delete(m.name, allocator)
 		delete(m.codec, allocator)
+		delete(m.version, allocator)
 		delete(m.path_version, allocator)
 		for v in m.viewers { delete(v, allocator) }
 		delete(m.viewers, allocator)
@@ -2474,6 +2480,7 @@ reconcile_roster :: proc(s: ^Session, gen: u64, members: []Remote_Member_Wire) {
 		delete(m.session, alloc)
 		delete(m.name, alloc)
 		delete(m.codec, alloc)
+		delete(m.version, alloc)
 	}
 	clear(&s.members)
 	for m in members {
@@ -2485,6 +2492,7 @@ reconcile_roster :: proc(s: ^Session, gen: u64, members: []Remote_Member_Wire) {
 			width   = m.width,
 			height  = m.height,
 			codec   = strings.clone(m.codec, alloc),
+			version = strings.clone(m.version, alloc),
 		})
 	}
 

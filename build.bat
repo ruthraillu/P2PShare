@@ -16,6 +16,13 @@ if /I "%~1"=="debug" (
     set "BUILD_FLAGS=-debug -linker:lld"
 )
 
+if /I "%STARTUP_TIMING%"=="1" (
+    set "BUILD_FLAGS=%BUILD_FLAGS% -define:STARTUP_TIMING=true"
+)
+if /I "%STARTUP_TIMING%"=="true" (
+    set "BUILD_FLAGS=%BUILD_FLAGS% -define:STARTUP_TIMING=true"
+)
+
 if not exist shaders mkdir shaders
 if not exist shaders\rect_sdf_vs.dxbc (
     if exist "%CUSTOMUI_DIR%\shaders\rect_sdf_vs.dxbc" (

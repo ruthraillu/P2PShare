@@ -68,20 +68,23 @@ _ff_init_mu: sync.Mutex
 _ff_init_done: bool
 @(private)
 _ff_init_ok: bool
+@(private)
+_ff_base_dir: [1024]u8
+@(private)
+_ff_base_len: int
 
-ffmpeg_is_ready :: proc() -> bool {
-	return sync.atomic_load(&_ff_init_ok)
-}
-
-ffmpeg_wait_ready :: proc() -> bool {
+ffmpeg_set_base_dir :: proc(base_dir: string) {
 	sync.mutex_lock(&_ff_init_mu)
 	defer sync.mutex_unlock(&_ff_init_mu)
-	return _ff_init_ok
+	n := min(len(base_dir), len(_ff_base_dir))
+	if n > 0 {
+		copy(_ff_base_dir[:n], base_dir[:n])
+	}
+	_ff_base_len = n
 }
 
-ffmpeg_init_from_base :: proc(base_dir: string) -> (err_msg: string, ok: bool) {
-	sync.mutex_lock(&_ff_init_mu)
-	defer sync.mutex_unlock(&_ff_init_mu)
+@(private)
+ffmpeg_init_locked :: proc(base_dir: string) -> (err_msg: string, ok: bool) {
 	if _ff_init_done { return "", _ff_init_ok }
 	abs_base, aerr := filepath.abs(base_dir, context.temp_allocator)
 	if aerr != nil {
@@ -109,4 +112,23 @@ ffmpeg_init_from_base :: proc(base_dir: string) -> (err_msg: string, ok: bool) {
 	}
 	sync.atomic_store(&_ff_init_ok, true)
 	return "", true
+}
+
+ffmpeg_is_ready :: proc() -> bool {
+	return sync.atomic_load(&_ff_init_ok)
+}
+
+ffmpeg_wait_ready :: proc() -> bool {
+	sync.mutex_lock(&_ff_init_mu)
+	defer sync.mutex_unlock(&_ff_init_mu)
+	if !_ff_init_done && _ff_base_len > 0 {
+		_, _ = ffmpeg_init_locked(string(_ff_base_dir[:_ff_base_len]))
+	}
+	return _ff_init_ok
+}
+
+ffmpeg_init_from_base :: proc(base_dir: string) -> (err_msg: string, ok: bool) {
+	sync.mutex_lock(&_ff_init_mu)
+	defer sync.mutex_unlock(&_ff_init_mu)
+	return ffmpeg_init_locked(base_dir)
 }

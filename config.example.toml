@@ -1,5 +1,5 @@
 # P2PShare defaults. Restart the app after manually editing config.toml.
-config_version = 2
+config_version = 3
 # Optional UI language. Unset until the first-run language choice.
 # language = "en"  # en or pt-BR
 
@@ -35,7 +35,7 @@ encoder = "auto"
 software_encode_threads = 2
 # Windows software decoder and hardware decoder fallback threads (1..8 or "auto").
 software_decode_threads = "auto"
-# Video bitrate in kilobits per second (100..50000).
+# Video bitrate in kilobits per second (1000..50000 in 1000 kbps / 1 Mbps steps).
 bitrate_kbps = 8000
 # Target frame rate (1..120).
 fps = 60
