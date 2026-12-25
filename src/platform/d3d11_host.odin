@@ -196,8 +196,6 @@ d3d11_create_window_swapchain :: proc(host: ^D3D11_Host, window: ^sdl3.Window) -
 	}
 	defer factory->Release()
 
-	// Blt-model DISCARD presents into the HWND redirection surface so DWM synchronizes
-	// geometry and backbuffer pixels atomically during live resize (avoids FLIP lag/gaps).
 	sc_desc := dxgi.SWAP_CHAIN_DESC1{
 		Width       = u32(pw),
 		Height      = u32(ph),
@@ -205,8 +203,8 @@ d3d11_create_window_swapchain :: proc(host: ^D3D11_Host, window: ^sdl3.Window) -
 		SampleDesc  = {Count = 1, Quality = 0},
 		BufferUsage = {.RENDER_TARGET_OUTPUT},
 		BufferCount = 2,
-		Scaling     = .STRETCH,
-		SwapEffect  = .DISCARD,
+		Scaling     = .NONE,
+		SwapEffect  = .FLIP_DISCARD,
 		AlphaMode   = .UNSPECIFIED,
 	}
 	if factory->CreateSwapChainForHwnd((^dxgi.IUnknown)(host.device), hwnd, &sc_desc, nil, nil, &swapchain) < 0 || swapchain == nil {
