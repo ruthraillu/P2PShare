@@ -2795,26 +2795,30 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 									}
 								}
 							}
-							add_psig := ui.icon_button(ctx, "##sh_preset_add", ui.ICON_PLUS, app_s.preset_creating ? .Primary : .Secondary, m.control_h)
-							if ui.hovering(add_psig) { ui.tooltip(ctx, add_psig.key, config.tr(lang, .Preset_New_Tip)) }
-							if ui.clicked(add_psig) {
-								app_s.preset_creating = !app_s.preset_creating
+							can_delete_preset := matched_preset >= 0 && len(app_s.cfg.stream_presets) > 1
+							if !can_delete_preset && app_s.preset_del_confirm_open {
 								app_s.preset_del_confirm_open = false
-								if app_s.preset_creating {
-									ui.line_edit_set(&app_s.preset_name_input, "")
-								}
 							}
-							if matched_preset >= 0 && len(app_s.cfg.stream_presets) > 1 {
-								del_psig := ui.icon_button(ctx, "##sh_preset_del", ui.ICON_TRASH_2, app_s.preset_del_confirm_open ? .Secondary : .Ghost, m.control_h)
-								if ui.hovering(del_psig) { ui.tooltip(ctx, del_psig.key, config.tr(lang, .Preset_Delete_Tip)) }
-								if ui.clicked(del_psig) {
+							if ui.button_group(ctx, "##sh_preset_actions") {
+								add_psig := ui.icon_button(ctx, "##sh_preset_add", ui.ICON_PLUS, app_s.preset_creating ? .Primary : .Secondary, m.control_h)
+								if ui.hovering(add_psig) { ui.tooltip(ctx, add_psig.key, config.tr(lang, .Preset_New_Tip)) }
+								if ui.clicked(add_psig) {
+									app_s.preset_creating = !app_s.preset_creating
+									app_s.preset_del_confirm_open = false
+									if app_s.preset_creating {
+										ui.line_edit_set(&app_s.preset_name_input, "")
+									}
+								}
+								ui.push_disabled(ctx, !can_delete_preset)
+								del_psig := ui.icon_button(ctx, "##sh_preset_del", ui.ICON_TRASH_2, app_s.preset_del_confirm_open ? .Destructive : .Secondary, m.control_h)
+								ui.pop_disabled(ctx)
+								if can_delete_preset && ui.hovering(del_psig) { ui.tooltip(ctx, del_psig.key, config.tr(lang, .Preset_Delete_Tip)) }
+								if can_delete_preset && ui.clicked(del_psig) {
 									app_s.preset_del_anchor_key = del_psig.key
 									app_s.preset_del_confirm_open = !app_s.preset_del_confirm_open
 									app_s.preset_creating = false
 									app_s.open_select_key = 0
 								}
-							} else if app_s.preset_del_confirm_open {
-								app_s.preset_del_confirm_open = false
 							}
 						}
 
@@ -2895,8 +2899,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							apply_live_stream_settings(app_s)
 						}
 
-						ui.section_label(ctx, config.tr(lang, .Bitrate_Upper))
-						if ui.slider(ctx, "##sh_btr", "", &app_s.bitrate_f, 1, 50, " Mbps", 0) {
+						if ui.slider(ctx, "##sh_btr", config.tr(lang, .Bitrate_Upper), &app_s.bitrate_f, 1, 50, " Mbps", 0, wheel_step = 1) {
 							mbps := clamp(int(math.round(f64(app_s.bitrate_f))), 1, 50)
 							app_s.bitrate_f = f32(mbps)
 							app_s.cfg.stream.bitrate_kbps = u32(mbps) * 1000
@@ -3009,10 +3012,9 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 
 					case 2:
 						// Tab 2: Playback (Buffer in 100 ms steps + Reset, no predefined quick buttons)
-						ui.section_label(ctx, config.tr(lang, .Playback_Buffer_Upper))
-						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Bottom}, layoutDirection = .LeftToRight}}) {
 							if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
-								if ui.slider(ctx, "##sh_buf", "", &app_s.buffer_ms_f, 0, 1000, " ms", 0) {
+								if ui.slider(ctx, "##sh_buf", config.tr(lang, .Playback_Buffer_Upper), &app_s.buffer_ms_f, 0, 1000, " ms", 0, wheel_step = 100) {
 									snapped := clamp(int(math.round(f64(app_s.buffer_ms_f) / 100.0)) * 100, 0, 1000)
 									app_s.buffer_ms_f = f32(snapped)
 									app_s.cfg.playback.buffer_ms = u32(snapped)
@@ -3036,20 +3038,34 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 
 		ui.hairline(ctx, 0)
 		if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
-			if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_cancel", config.tr(lang, .Cancel)), .Ghost)) {
 				app_s.active_dialog = .None
 			}
+			if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
 
 			settings_changed := app_s.cfg.stream != app_s.share_init_stream ||
 				app_s.cfg.audio != app_s.share_init_audio ||
 				app_s.cfg.playback != app_s.share_init_playback ||
 				app_s.cfg.audio_exclusions.enabled != app_s.share_init_excl_enabled
 
-			ui.push_disabled(ctx, !settings_changed)
-			save_sig := ui.button(ctx, fmt.tprintf("%s##sh_save", config.tr(lang, .Save_Settings)), settings_changed ? .Secondary : .Ghost)
-			ui.pop_disabled(ctx)
-			if settings_changed && ui.clicked(save_sig) {
+			pub_active := app.video_publisher_stats(&app_s.publisher, context.temp_allocator).active
+			has_selected_source := (app_s.picker_tab == 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.cfg.share_groups)) ||
+				(app_s.picker_tab != 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.picker_sources))
+			btn_lbl := (pub_active && has_selected_source) ? config.tr(lang, .Switch_Screen) : config.tr(lang, .Start_Sharing)
+
+			save_clicked := false
+			go_clicked := false
+			if ui.button_group(ctx, "##sh_footer_grp") {
+				ui.push_disabled(ctx, !settings_changed)
+				save_sig := ui.button(ctx, fmt.tprintf("%s##sh_save", config.tr(lang, .Save)), .Secondary, ui.ICON_DOWNLOAD)
+				ui.pop_disabled(ctx)
+				save_clicked = settings_changed && ui.clicked(save_sig)
+
+				go_sig := ui.button(ctx, fmt.tprintf("%s##sh_go", btn_lbl), .Secondary, ui.ICON_MONITOR)
+				go_clicked = ui.clicked(go_sig)
+			}
+
+			if save_clicked {
 				persist_config_now(app_s)
 				apply_live_stream_settings(app_s)
 				app_s.share_init_stream = app_s.cfg.stream
@@ -3059,26 +3075,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				app_s.active_dialog = .None
 			}
 
-			pub_active := app.video_publisher_stats(&app_s.publisher, context.temp_allocator).active
-			has_selected_source := (app_s.picker_tab == 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.cfg.share_groups)) ||
-				(app_s.picker_tab != 2 && app_s.selected_source_idx >= 0 && app_s.selected_source_idx < len(app_s.picker_sources))
-			btn_lbl := (pub_active && has_selected_source) ? config.tr(lang, .Switch_Screen) : config.tr(lang, .Start_Sharing)
-
-			// Outline-style subtle highlight for Start Stream: neutral background, slightly lighter border/text/icon.
-			lerp_c :: proc(a, b: [4]f32, t: f32) -> [4]f32 {
-				return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t}
-			}
-			orig_p := ctx.base_palette
-			hi_p := orig_p
-			is_dark := orig_p.bg_0.r < 0.5
-			hi_target := is_dark ? [4]f32{1, 1, 1, 1} : [4]f32{0, 0, 0, 1}
-			hi_p.secondary_btn_border = lerp_c(orig_p.secondary_btn_border, orig_p.text_primary, 0.55)
-			hi_p.text_primary = lerp_c(orig_p.text_primary, hi_target, 0.45)
-			ui.set_palette(ctx, hi_p)
-			go_sig := ui.button(ctx, fmt.tprintf("%s##sh_go", btn_lbl), .Secondary, ui.ICON_MONITOR)
-			ui.set_palette(ctx, orig_p)
-
-			if ui.clicked(go_sig) {
+			if go_clicked {
 				persist_config_now(app_s)
 				if has_selected_source {
 					app_s.stream_bitrate_dirty = false

@@ -359,7 +359,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Codec_Upper:             return "CODEC"
 	case .Encoder_Upper:           return pt ? "CODIFICADOR" : "ENCODER"
 	case .Playback_Buffer_Upper:   return pt ? "BUFFER DE REPRODUÇÃO" : "PLAYBACK BUFFER"
-	case .Playback_Buffer_Hint:    return pt ? "0–1000 ms (passos de 100 ms) · adiciona atraso para suavizar micro-engasgos." : "0–1000 ms (100 ms steps) · adds receive delay to absorb brief stutters."
+	case .Playback_Buffer_Hint:    return pt ? "Adiciona atraso para suavizar micro-engasgos." : "Adds receive delay to absorb brief stutters."
 	case .Reset:                   return pt ? "Zerar" : "Reset"
 	case .Share_Audio_Label:       return pt ? "Compartilhar áudio" : "Share audio"
 	case .Show_Cursor_Label:       return pt ? "Mostrar cursor do mouse" : "Show mouse pointer"
