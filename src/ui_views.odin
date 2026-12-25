@@ -3011,26 +3011,49 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						}
 
 					case 2:
-						// Tab 2: Playback (Buffer in 100 ms steps + Reset, no predefined quick buttons)
-						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Bottom}, layoutDirection = .LeftToRight}}) {
-							if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
-								if ui.slider(ctx, "##sh_buf", config.tr(lang, .Playback_Buffer_Upper), &app_s.buffer_ms_f, 0, 1000, " ms", 0, wheel_step = 100) {
-									snapped := clamp(int(math.round(f64(app_s.buffer_ms_f) / 100.0)) * 100, 0, 1000)
-									app_s.buffer_ms_f = f32(snapped)
-									app_s.cfg.playback.buffer_ms = u32(snapped)
-									net.session_set_playback_delay_ms(&app_s.session, app_s.cfg.playback.buffer_ms)
-									mixer_buf := app_s.cfg.playback.buffer_ms > 0 ? u32(10) : max(app_s.cfg.audio.playback_buffer_ms, u32(30))
-									app.audio_runtime_set_buffer_ms(&app_s.audio_rt, mixer_buf)
+						// Tab 2: Playback (Buffer in 100 ms steps; custom header with hover hint + inline reset over full-width track)
+						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = u16(max(math.round(4 * m.scale), 2)), layoutDirection = .TopToBottom}}) {
+							if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+								buf_lbl_key, _ := ui.key_from_string("##sh_buf_lbl")
+								buf_lbl_sig := ui.signal_from_key(ctx, buf_lbl_key)
+								if clay.UI(ui.clay_id(buf_lbl_key))({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}}}) {
+									clay.TextDynamic(config.tr(lang, .Playback_Buffer_Upper), clay.TextElementConfig{
+										textColor = p.text_secondary,
+										fontSize  = m.font_size_sm,
+									})
+								}
+								if ui.hovering(buf_lbl_sig) {
+									ui.tooltip(ctx, buf_lbl_key, config.tr(lang, .Playback_Buffer_Hint))
+								}
+								if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
+								clay.TextDynamic(fmt.tprintf("%d ms", app_s.cfg.playback.buffer_ms), clay.TextElementConfig{
+									textColor = p.text_primary,
+									fontId    = ui.FONT_ID_MONO,
+									fontSize  = m.font_size_md,
+								})
+								has_buf := app_s.cfg.playback.buffer_ms > 0
+								ui.push_disabled(ctx, !has_buf)
+								rst_sig := ui.icon_button(ctx, "##sh_buf_rst", ui.ICON_REFRESH_CW, .Ghost, math.round(20 * m.scale))
+								ui.pop_disabled(ctx)
+								if has_buf && ui.hovering(rst_sig) {
+									ui.tooltip(ctx, rst_sig.key, config.tr(lang, .Reset))
+								}
+								if has_buf && ui.clicked(rst_sig) {
+									app_s.buffer_ms_f = 0
+									app_s.cfg.playback.buffer_ms = 0
+									net.session_set_playback_delay_ms(&app_s.session, 0)
+									app.audio_runtime_set_buffer_ms(&app_s.audio_rt, max(app_s.cfg.audio.playback_buffer_ms, u32(30)))
 								}
 							}
-							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_buf_rst", config.tr(lang, .Reset)), .Secondary)) {
-								app_s.buffer_ms_f = 0
-								app_s.cfg.playback.buffer_ms = 0
-								net.session_set_playback_delay_ms(&app_s.session, 0)
-								app.audio_runtime_set_buffer_ms(&app_s.audio_rt, max(app_s.cfg.audio.playback_buffer_ms, u32(30)))
+							if ui.slider(ctx, "##sh_buf", "", &app_s.buffer_ms_f, 0, 1000, " ms", 0, wheel_step = 100, show_header = false) {
+								snapped := clamp(int(math.round(f64(app_s.buffer_ms_f) / 100.0)) * 100, 0, 1000)
+								app_s.buffer_ms_f = f32(snapped)
+								app_s.cfg.playback.buffer_ms = u32(snapped)
+								net.session_set_playback_delay_ms(&app_s.session, app_s.cfg.playback.buffer_ms)
+								mixer_buf := app_s.cfg.playback.buffer_ms > 0 ? u32(10) : max(app_s.cfg.audio.playback_buffer_ms, u32(30))
+								app.audio_runtime_set_buffer_ms(&app_s.audio_rt, mixer_buf)
 							}
 						}
-						clay.TextDynamic(config.tr(lang, .Playback_Buffer_Hint), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
 					}
 				}
 			}
