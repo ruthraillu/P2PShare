@@ -119,6 +119,53 @@ shape_idx_to_str :: proc(idx: int) -> string {
 	}
 }
 
+init_available_encoders :: proc(app_s: ^App_State) {
+	if app_s == nil { return }
+	has_nv, has_amd, has_intel := platform.detect_gpu_vendors()
+	n := 0
+	if has_nv {
+		app_s.available_encoders[n] = .Nvenc
+		n += 1
+	}
+	if has_amd {
+		app_s.available_encoders[n] = .Amf
+		n += 1
+	}
+	if has_intel {
+		app_s.available_encoders[n] = .Qsv
+		n += 1
+	}
+	app_s.available_encoders[n] = .Software
+	n += 1
+	app_s.available_encoder_count = n
+
+	best := app_s.available_encoders[0]
+	enc_ok := false
+	for i := 0; i < n; i += 1 {
+		if app_s.available_encoders[i] == app_s.cfg.stream.encoder {
+			enc_ok = true
+			break
+		}
+	}
+	if !enc_ok {
+		app_s.cfg.stream.encoder = best
+	}
+	if len(app_s.cfg.stream_presets) > 0 && app_s.cfg.stream_presets[0].name == "Default" {
+		app_s.cfg.stream_presets[0].encoder = best
+	}
+}
+
+encoder_backend_label :: proc(enc: config.Encoder_Backend) -> string {
+	switch enc {
+	case .Nvenc:    return "NVIDIA NVENC"
+	case .Amf:      return "AMD AMF"
+	case .Qsv:      return "Intel QSV"
+	case .Software: return "Software"
+	case .Auto:     return "Auto"
+	}
+	return "Software"
+}
+
 sync_ui_from_config :: proc(app_s: ^App_State) {
 	app_s.lang_idx = app_s.cfg.language == .Pt_Br ? 1 : 0
 	switch app_s.cfg.stream.codec {
@@ -126,12 +173,12 @@ sync_ui_from_config :: proc(app_s: ^App_State) {
 	case .Hevc: app_s.codec_idx = 1
 	case .Auto: app_s.codec_idx = 2
 	}
-	switch app_s.cfg.stream.encoder {
-	case .Auto:     app_s.enc_idx = 0
-	case .Nvenc:    app_s.enc_idx = 1
-	case .Amf:      app_s.enc_idx = 2
-	case .Qsv:      app_s.enc_idx = 3
-	case .Software: app_s.enc_idx = 4
+	app_s.enc_idx = 0
+	for i := 0; i < app_s.available_encoder_count; i += 1 {
+		if app_s.available_encoders[i] == app_s.cfg.stream.encoder {
+			app_s.enc_idx = i
+			break
+		}
 	}
 	if app_s.cfg.stream.width == 0 && app_s.cfg.stream.height == 0 {
 		app_s.res_idx = 0
@@ -2774,8 +2821,9 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							}
 						}
 						preset_opts := make([dynamic]string, context.temp_allocator)
-						for sp in app_s.cfg.stream_presets {
-							append(&preset_opts, sp.name)
+						for sp, pi in app_s.cfg.stream_presets {
+							disp := (pi == 0 && sp.name == "Default") ? config.tr(lang, .Preset_Default) : sp.name
+							append(&preset_opts, disp)
 						}
 						custom_idx := len(preset_opts)
 						if matched_preset < 0 {
@@ -2788,6 +2836,9 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 								if ui.select(ctx, "##sh_preset", preset_opts[:], &sel_preset, &app_s.open_select_key, full_width = true) {
 									if sel_preset >= 0 && sel_preset < len(app_s.cfg.stream_presets) {
 										config.apply_stream_preset(&app_s.cfg.stream, app_s.cfg.stream_presets[sel_preset])
+										if app_s.cfg.stream.encoder == .Auto && app_s.available_encoder_count > 0 {
+											app_s.cfg.stream.encoder = app_s.available_encoders[0]
+										}
 										app_s.preset_del_confirm_open = false
 										sync_ui_from_config(app_s)
 										apply_live_stream_settings(app_s)
@@ -2795,7 +2846,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 									}
 								}
 							}
-							can_delete_preset := matched_preset >= 0 && len(app_s.cfg.stream_presets) > 1
+							can_delete_preset := matched_preset > 0 && matched_preset < len(app_s.cfg.stream_presets)
 							if !can_delete_preset && app_s.preset_del_confirm_open {
 								app_s.preset_del_confirm_open = false
 							}
@@ -2932,15 +2983,15 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						}
 
 						ui.section_label(ctx, config.tr(lang, .Encoder_Upper))
-						if ui.select(ctx, "##sh_enc", []string{"Auto", "NVIDIA NVENC", "AMD AMF", "Intel QSV", "Software"}, &app_s.enc_idx, &app_s.open_select_key, full_width = true) {
-							switch app_s.enc_idx {
-							case 0: app_s.cfg.stream.encoder = .Auto
-							case 1: app_s.cfg.stream.encoder = .Nvenc
-							case 2: app_s.cfg.stream.encoder = .Amf
-							case 3: app_s.cfg.stream.encoder = .Qsv
-							case 4: app_s.cfg.stream.encoder = .Software
+						enc_labels := make([]string, app_s.available_encoder_count, context.temp_allocator)
+						for i := 0; i < app_s.available_encoder_count; i += 1 {
+							enc_labels[i] = encoder_backend_label(app_s.available_encoders[i])
+						}
+						if ui.select(ctx, "##sh_enc", enc_labels, &app_s.enc_idx, &app_s.open_select_key, full_width = true) {
+							if app_s.enc_idx >= 0 && app_s.enc_idx < app_s.available_encoder_count {
+								app_s.cfg.stream.encoder = app_s.available_encoders[app_s.enc_idx]
+								apply_live_stream_settings(app_s)
 							}
-							apply_live_stream_settings(app_s)
 						}
 
 						ui.hairline(ctx, 0)

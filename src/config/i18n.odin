@@ -81,6 +81,7 @@ Tr_Key :: enum {
 	Share_Tab_Playback,
 	Presets_Upper,
 	Preset_Custom,
+	Preset_Default,
 	Preset_Name_Placeholder,
 	Preset_New_Tip,
 	Preset_Delete_Tip,
@@ -397,6 +398,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Share_Tab_Playback:      return pt ? "Reprodução" : "Playback"
 	case .Presets_Upper:           return "PRESETS"
 	case .Preset_Custom:           return pt ? "Personalizado" : "Custom"
+	case .Preset_Default:          return pt ? "Padrão" : "Default"
 	case .Preset_Name_Placeholder: return pt ? "Nome do preset..." : "Preset name..."
 	case .Preset_New_Tip:          return pt ? "Salvar como novo preset" : "Save as new preset"
 	case .Preset_Delete_Tip:       return pt ? "Excluir preset" : "Delete preset"

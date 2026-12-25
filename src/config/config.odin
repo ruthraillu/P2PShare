@@ -234,54 +234,14 @@ default_share_groups :: proc(allocator := context.allocator) -> [dynamic]Share_G
 default_stream_presets :: proc(allocator := context.allocator) -> [dynamic]Stream_Preset {
 	presets := make([dynamic]Stream_Preset, allocator)
 	append(&presets, Stream_Preset{
-		name                    = strings.clone("Balanced", allocator),
+		name                    = strings.clone("Default", allocator),
 		width                   = 1920,
 		height                  = 1080,
 		fps                     = 60,
 		bitrate_kbps            = 8000,
-		codec                   = .Avc,
-		encoder                 = .Auto,
-		sw_preset               = 2,
-		software_encode_threads = 2,
-	})
-	append(&presets, Stream_Preset{
-		name                    = strings.clone("Performance", allocator),
-		width                   = 1280,
-		height                  = 720,
-		fps                     = 60,
-		bitrate_kbps            = 4000,
-		codec                   = .Avc,
-		encoder                 = .Auto,
-		sw_preset               = 1,
-		software_encode_threads = 2,
-	})
-	append(&presets, Stream_Preset{
-		name                    = strings.clone("Quality", allocator),
-		width                   = 2560,
-		height                  = 1440,
-		fps                     = 60,
-		bitrate_kbps            = 16000,
-		codec                   = .Hevc,
-		encoder                 = .Auto,
-		sw_preset               = 2,
-		software_encode_threads = 2,
-	})
-	append(&presets, Stream_Preset{
-		name                    = strings.clone("Text & Browser", allocator),
-		width                   = 0,
-		height                  = 0,
-		fps                     = 30,
-		bitrate_kbps            = 10000,
 		codec                   = .Auto,
 		encoder                 = .Auto,
-		nvenc_preset            = 3,
-		nvenc_rc                = 0,
-		nvenc_aq                = true,
-		amf_quality             = 2,
-		amf_rc                  = 0,
-		amf_preanalysis         = true,
-		qsv_preset              = 2,
-		sw_preset               = 3,
+		sw_preset               = 2,
 		software_encode_threads = 2,
 	})
 	return presets
@@ -412,7 +372,7 @@ default_config :: proc(allocator := context.allocator) -> App_Config {
 		room_name                = strings.clone("", allocator),
 		theme                    = default_theme(allocator),
 		stream = {
-			codec                   = .Avc,
+			codec                   = .Auto,
 			encoder                 = .Auto,
 			software_encode_threads = 2,
 			software_decode_threads = 0,
@@ -1119,6 +1079,22 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 			mbps = 8
 		}
 		cfg.stream.bitrate_kbps = u32(mbps) * 1000
+		upgraded = true
+	}
+
+	// Ensure stock "Default" preset is always at index 0; drop legacy built-in preset names while keeping user presets.
+	if len(cfg.stream_presets) == 0 || cfg.stream_presets[0].name != "Default" {
+		migrated := default_stream_presets(allocator)
+		for &sp in cfg.stream_presets {
+			is_legacy_stock := sp.name == "Balanced" || sp.name == "Performance" || sp.name == "Quality" || sp.name == "Text & Browser" || sp.name == "Default"
+			if is_legacy_stock {
+				destroy_stream_preset(&sp, allocator)
+			} else {
+				append(&migrated, sp)
+			}
+		}
+		delete(cfg.stream_presets)
+		cfg.stream_presets = migrated
 		upgraded = true
 	}
 

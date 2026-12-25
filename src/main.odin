@@ -197,8 +197,10 @@ App_State :: struct {
 	open_select_key:     ui.Key,
 	signaling_revealed:  bool,
 	lang_idx:            int,
-	codec_idx:           int,
-	enc_idx:             int,
+	codec_idx:               int,
+	enc_idx:                 int,
+	available_encoders:      [4]config.Encoder_Backend,
+	available_encoder_count: int,
 	res_idx:             int,
 	fps_idx:             int,
 	prio_idx:            int,
@@ -1260,6 +1262,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	app.video_publisher_set_preview_enabled(&app_s.publisher, !app_s.local_preview_hidden)
 	app.thumbnails_init(&app_s.thumb_worker, &host)
 
+	init_available_encoders(&app_s)
 	sync_ui_from_config(&app_s)
 	init_themes_on_startup(&app_s, &ctx)
 	shape := current_shape_preset(&app_s)

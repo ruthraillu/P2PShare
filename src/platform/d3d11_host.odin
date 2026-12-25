@@ -29,6 +29,34 @@ D3D11_Host :: struct {
 	height:    i32,
 }
 
+detect_gpu_vendors :: proc() -> (has_nv, has_amd, has_intel: bool) {
+	factory: ^dxgi.IFactory1
+	if dxgi.CreateDXGIFactory1(dxgi.IFactory1_UUID, (^rawptr)(&factory)) < 0 || factory == nil {
+		return
+	}
+	defer factory->Release()
+
+	for i := u32(0); i < 16; i += 1 {
+		adapter: ^dxgi.IAdapter1
+		if factory->EnumAdapters1(i, &adapter) < 0 || adapter == nil {
+			break
+		}
+		desc: dxgi.ADAPTER_DESC1
+		if adapter->GetDesc1(&desc) >= 0 {
+			is_sw := (.SOFTWARE in desc.Flags) || desc.VendorId == 0x1414
+			if !is_sw {
+				switch desc.VendorId {
+				case 0x10DE: has_nv = true
+				case 0x1002: has_amd = true
+				case 0x8086: has_intel = true
+				}
+			}
+		}
+		adapter->Release()
+	}
+	return
+}
+
 d3d11_host_init :: proc(window: ^sdl3.Window) -> (D3D11_Host, bool) {
 	if window == nil {
 		return {}, false
