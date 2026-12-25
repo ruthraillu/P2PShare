@@ -317,9 +317,10 @@ video_encoder_open :: proc(
 	bitrate := c.int(stream.bitrate_kbps) * 1000
 	err_buf: [512]u8
 	enc_opts := FF_Encoder_Opts{
-		nvenc_preset    = c.int(clamp(stream.nvenc_preset, 0, 4)),
+		nvenc_preset    = c.int(clamp(stream.nvenc_preset, 0, 6)),
 		nvenc_rc        = c.int(clamp(stream.nvenc_rc, 0, 1)),
 		nvenc_aq        = c.int(stream.nvenc_aq ? 1 : 0),
+		nvenc_multipass = c.int(clamp(stream.nvenc_multipass, 0, 2)),
 		amf_quality     = c.int(clamp(stream.amf_quality, 0, 2)),
 		amf_rc          = c.int(clamp(stream.amf_rc, 0, 2)),
 		amf_preanalysis = c.int(stream.amf_preanalysis ? 1 : 0),

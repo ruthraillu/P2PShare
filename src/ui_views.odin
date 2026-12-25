@@ -2957,48 +2957,72 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							}
 						}
 
+						enc_tip_label :: proc(ctx: ^ui.Context, id, label, tip: string) {
+							m := ui.metrics(ctx)
+							p := ui.palette(ctx)
+							lk, _ := ui.key_from_string(id)
+							ls := ui.signal_from_key(ctx, lk)
+							if clay.UI(ui.clay_id(lk))({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}}}) {
+								clay.TextDynamic(label, clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+							}
+							if ui.hovering(ls) {
+								ui.tooltip(ctx, lk, tip)
+							}
+						}
+
 						switch app_s.cfg.stream.encoder {
 						case .Auto:
 						case .Nvenc:
-							clay.TextDynamic(config.tr(lang, .Encoder_Preset_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
-							nv_presets := [5]string{"P1 (Fastest)", "P2", "P3", "P4 (Balanced)", "P5 (Quality)"}
+							enc_tip_label(ctx, "##sh_nv_pre_lbl", config.tr(lang, .Encoder_Preset_Label), config.tr(lang, .Tip_Nvenc_Preset))
+							nv_presets := [7]string{"P1 (Fastest)", "P2", "P3", "P4 (Balanced)", "P5", "P6", "P7 (Best)"}
 							if ui.select(ctx, "##sh_nv_pre", nv_presets[:], &app_s.cfg.stream.nvenc_preset, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
-							clay.TextDynamic(config.tr(lang, .Encoder_Rc_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+							enc_tip_label(ctx, "##sh_nv_rc_lbl", config.tr(lang, .Encoder_Rc_Label), config.tr(lang, .Tip_Nvenc_Rc))
 							if ui.segmented_control(ctx, "##sh_nv_rc", []string{"CBR", "VBR"}, &app_s.cfg.stream.nvenc_rc, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
-							if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_nv_aq", config.tr(lang, .Encoder_Spatial_Aq)), &app_s.cfg.stream.nvenc_aq).flags {
+							enc_tip_label(ctx, "##sh_nv_mp_lbl", config.tr(lang, .Encoder_Multipass_Label), config.tr(lang, .Tip_Nvenc_Multipass))
+							mp_opts := [3]string{config.tr(lang, .Multipass_Single), config.tr(lang, .Multipass_Qres), config.tr(lang, .Multipass_Fullres)}
+							if ui.segmented_control(ctx, "##sh_nv_mp", mp_opts[:], &app_s.cfg.stream.nvenc_multipass, full_width = true) {
+								apply_live_stream_settings(app_s)
+							}
+							nv_aq_sig := ui.checkbox(ctx, fmt.tprintf("%s##sh_nv_aq", config.tr(lang, .Encoder_Spatial_Aq)), &app_s.cfg.stream.nvenc_aq)
+							if ui.hovering(nv_aq_sig) { ui.tooltip(ctx, nv_aq_sig.key, config.tr(lang, .Tip_Nvenc_Aq)) }
+							if .Commit in nv_aq_sig.flags {
 								apply_live_stream_settings(app_s)
 							}
 						case .Amf:
-							clay.TextDynamic(config.tr(lang, .Encoder_Quality_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+							enc_tip_label(ctx, "##sh_amf_q_lbl", config.tr(lang, .Encoder_Quality_Label), config.tr(lang, .Tip_Amf_Quality))
 							amf_quals := [3]string{config.tr(lang, .Amf_Speed), config.tr(lang, .Amf_Balanced), config.tr(lang, .Amf_Quality)}
 							if ui.segmented_control(ctx, "##sh_amf_q", amf_quals[:], &app_s.cfg.stream.amf_quality, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
-							clay.TextDynamic(config.tr(lang, .Encoder_Rc_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+							enc_tip_label(ctx, "##sh_amf_rc_lbl", config.tr(lang, .Encoder_Rc_Label), config.tr(lang, .Tip_Amf_Rc))
 							if ui.select(ctx, "##sh_amf_rc", []string{"CBR", "VBR Latency", "VBR Peak"}, &app_s.cfg.stream.amf_rc, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
-							if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_amf_pa", config.tr(lang, .Encoder_Preanalysis)), &app_s.cfg.stream.amf_preanalysis).flags {
+							amf_pa_sig := ui.checkbox(ctx, fmt.tprintf("%s##sh_amf_pa", config.tr(lang, .Encoder_Preanalysis)), &app_s.cfg.stream.amf_preanalysis)
+							if ui.hovering(amf_pa_sig) { ui.tooltip(ctx, amf_pa_sig.key, config.tr(lang, .Tip_Amf_Preanalysis)) }
+							if .Commit in amf_pa_sig.flags {
 								apply_live_stream_settings(app_s)
 							}
 						case .Qsv:
-							clay.TextDynamic(config.tr(lang, .Encoder_Preset_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+							enc_tip_label(ctx, "##sh_qsv_pre_lbl", config.tr(lang, .Encoder_Preset_Label), config.tr(lang, .Tip_Qsv_Preset))
 							if ui.select(ctx, "##sh_qsv_pre", []string{"Veryfast", "Faster", "Fast", "Medium"}, &app_s.cfg.stream.qsv_preset, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
-							if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##sh_qsv_la", config.tr(lang, .Encoder_Lookahead)), &app_s.cfg.stream.qsv_lookahead).flags {
+							qsv_la_sig := ui.checkbox(ctx, fmt.tprintf("%s##sh_qsv_la", config.tr(lang, .Encoder_Lookahead)), &app_s.cfg.stream.qsv_lookahead)
+							if ui.hovering(qsv_la_sig) { ui.tooltip(ctx, qsv_la_sig.key, config.tr(lang, .Tip_Qsv_Lookahead)) }
+							if .Commit in qsv_la_sig.flags {
 								apply_live_stream_settings(app_s)
 							}
 						case .Software:
-							clay.TextDynamic(config.tr(lang, .Encoder_Preset_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+							enc_tip_label(ctx, "##sh_sw_pre_lbl", config.tr(lang, .Encoder_Preset_Label), config.tr(lang, .Tip_Sw_Preset))
 							if ui.select(ctx, "##sh_sw_pre", []string{"Ultrafast", "Superfast", "Veryfast", "Faster", "Fast"}, &app_s.cfg.stream.sw_preset, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
-							clay.TextDynamic(config.tr(lang, .Encoder_Threads_Label), clay.TextElementConfig{textColor = p.text_secondary, fontSize = m.font_size_xs})
+							enc_tip_label(ctx, "##sh_sw_thr_lbl", config.tr(lang, .Encoder_Threads_Label), config.tr(lang, .Tip_Sw_Threads))
 							thr_vals := [7]int{0, 1, 2, 3, 4, 6, 8}
 							thr_idx := 0
 							for tv, ti in thr_vals {

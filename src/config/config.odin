@@ -46,9 +46,10 @@ Stream_Config :: struct {
 	show_cursor:             bool,
 	log_per_frame:           bool,
 	preview_interval_secs:   u32,
-	nvenc_preset:            int,  // 0=p1 .. 4=p5
+	nvenc_preset:            int,  // 0=p1 .. 6=p7
 	nvenc_rc:                int,  // 0=cbr, 1=vbr
 	nvenc_aq:                bool, // spatial-aq
+	nvenc_multipass:         int,  // 0=disabled, 1=qres, 2=fullres
 	amf_quality:             int,  // 0=speed, 1=balanced, 2=quality
 	amf_rc:                  int,  // 0=cbr, 1=vbr_latency, 2=vbr_peak
 	amf_preanalysis:         bool,
@@ -68,6 +69,7 @@ Stream_Preset :: struct {
 	nvenc_preset:            int,
 	nvenc_rc:                int,
 	nvenc_aq:                bool,
+	nvenc_multipass:         int,
 	amf_quality:             int,
 	amf_rc:                  int,
 	amf_preanalysis:         bool,
@@ -297,6 +299,7 @@ reset_encoder_defaults :: proc(s: ^Stream_Config, enc: Encoder_Backend) {
 		s.nvenc_preset = 0
 		s.nvenc_rc = 0
 		s.nvenc_aq = false
+		s.nvenc_multipass = 0
 	case .Amf:
 		s.amf_quality = 0
 		s.amf_rc = 0
@@ -311,6 +314,7 @@ reset_encoder_defaults :: proc(s: ^Stream_Config, enc: Encoder_Backend) {
 		s.nvenc_preset = 0
 		s.nvenc_rc = 0
 		s.nvenc_aq = false
+		s.nvenc_multipass = 0
 		s.amf_quality = 0
 		s.amf_rc = 0
 		s.amf_preanalysis = false
@@ -329,9 +333,10 @@ apply_stream_preset :: proc(s: ^Stream_Config, p: Stream_Preset) {
 	s.bitrate_kbps = p.bitrate_kbps
 	s.codec = p.codec
 	s.encoder = p.encoder
-	s.nvenc_preset = clamp(p.nvenc_preset, 0, 4)
+	s.nvenc_preset = clamp(p.nvenc_preset, 0, 6)
 	s.nvenc_rc = clamp(p.nvenc_rc, 0, 1)
 	s.nvenc_aq = p.nvenc_aq
+	s.nvenc_multipass = clamp(p.nvenc_multipass, 0, 2)
 	s.amf_quality = clamp(p.amf_quality, 0, 2)
 	s.amf_rc = clamp(p.amf_rc, 0, 2)
 	s.amf_preanalysis = p.amf_preanalysis
@@ -353,6 +358,7 @@ capture_stream_preset :: proc(name: string, s: Stream_Config, allocator := conte
 		nvenc_preset            = s.nvenc_preset,
 		nvenc_rc                = s.nvenc_rc,
 		nvenc_aq                = s.nvenc_aq,
+		nvenc_multipass         = s.nvenc_multipass,
 		amf_quality             = s.amf_quality,
 		amf_rc                  = s.amf_rc,
 		amf_preanalysis         = s.amf_preanalysis,
@@ -373,6 +379,7 @@ stream_preset_matches :: proc(p: Stream_Preset, s: Stream_Config) -> bool {
 		p.nvenc_preset == s.nvenc_preset &&
 		p.nvenc_rc == s.nvenc_rc &&
 		p.nvenc_aq == s.nvenc_aq &&
+		p.nvenc_multipass == s.nvenc_multipass &&
 		p.amf_quality == s.amf_quality &&
 		p.amf_rc == s.amf_rc &&
 		p.amf_preanalysis == s.amf_preanalysis &&
@@ -896,11 +903,13 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 			case "preview_interval_secs":
 				if n, nok := strconv.parse_u64(val_str); nok && n >= 10 && n <= 60 { cfg.stream.preview_interval_secs = u32(n) }
 			case "nvenc_preset":
-				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.nvenc_preset = clamp(int(n), 0, 4) }
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.nvenc_preset = clamp(int(n), 0, 6) }
 			case "nvenc_rc":
 				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.nvenc_rc = clamp(int(n), 0, 1) }
 			case "nvenc_aq":
 				if b, bok := parse_bool(val_str); bok { cfg.stream.nvenc_aq = b }
+			case "nvenc_multipass":
+				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.nvenc_multipass = clamp(int(n), 0, 2) }
 			case "amf_quality":
 				if n, nok := strconv.parse_i64(val_str); nok { cfg.stream.amf_quality = clamp(int(n), 0, 2) }
 			case "amf_rc":
@@ -1044,9 +1053,10 @@ parse_toml_ex :: proc(text: string, allocator := context.allocator) -> (cfg: App
 						case:            sp.encoder = .Auto
 						}
 					}
-				case "nvenc_preset":    if n, nok := strconv.parse_i64(val_str); nok { sp.nvenc_preset = clamp(int(n), 0, 4) }
+				case "nvenc_preset":    if n, nok := strconv.parse_i64(val_str); nok { sp.nvenc_preset = clamp(int(n), 0, 6) }
 				case "nvenc_rc":        if n, nok := strconv.parse_i64(val_str); nok { sp.nvenc_rc = clamp(int(n), 0, 1) }
 				case "nvenc_aq":        if b, bok := parse_bool(val_str); bok { sp.nvenc_aq = b }
+				case "nvenc_multipass": if n, nok := strconv.parse_i64(val_str); nok { sp.nvenc_multipass = clamp(int(n), 0, 2) }
 				case "amf_quality":     if n, nok := strconv.parse_i64(val_str); nok { sp.amf_quality = clamp(int(n), 0, 2) }
 				case "amf_rc":          if n, nok := strconv.parse_i64(val_str); nok { sp.amf_rc = clamp(int(n), 0, 2) }
 				case "amf_preanalysis": if b, bok := parse_bool(val_str); bok { sp.amf_preanalysis = b }
@@ -1204,8 +1214,8 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 	fmt.sbprintf(&b, "bitrate_kbps = %d\nfps = %d\nwidth = %d\nheight = %d\nshow_cursor = %v\nlog_per_frame = %v\npreview_interval_secs = %d\n",
 		c.stream.bitrate_kbps, c.stream.fps, c.stream.width, c.stream.height,
 		c.stream.show_cursor, c.stream.log_per_frame, c.stream.preview_interval_secs)
-	fmt.sbprintf(&b, "nvenc_preset = %d\nnvenc_rc = %d\nnvenc_aq = %v\namf_quality = %d\namf_rc = %d\namf_preanalysis = %v\nqsv_preset = %d\nqsv_lookahead = %v\nsw_preset = %d\n\n",
-		c.stream.nvenc_preset, c.stream.nvenc_rc, c.stream.nvenc_aq,
+	fmt.sbprintf(&b, "nvenc_preset = %d\nnvenc_rc = %d\nnvenc_aq = %v\nnvenc_multipass = %d\namf_quality = %d\namf_rc = %d\namf_preanalysis = %v\nqsv_preset = %d\nqsv_lookahead = %v\nsw_preset = %d\n\n",
+		c.stream.nvenc_preset, c.stream.nvenc_rc, c.stream.nvenc_aq, c.stream.nvenc_multipass,
 		c.stream.amf_quality, c.stream.amf_rc, c.stream.amf_preanalysis,
 		c.stream.qsv_preset, c.stream.qsv_lookahead, c.stream.sw_preset)
 
@@ -1281,9 +1291,9 @@ serialize_toml :: proc(c: ^App_Config, allocator := context.allocator) -> string
 		}
 		strings.write_string(&b, "\n[[stream_presets]]\nname = ")
 		write_toml_quoted(&b, sp.name)
-		fmt.sbprintf(&b, "\nwidth = %d\nheight = %d\nfps = %d\nbitrate_kbps = %d\ncodec = \"%s\"\nencoder = \"%s\"\nnvenc_preset = %d\nnvenc_rc = %d\nnvenc_aq = %v\namf_quality = %d\namf_rc = %d\namf_preanalysis = %v\nqsv_preset = %d\nqsv_lookahead = %v\nsw_preset = %d\nsoftware_encode_threads = %d\n",
+		fmt.sbprintf(&b, "\nwidth = %d\nheight = %d\nfps = %d\nbitrate_kbps = %d\ncodec = \"%s\"\nencoder = \"%s\"\nnvenc_preset = %d\nnvenc_rc = %d\nnvenc_aq = %v\nnvenc_multipass = %d\namf_quality = %d\namf_rc = %d\namf_preanalysis = %v\nqsv_preset = %d\nqsv_lookahead = %v\nsw_preset = %d\nsoftware_encode_threads = %d\n",
 			sp.width, sp.height, sp.fps, sp.bitrate_kbps, pc, pe,
-			sp.nvenc_preset, sp.nvenc_rc, sp.nvenc_aq,
+			sp.nvenc_preset, sp.nvenc_rc, sp.nvenc_aq, sp.nvenc_multipass,
 			sp.amf_quality, sp.amf_rc, sp.amf_preanalysis,
 			sp.qsv_preset, sp.qsv_lookahead, sp.sw_preset, sp.software_encode_threads)
 	}

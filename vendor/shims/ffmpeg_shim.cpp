@@ -264,9 +264,10 @@ static int nvidia_gpu_ordinal(int adapter) {
 extern "C" ID3D11Device *ps_ff_device(int index);
 extern "C" long long ps_ff_device_luid(ID3D11Device *device);
 struct FFEncoderOpts {
-    int nvenc_preset;     // 0=p1, 1=p2, 2=p3, 3=p4, 4=p5
+    int nvenc_preset;     // 0=p1 .. 6=p7
     int nvenc_rc;         // 0=cbr, 1=vbr
     int nvenc_aq;         // 0/1 spatial-aq
+    int nvenc_multipass;  // 0=disabled, 1=qres, 2=fullres
     int amf_quality;      // 0=speed, 1=balanced, 2=quality
     int amf_rc;           // 0=cbr, 1=vbr_latency, 2=vbr_peak
     int amf_preanalysis;  // 0/1
@@ -279,7 +280,8 @@ extern "C" Codec *ps_ff_encoder_ex(const char *name, int width, int height, int 
     FFEncoderOpts opts{};
     opts.sw_preset = 2; // veryfast
     if (opts_in) opts = *opts_in;
-    static const char *NVENC_PRESETS[] = {"p1", "p2", "p3", "p4", "p5"};
+    static const char *NVENC_PRESETS[] = {"p1", "p2", "p3", "p4", "p5", "p6", "p7"};
+    static const char *NVENC_MP[]      = {"disabled", "qres", "fullres"};
     static const char *AMF_QUALS[] = {"speed", "balanced", "quality"};
     static const char *AMF_RCS[] = {"cbr", "vbr_latency", "vbr_peak"};
     static const char *QSV_PRESETS[] = {"veryfast", "faster", "fast", "medium"};
@@ -341,7 +343,8 @@ extern "C" Codec *ps_ff_encoder_ex(const char *name, int width, int height, int 
         c->hw_frames_ctx = av_buffer_ref(s->frames); c->pix_fmt = AV_PIX_FMT_D3D11; s->gpu_input = 1;
     }
     if (strstr(name, "nvenc")) {
-        int np = opts.nvenc_preset >= 0 && opts.nvenc_preset < 5 ? opts.nvenc_preset : 0;
+        int np = opts.nvenc_preset >= 0 && opts.nvenc_preset < 7 ? opts.nvenc_preset : 0;
+        int nmp = opts.nvenc_multipass >= 0 && opts.nvenc_multipass < 3 ? opts.nvenc_multipass : 0;
         const char *nrc = opts.nvenc_rc == 1 ? "vbr" : "cbr";
         av_opt_set(c->priv_data, "preset", NVENC_PRESETS[np], 0); av_opt_set(c->priv_data, "tune", "ull", 0);
         av_opt_set(c->priv_data, "rc", nrc, 0); av_opt_set_int(c->priv_data, "rc-lookahead", 0, 0);
@@ -349,6 +352,7 @@ extern "C" Codec *ps_ff_encoder_ex(const char *name, int width, int height, int 
         av_opt_set_int(c->priv_data, "forced-idr", 1, 0);
         av_opt_set_int(c->priv_data, "no-scenecut", 1, 0);
         if (opts.nvenc_aq) av_opt_set_int(c->priv_data, "spatial-aq", 1, 0);
+        av_opt_set(c->priv_data, "multipass", NVENC_MP[nmp], 0);
         if (!device) {
             int cuda_gpu = nvidia_gpu_ordinal(adapter);
             if (cuda_gpu < 0) { result = AVERROR(ENODEV); goto fail; }

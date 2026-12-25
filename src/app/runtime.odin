@@ -1003,6 +1003,7 @@ encoder_cfg_changed :: proc(a, b: config.Stream_Config) -> bool {
 		a.nvenc_preset != b.nvenc_preset ||
 		a.nvenc_rc != b.nvenc_rc ||
 		a.nvenc_aq != b.nvenc_aq ||
+		a.nvenc_multipass != b.nvenc_multipass ||
 		a.amf_quality != b.amf_quality ||
 		a.amf_rc != b.amf_rc ||
 		a.amf_preanalysis != b.amf_preanalysis ||

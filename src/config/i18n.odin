@@ -95,6 +95,21 @@ Tr_Key :: enum {
 	Encoder_Quality_Label,
 	Encoder_Threads_Label,
 	Encoder_Spatial_Aq,
+	Encoder_Multipass_Label,
+	Multipass_Single,
+	Multipass_Qres,
+	Multipass_Fullres,
+	Tip_Nvenc_Preset,
+	Tip_Nvenc_Rc,
+	Tip_Nvenc_Multipass,
+	Tip_Nvenc_Aq,
+	Tip_Amf_Quality,
+	Tip_Amf_Rc,
+	Tip_Amf_Preanalysis,
+	Tip_Qsv_Preset,
+	Tip_Qsv_Lookahead,
+	Tip_Sw_Preset,
+	Tip_Sw_Threads,
 	Encoder_Preanalysis,
 	Encoder_Lookahead,
 	Amf_Speed,
@@ -396,6 +411,21 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Encoder_Quality_Label:   return pt ? "Qualidade" : "Quality"
 	case .Encoder_Threads_Label:   return "Threads"
 	case .Encoder_Spatial_Aq:      return "Spatial AQ"
+	case .Encoder_Multipass_Label: return "Multipass"
+	case .Multipass_Single:        return pt ? "Passe único" : "Single pass"
+	case .Multipass_Qres:          return pt ? "1/4 res" : "Quarter res"
+	case .Multipass_Fullres:       return pt ? "Res. total" : "Full res"
+	case .Tip_Nvenc_Preset:        return pt ? "P1 é mais rápido e usa menos GPU; P5–P7 melhora a nitidez com maior carga no NVENC." : "P1 is fastest with lowest GPU load; P5–P7 improves sharpness with higher NVENC load."
+	case .Tip_Nvenc_Rc:            return pt ? "CBR mantém bitrate constante (mais estável); VBR economiza banda em telas estáticas e sobe em movimento." : "CBR keeps bitrate constant (steadier); VBR saves bandwidth on static screens and bursts on motion."
+	case .Tip_Nvenc_Multipass:     return pt ? "Analisa o quadro antes de codificar. 1/4 res ou Res. total melhora detalhes e movimento com pequeno custo de GPU." : "Pre-analyzes each frame before encoding. Quarter/Full res improves detail and motion at a small GPU cost."
+	case .Tip_Nvenc_Aq:            return pt ? "Aloca mais bits para áreas planas, gradientes e texto, reduzindo blocos em cenas escuras." : "Allocates more bits to flat areas, gradients, and text, reducing blocking in dark scenes."
+	case .Tip_Amf_Quality:         return pt ? "Velocidade prioriza FPS estável; Qualidade melhora nitidez com maior carga no codificador AMD." : "Speed prioritizes steady FPS; Quality improves sharpness with higher AMD encoder load."
+	case .Tip_Amf_Rc:              return pt ? "CBR mantém bitrate fixo; VBR Latency/Peak varia conforme o movimento mantendo baixa latência." : "CBR keeps bitrate fixed; VBR Latency/Peak adapts to motion while keeping latency low."
+	case .Tip_Amf_Preanalysis:     return pt ? "Pré-analisa cada quadro para melhorar nitidez e distribuição de bits; aumenta o uso de GPU." : "Pre-analyzes frames to improve sharpness and bit allocation; increases GPU usage."
+	case .Tip_Qsv_Preset:          return pt ? "Veryfast usa menos recursos; Fast/Medium melhora a qualidade de imagem." : "Veryfast uses fewer resources; Fast/Medium improves image quality."
+	case .Tip_Qsv_Lookahead:       return pt ? "Analisa quadros futuros para distribuir melhor os bits; melhora qualidade mas adiciona leve latência." : "Inspects upcoming frames for better bit allocation; improves quality with slight added latency."
+	case .Tip_Sw_Preset:           return pt ? "Ultrafast reduz o uso de CPU; presets mais lentos melhoram a nitidez mas exigem mais do processador." : "Ultrafast lowers CPU usage; slower presets improve sharpness at higher CPU cost."
+	case .Tip_Sw_Threads:          return pt ? "Número de threads de CPU usadas para codificar. Auto ajusta conforme seu processador." : "Number of CPU threads used for encoding. Auto scales to your processor."
 	case .Encoder_Preanalysis:     return pt ? "Pré-análise" : "Pre-analysis"
 	case .Encoder_Lookahead:       return "Look-ahead"
 	case .Amf_Speed:               return pt ? "Velocidade" : "Speed"

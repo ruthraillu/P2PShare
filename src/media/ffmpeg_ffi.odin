@@ -32,6 +32,7 @@ FF_Encoder_Opts :: struct {
 	nvenc_preset:    c.int,
 	nvenc_rc:        c.int,
 	nvenc_aq:        c.int,
+	nvenc_multipass: c.int,
 	amf_quality:     c.int,
 	amf_rc:          c.int,
 	amf_preanalysis: c.int,
