@@ -1398,7 +1398,8 @@ video_publisher_loop :: proc(vp: ^Video_Publisher) {
 
 			if !is_group {
 				new_cap, cerr, cok := platform.wgc_open_source(&cap_host, single_src, scfg.show_cursor)
-				publisher_log(vp, "share_start_single", fmt.tprintf("kind=%v pid=%d size=%dx%d ok=%v err=%s", single_src.kind, single_src.process_id, single_src.width, single_src.height, cok, cerr))
+				backend := cok ? (platform.wgc_is_dxgi(&new_cap) ? "dxgi" : "wgc") : "none"
+				publisher_log(vp, "share_start_single", fmt.tprintf("kind=%v pid=%d size=%dx%d backend=%s cursor=%v ok=%v err=%s", single_src.kind, single_src.process_id, single_src.width, single_src.height, backend, scfg.show_cursor, cok, cerr))
 				if !cok {
 					if was_sharing {
 						was_sharing = false

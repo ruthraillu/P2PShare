@@ -1765,7 +1765,7 @@ render_top_bar :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				open_share_dialog(app_s, false)
 			}
 			if pub_st.active {
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_stop", config.tr(lang, .Stop_Short)), .Ghost, ui.ICON_SQUARE)) {
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##top_stop", config.tr(lang, .Stop_Short)), .Ghost, ui.ICON_X)) {
 					app.video_publisher_stop(&app_s.publisher)
 				}
 			}

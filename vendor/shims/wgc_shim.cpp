@@ -16,6 +16,8 @@
 #include <stdint.h>
 #include <atomic>
 #include <mutex>
+#include <vector>
+#include <d3dcompiler.h>
 
 using Microsoft::WRL::ComPtr;
 namespace WGC = ABI::Windows::Graphics::Capture;
@@ -101,8 +103,8 @@ struct WgcSession {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
 
-    // DXGI Desktop Duplication state (preferred for full-monitor capture to avoid
-    // WGC exclusive-fullscreen freeze & disappearing hardware cursor on AMD GPUs).
+    // DXGI Desktop Duplication state (preferred on AMD to avoid WGC exclusive-fullscreen
+    // freeze & disappearing hardware cursor; fallback for non-AMD monitors and fullscreen windows).
     bool use_dxgi = false;
     HMONITOR monitor = nullptr;
     RECT monitor_rect{};
@@ -110,7 +112,27 @@ struct WgcSession {
     int dupl_lost_retries = 0;
     std::atomic<bool> show_cursor{true};
 
-    // WGC state (used for window capture and monitor fallback).
+    // GPU cursor composite state for DXGI Desktop Duplication (avoids GDI GetDC pipeline stalls).
+    bool cursor_visible = false;
+    bool cursor_has_shape = false;
+    int cursor_x = 0;
+    int cursor_y = 0;
+    int cursor_w = 0;
+    int cursor_h = 0;
+    int cursor_mode = 0; // 0 = COLOR, 1 = MONOCHROME, 2 = MASKED_COLOR
+    std::vector<uint8_t> cursor_shape_buf;
+    std::vector<uint8_t> cursor_rgba_buf;
+    ComPtr<ID3D11Texture2D> cursor_tex;
+    ComPtr<ID3D11ShaderResourceView> cursor_srv;
+    ComPtr<ID3D11Texture2D> cursor_bg;
+    ComPtr<ID3D11ShaderResourceView> cursor_bg_srv;
+    ComPtr<ID3D11VertexShader> cursor_vs;
+    ComPtr<ID3D11PixelShader> cursor_ps;
+    ComPtr<ID3D11Buffer> cursor_cb;
+    bool cursor_gpu_init_tried = false;
+    bool cursor_gpu_ready = false;
+
+    // WGC state (used for window capture and monitor capture on non-AMD GPUs).
     ComPtr<WGD3D::IDirect3DDevice> graphics_device;
     ComPtr<WGC::IGraphicsCaptureItem> item;
     ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
@@ -123,6 +145,7 @@ struct WgcSession {
     ABI::Windows::Graphics::SizeInt32 pool_size{};
 
     ComPtr<ID3D11Texture2D> gpu_copy;
+    ComPtr<ID3D11RenderTargetView> gpu_copy_rtv;
     int copy_w = 0;
     int copy_h = 0;
     bool copy_gdi_compat = false;
@@ -272,9 +295,27 @@ static HRESULT make_hstring_ref(const wchar_t *s, HSTRING *out, HSTRING_HEADER *
     return WindowsCreateStringReference(s, (UINT32)wcslen(s), hdr, out);
 }
 
+static UINT device_vendor_id(ID3D11Device *device) {
+    if (!device) return 0;
+    ComPtr<IDXGIDevice> dxgi_dev;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) || !dxgi_dev) return 0;
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgi_dev->GetAdapter(&adapter)) || !adapter) return 0;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(adapter->GetDesc(&desc))) return 0;
+    return desc.VendorId;
+}
+
+static void reset_dxgi_cursor_state(WgcSession *s) {
+    if (!s) return;
+    s->cursor_visible = false;
+    s->cursor_has_shape = false;
+}
+
 static bool init_dxgi_duplication(WgcSession *s) {
     if (!s || !s->device || !s->monitor) return false;
     s->dupl.Reset();
+    reset_dxgi_cursor_state(s);
 
     ComPtr<IDXGIDevice> dxgi_dev;
     if (FAILED(s->device.As(&dxgi_dev)) || !dxgi_dev) return false;
@@ -318,14 +359,253 @@ static bool ensure_gpu_copy(WgcSession *s, int w, int h, bool gdi_compat) {
     dst_desc.Usage = D3D11_USAGE_DEFAULT;
     dst_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     dst_desc.MiscFlags = gdi_compat ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0;
+    s->gpu_copy_rtv.Reset();
     s->gpu_copy.Reset();
     if (FAILED(s->device->CreateTexture2D(&dst_desc, nullptr, &s->gpu_copy))) {
         return false;
     }
+    (void)s->device->CreateRenderTargetView(s->gpu_copy.Get(), nullptr, &s->gpu_copy_rtv);
     s->copy_w = w;
     s->copy_h = h;
     s->copy_gdi_compat = gdi_compat;
     return true;
+}
+
+struct CursorCB {
+    float src_x0;
+    float src_y0;
+    float copy_w;
+    float copy_h;
+    int32_t mode;
+    int32_t _pad[3];
+};
+
+static bool ensure_cursor_gpu_pipeline(WgcSession *s) {
+    if (s->cursor_gpu_init_tried) return s->cursor_gpu_ready;
+    s->cursor_gpu_init_tried = true;
+
+    // Load d3dcompiler_47.dll dynamically to avoid adding a link-time dependency.
+    HMODULE mod = LoadLibraryW(L"d3dcompiler_47.dll");
+    if (!mod) return false;
+    auto compile_fn = (pD3DCompile)GetProcAddress(mod, "D3DCompile");
+    if (!compile_fn) return false;
+
+    static const char *VS_SRC =
+        "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };"
+        "VSOut main(uint id : SV_VertexID) {"
+        "  VSOut o;"
+        "  float2 uv = float2((id << 1) & 2, id & 2);"
+        "  o.uv = uv;"
+        "  o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);"
+        "  return o;"
+        "}";
+
+    static const char *PS_SRC =
+        "Texture2D<float4> bg_tex : register(t0);"
+        "Texture2D<float4> cur_tex : register(t1);"
+        "cbuffer CursorCB : register(b0) {"
+        "  float src_x0; float src_y0; float copy_w; float copy_h;"
+        "  int mode; int3 _pad;"
+        "};"
+        "float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {"
+        "  int2 p = int2(floor(float2(src_x0, src_y0) + uv * float2(copy_w, copy_h)));"
+        "  float4 bg = bg_tex.Load(int3(p, 0));"
+        "  float4 cur = cur_tex.Load(int3(p, 0));"
+        "  if (mode == 0) {"
+        "    return float4(lerp(bg.rgb, cur.rgb, cur.a), 1.0);"
+        "  } else if (mode == 1) {"
+        "    float and_v = cur.r;"
+        "    float xor_v = cur.g;"
+        "    float3 rgb = (bg.rgb * and_v) + xor_v - 2.0 * (bg.rgb * and_v * xor_v);"
+        "    return float4(rgb, 1.0);"
+        "  } else {"
+        "    if (cur.a < 0.5) return float4(cur.rgb, 1.0);"
+        "    uint3 a = uint3(round(bg.rgb * 255.0));"
+        "    uint3 b = uint3(round(cur.rgb * 255.0));"
+        "    return float4(float3(a ^ b) / 255.0, 1.0);"
+        "  }"
+        "}";
+
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    if (FAILED(compile_fn(VS_SRC, strlen(VS_SRC), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vs_blob, nullptr)) || !vs_blob) {
+        return false;
+    }
+    if (FAILED(compile_fn(PS_SRC, strlen(PS_SRC), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &ps_blob, nullptr)) || !ps_blob) {
+        return false;
+    }
+    if (FAILED(s->device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &s->cursor_vs))) {
+        return false;
+    }
+    if (FAILED(s->device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &s->cursor_ps))) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cb_desc{};
+    cb_desc.ByteWidth = sizeof(CursorCB);
+    cb_desc.Usage = D3D11_USAGE_DEFAULT;
+    cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(s->device->CreateBuffer(&cb_desc, nullptr, &s->cursor_cb))) {
+        return false;
+    }
+
+    s->cursor_gpu_ready = true;
+    return true;
+}
+
+static bool update_dxgi_cursor_shape(WgcSession *s, UINT shape_bytes) {
+    if (!s || !s->dupl || shape_bytes == 0 || shape_bytes > (16u * 1024u * 1024u)) return false;
+    if (s->cursor_shape_buf.size() < shape_bytes) {
+        s->cursor_shape_buf.resize(shape_bytes);
+    }
+    UINT req_size = 0;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info{};
+    HRESULT hr = s->dupl->GetFramePointerShape(shape_bytes, s->cursor_shape_buf.data(), &req_size, &shape_info);
+    if (FAILED(hr) || shape_info.Width == 0 || shape_info.Height == 0) {
+        return false;
+    }
+
+    int cw = (int)shape_info.Width;
+    int ch = (int)shape_info.Height;
+    int mode = 0;
+    if (shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        ch /= 2;
+        mode = 1;
+    } else if (shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+        mode = 2;
+    } else if (shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+        mode = 0;
+    } else {
+        return false;
+    }
+    if (cw <= 0 || ch <= 0 || cw > 1024 || ch > 1024) return false;
+
+    const size_t rgba_bytes = (size_t)cw * (size_t)ch * 4u;
+    if (s->cursor_rgba_buf.size() < rgba_bytes) {
+        s->cursor_rgba_buf.resize(rgba_bytes);
+    }
+
+    const uint8_t *src = s->cursor_shape_buf.data();
+    uint8_t *dst = s->cursor_rgba_buf.data();
+    if (mode == 1) {
+        const size_t pitch = shape_info.Pitch;
+        if (pitch * (size_t)(ch * 2) > req_size) return false;
+        for (int y = 0; y < ch; ++y) {
+            const uint8_t *and_row = src + (size_t)y * pitch;
+            const uint8_t *xor_row = src + (size_t)(y + ch) * pitch;
+            uint8_t *out_row = dst + (size_t)y * (size_t)cw * 4u;
+            for (int x = 0; x < cw; ++x) {
+                uint8_t mask = (uint8_t)(0x80u >> (x & 7));
+                uint8_t and_v = (and_row[x >> 3] & mask) ? 255u : 0u;
+                uint8_t xor_v = (xor_row[x >> 3] & mask) ? 255u : 0u;
+                // BGRA layout: r=and_v (byte 2), g=xor_v (byte 1)
+                out_row[x * 4 + 0] = 0;
+                out_row[x * 4 + 1] = xor_v;
+                out_row[x * 4 + 2] = and_v;
+                out_row[x * 4 + 3] = 255;
+            }
+        }
+    } else {
+        const size_t row_bytes = (size_t)cw * 4u;
+        const size_t pitch = shape_info.Pitch;
+        if (pitch < row_bytes || pitch * (size_t)ch > req_size) return false;
+        for (int y = 0; y < ch; ++y) {
+            memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * pitch, row_bytes);
+        }
+    }
+
+    if (!s->cursor_tex || s->cursor_w != cw || s->cursor_h != ch) {
+        s->cursor_srv.Reset();
+        s->cursor_tex.Reset();
+        s->cursor_bg_srv.Reset();
+        s->cursor_bg.Reset();
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)cw;
+        td.Height = (UINT)ch;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init_data{};
+        init_data.pSysMem = dst;
+        init_data.SysMemPitch = (UINT)(cw * 4);
+        if (FAILED(s->device->CreateTexture2D(&td, &init_data, &s->cursor_tex))) return false;
+        if (FAILED(s->device->CreateShaderResourceView(s->cursor_tex.Get(), nullptr, &s->cursor_srv))) return false;
+        if (FAILED(s->device->CreateTexture2D(&td, nullptr, &s->cursor_bg))) return false;
+        if (FAILED(s->device->CreateShaderResourceView(s->cursor_bg.Get(), nullptr, &s->cursor_bg_srv))) return false;
+    } else {
+        s->ctx->UpdateSubresource(s->cursor_tex.Get(), 0, nullptr, dst, (UINT)(cw * 4), 0);
+    }
+
+    s->cursor_w = cw;
+    s->cursor_h = ch;
+    s->cursor_mode = mode;
+    s->cursor_has_shape = true;
+    return true;
+}
+
+static void draw_cursor_gpu(WgcSession *s, int w, int h) {
+    if (!s || !s->show_cursor.load(std::memory_order_acquire)) return;
+    if (!s->cursor_visible || !s->cursor_has_shape || !s->gpu_copy || !s->gpu_copy_rtv) return;
+    if (!s->cursor_srv || !s->cursor_bg || !s->cursor_bg_srv) return;
+    if (!ensure_cursor_gpu_pipeline(s)) return;
+
+    int cx = s->cursor_x;
+    int cy = s->cursor_y;
+    int dst_x0 = cx < 0 ? 0 : cx;
+    int dst_y0 = cy < 0 ? 0 : cy;
+    int dst_x1 = (cx + s->cursor_w) > w ? w : (cx + s->cursor_w);
+    int dst_y1 = (cy + s->cursor_h) > h ? h : (cy + s->cursor_h);
+    if (dst_x0 >= dst_x1 || dst_y0 >= dst_y1) return;
+
+    int src_x0 = dst_x0 - cx;
+    int src_y0 = dst_y0 - cy;
+    int copy_w = dst_x1 - dst_x0;
+    int copy_h = dst_y1 - dst_y0;
+
+    D3D11_BOX box{(UINT)dst_x0, (UINT)dst_y0, 0, (UINT)dst_x1, (UINT)dst_y1, 1};
+    s->ctx->CopySubresourceRegion(s->cursor_bg.Get(), 0, (UINT)src_x0, (UINT)src_y0, 0, s->gpu_copy.Get(), 0, &box);
+
+    CursorCB cb{};
+    cb.src_x0 = (float)src_x0;
+    cb.src_y0 = (float)src_y0;
+    cb.copy_w = (float)copy_w;
+    cb.copy_h = (float)copy_h;
+    cb.mode = s->cursor_mode;
+    s->ctx->UpdateSubresource(s->cursor_cb.Get(), 0, nullptr, &cb, 0, 0);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = (float)dst_x0;
+    vp.TopLeftY = (float)dst_y0;
+    vp.Width = (float)copy_w;
+    vp.Height = (float)copy_h;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    ID3D11RenderTargetView *rtv = s->gpu_copy_rtv.Get();
+    ID3D11ShaderResourceView *srvs[2] = {s->cursor_bg_srv.Get(), s->cursor_srv.Get()};
+    ID3D11Buffer *cbuf = s->cursor_cb.Get();
+
+    s->ctx->IASetInputLayout(nullptr);
+    s->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    s->ctx->VSSetShader(s->cursor_vs.Get(), nullptr, 0);
+    s->ctx->PSSetShader(s->cursor_ps.Get(), nullptr, 0);
+    s->ctx->PSSetConstantBuffers(0, 1, &cbuf);
+    s->ctx->PSSetShaderResources(0, 2, srvs);
+    s->ctx->RSSetViewports(1, &vp);
+    s->ctx->RSSetState(nullptr);
+    s->ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    s->ctx->OMSetDepthStencilState(nullptr, 0);
+    s->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    s->ctx->Draw(3, 0);
+
+    ID3D11ShaderResourceView *null_srvs[2] = {nullptr, nullptr};
+    ID3D11RenderTargetView *null_rtv = nullptr;
+    s->ctx->PSSetShaderResources(0, 2, null_srvs);
+    s->ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
 }
 
 static bool init_wgc_capture(WgcSession *s, bool is_monitor, void *handle, int show_cursor, char *err, int cap, bool *out_unusable_size = nullptr, bool *out_access_denied = nullptr) {
@@ -449,14 +729,28 @@ static WgcSession *open_item(ID3D11Device *d3d_device, bool is_monitor, void *ha
 
     if (is_monitor) {
         s->monitor = (HMONITOR)handle;
-        if (init_dxgi_duplication(s)) {
+        // AMD GPUs suffer from disappearing local hardware cursors under WGC monitor capture,
+        // whereas NVIDIA + Win11 24H2 can hide the local cursor under DXGI DuplicateOutput.
+        bool prefer_dxgi = (device_vendor_id(d3d_device) == 0x1002);
+        if (prefer_dxgi) {
+            if (init_dxgi_duplication(s)) {
+                return s;
+            }
+            if (!init_wgc_capture(s, true, handle, show_cursor, err, cap)) {
+                delete s;
+                return nullptr;
+            }
             return s;
         }
-        if (!init_wgc_capture(s, true, handle, show_cursor, err, cap)) {
-            delete s;
-            return nullptr;
+        if (init_wgc_capture(s, true, handle, show_cursor, err, cap)) {
+            return s;
         }
-        return s;
+        if (init_dxgi_duplication(s)) {
+            if (err && cap > 0) err[0] = 0;
+            return s;
+        }
+        delete s;
+        return nullptr;
     }
 
     s->is_window = true;
@@ -555,6 +849,15 @@ static int poll_dxgi_frame(
         return 0;
     }
 
+    if (info.LastMouseUpdateTime.QuadPart != 0) {
+        s->cursor_visible = (info.PointerPosition.Visible != FALSE);
+        s->cursor_x = info.PointerPosition.Position.x;
+        s->cursor_y = info.PointerPosition.Position.y;
+    }
+    if (info.PointerShapeBufferSize > 0) {
+        (void)update_dxgi_cursor_shape(s, info.PointerShapeBufferSize);
+    }
+
     ComPtr<ID3D11Texture2D> src_tex;
     hr = desktop_res.As(&src_tex);
     if (FAILED(hr) || !src_tex) {
@@ -578,6 +881,8 @@ static int poll_dxgi_frame(
 
     s->ctx->CopyResource(s->gpu_copy.Get(), src_tex.Get());
     s->dupl->ReleaseFrame();
+
+    draw_cursor_gpu(s, w, h);
 
     if (out_qpc) {
         LARGE_INTEGER now{};
@@ -860,10 +1165,23 @@ extern "C" int ps_wgc_is_fullscreen_fallback(WgcSession *s) {
     return (s && s->fullscreen_dxgi_fallback) ? 1 : 0;
 }
 
+extern "C" int ps_wgc_is_dxgi(WgcSession *s) {
+    return (s && s->use_dxgi) ? 1 : 0;
+}
+
 extern "C" void ps_wgc_close(WgcSession *s) {
     if (!s) return;
     release_wgc_objects(s);
     s->dupl.Reset();
     s->black_probe.Reset();
+    s->gpu_copy_rtv.Reset();
+    s->gpu_copy.Reset();
+    s->cursor_srv.Reset();
+    s->cursor_tex.Reset();
+    s->cursor_bg_srv.Reset();
+    s->cursor_bg.Reset();
+    s->cursor_vs.Reset();
+    s->cursor_ps.Reset();
+    s->cursor_cb.Reset();
     delete s;
 }

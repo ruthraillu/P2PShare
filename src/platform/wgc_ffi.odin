@@ -24,6 +24,7 @@ foreign wgc_shim {
 	ps_wgc_poll_frame           :: proc(s: Wgc_Handle, out_tex: ^(^d3d11.ITexture2D), out_w, out_h: ^c.int, out_qpc: ^c.int64_t, closed: ^c.int) -> c.int ---
 	ps_wgc_is_paused            :: proc(s: Wgc_Handle) -> c.int ---
 	ps_wgc_is_fullscreen_fallback :: proc(s: Wgc_Handle) -> c.int ---
+	ps_wgc_is_dxgi              :: proc(s: Wgc_Handle) -> c.int ---
 	ps_wgc_close                :: proc(s: Wgc_Handle) ---
 }
 
@@ -95,6 +96,11 @@ wgc_is_paused :: proc(cap: ^Wgc_Capture) -> bool {
 wgc_is_fullscreen_fallback :: proc(cap: ^Wgc_Capture) -> bool {
 	if cap == nil || cap.handle == nil { return false }
 	return ps_wgc_is_fullscreen_fallback(cap.handle) != 0
+}
+
+wgc_is_dxgi :: proc(cap: ^Wgc_Capture) -> bool {
+	if cap == nil || cap.handle == nil { return false }
+	return ps_wgc_is_dxgi(cap.handle) != 0
 }
 
 wgc_close :: proc(cap: ^Wgc_Capture) {
