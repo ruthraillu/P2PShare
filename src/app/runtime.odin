@@ -1158,6 +1158,9 @@ encode_bgra_preview_jpeg :: proc(bgra: []u8, stride: i32, src_w, src_h: u32, all
 
 @(private)
 video_publisher_loop :: proc(vp: ^Video_Publisher) {
+	_ = win.timeBeginPeriod(1)
+	defer _ = win.timeEndPeriod(1)
+
 	cap: platform.Wgc_Capture
 	enc: media.Video_Encoder
 	cap_host: platform.D3D11_Host
