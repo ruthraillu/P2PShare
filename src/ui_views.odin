@@ -3070,7 +3070,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						case .Auto:
 						case .Nvenc:
 							enc_tip_label(ctx, "##sh_nv_pre_lbl", config.tr(lang, .Encoder_Preset_Label), config.tr(lang, .Tip_Nvenc_Preset))
-							nv_presets := [7]string{"P1 (Fastest)", "P2", "P3", "P4 (Balanced)", "P5", "P6", "P7 (Best)"}
+							nv_presets := [7]string{config.tr(lang, .Nvenc_P1_Fastest), "P2", "P3", config.tr(lang, .Nvenc_P4_Balanced), "P5", "P6", config.tr(lang, .Nvenc_P7_Best)}
 							if ui.select(ctx, "##sh_nv_pre", nv_presets[:], &app_s.cfg.stream.nvenc_preset, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
@@ -3095,7 +3095,8 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 								apply_live_stream_settings(app_s)
 							}
 							enc_tip_label(ctx, "##sh_amf_rc_lbl", config.tr(lang, .Encoder_Rc_Label), config.tr(lang, .Tip_Amf_Rc))
-							if ui.select(ctx, "##sh_amf_rc", []string{"CBR", "VBR Latency", "VBR Peak"}, &app_s.cfg.stream.amf_rc, &app_s.open_select_key, full_width = true) {
+							amf_rcs := [3]string{"CBR", config.tr(lang, .Amf_Rc_Vbr_Latency), config.tr(lang, .Amf_Rc_Vbr_Peak)}
+							if ui.select(ctx, "##sh_amf_rc", amf_rcs[:], &app_s.cfg.stream.amf_rc, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
 							amf_pa_sig := ui.checkbox(ctx, fmt.tprintf("%s##sh_amf_pa", config.tr(lang, .Encoder_Preanalysis)), &app_s.cfg.stream.amf_preanalysis)
@@ -3105,7 +3106,8 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							}
 						case .Qsv:
 							enc_tip_label(ctx, "##sh_qsv_pre_lbl", config.tr(lang, .Encoder_Preset_Label), config.tr(lang, .Tip_Qsv_Preset))
-							if ui.select(ctx, "##sh_qsv_pre", []string{"Veryfast", "Faster", "Fast", "Medium"}, &app_s.cfg.stream.qsv_preset, &app_s.open_select_key, full_width = true) {
+							qsv_presets := [4]string{config.tr(lang, .Enc_Veryfast), config.tr(lang, .Enc_Faster), config.tr(lang, .Enc_Fast), config.tr(lang, .Enc_Medium)}
+							if ui.select(ctx, "##sh_qsv_pre", qsv_presets[:], &app_s.cfg.stream.qsv_preset, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
 							qsv_la_sig := ui.checkbox(ctx, fmt.tprintf("%s##sh_qsv_la", config.tr(lang, .Encoder_Lookahead)), &app_s.cfg.stream.qsv_lookahead)
@@ -3115,7 +3117,8 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							}
 						case .Software:
 							enc_tip_label(ctx, "##sh_sw_pre_lbl", config.tr(lang, .Encoder_Preset_Label), config.tr(lang, .Tip_Sw_Preset))
-							if ui.select(ctx, "##sh_sw_pre", []string{"Ultrafast", "Superfast", "Veryfast", "Faster", "Fast"}, &app_s.cfg.stream.sw_preset, &app_s.open_select_key, full_width = true) {
+							sw_presets := [5]string{config.tr(lang, .Sw_Ultrafast), config.tr(lang, .Sw_Superfast), config.tr(lang, .Enc_Veryfast), config.tr(lang, .Enc_Faster), config.tr(lang, .Enc_Fast)}
+							if ui.select(ctx, "##sh_sw_pre", sw_presets[:], &app_s.cfg.stream.sw_preset, &app_s.open_select_key, full_width = true) {
 								apply_live_stream_settings(app_s)
 							}
 							enc_tip_label(ctx, "##sh_sw_thr_lbl", config.tr(lang, .Encoder_Threads_Label), config.tr(lang, .Tip_Sw_Threads))

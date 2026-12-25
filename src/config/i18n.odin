@@ -117,6 +117,17 @@ Tr_Key :: enum {
 	Amf_Speed,
 	Amf_Balanced,
 	Amf_Quality,
+	Amf_Rc_Vbr_Latency,
+	Amf_Rc_Vbr_Peak,
+	Nvenc_P1_Fastest,
+	Nvenc_P4_Balanced,
+	Nvenc_P7_Best,
+	Sw_Ultrafast,
+	Sw_Superfast,
+	Enc_Veryfast,
+	Enc_Faster,
+	Enc_Fast,
+	Enc_Medium,
 	// Settings Modal
 	Settings,
 	Tab_Profile,
@@ -415,7 +426,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Encoder_Quality_Label:   return pt ? "Qualidade" : "Quality"
 	case .Encoder_Threads_Label:   return "Threads"
 	case .Encoder_Spatial_Aq:      return "Spatial AQ"
-	case .Encoder_Multipass_Label: return "Multipass"
+	case .Encoder_Multipass_Label: return pt ? "Multipasse" : "Multipass"
 	case .Multipass_Single:        return pt ? "Passe único" : "Single pass"
 	case .Multipass_Qres:          return pt ? "1/4 res" : "Quarter res"
 	case .Multipass_Fullres:       return pt ? "Res. total" : "Full res"
@@ -424,17 +435,28 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Tip_Nvenc_Multipass:     return pt ? "Analisa o quadro antes de codificar. 1/4 res ou Res. total melhora detalhes e movimento com pequeno custo de GPU." : "Pre-analyzes each frame before encoding. Quarter/Full res improves detail and motion at a small GPU cost."
 	case .Tip_Nvenc_Aq:            return pt ? "Aloca mais bits para áreas planas, gradientes e texto, reduzindo blocos em cenas escuras." : "Allocates more bits to flat areas, gradients, and text, reducing blocking in dark scenes."
 	case .Tip_Amf_Quality:         return pt ? "Velocidade prioriza FPS estável; Qualidade melhora nitidez com maior carga no codificador AMD." : "Speed prioritizes steady FPS; Quality improves sharpness with higher AMD encoder load."
-	case .Tip_Amf_Rc:              return pt ? "CBR mantém bitrate fixo; VBR Latency/Peak varia conforme o movimento mantendo baixa latência." : "CBR keeps bitrate fixed; VBR Latency/Peak adapts to motion while keeping latency low."
+	case .Tip_Amf_Rc:              return pt ? "CBR mantém bitrate fixo; VBR Latência/Pico varia conforme o movimento mantendo baixa latência." : "CBR keeps bitrate fixed; VBR Latency/Peak adapts to motion while keeping latency low."
 	case .Tip_Amf_Preanalysis:     return pt ? "Pré-analisa cada quadro para melhorar nitidez e distribuição de bits; aumenta o uso de GPU." : "Pre-analyzes frames to improve sharpness and bit allocation; increases GPU usage."
-	case .Tip_Qsv_Preset:          return pt ? "Veryfast usa menos recursos; Fast/Medium melhora a qualidade de imagem." : "Veryfast uses fewer resources; Fast/Medium improves image quality."
+	case .Tip_Qsv_Preset:          return pt ? "Muito rápido usa menos recursos; Rápido/Médio melhora a qualidade de imagem." : "Veryfast uses fewer resources; Fast/Medium improves image quality."
 	case .Tip_Qsv_Lookahead:       return pt ? "Analisa quadros futuros para distribuir melhor os bits; melhora qualidade mas adiciona leve latência." : "Inspects upcoming frames for better bit allocation; improves quality with slight added latency."
-	case .Tip_Sw_Preset:           return pt ? "Ultrafast reduz o uso de CPU; presets mais lentos melhoram a nitidez mas exigem mais do processador." : "Ultrafast lowers CPU usage; slower presets improve sharpness at higher CPU cost."
+	case .Tip_Sw_Preset:           return pt ? "Ultrarrápido reduz o uso de CPU; presets mais lentos melhoram a nitidez mas exigem mais do processador." : "Ultrafast lowers CPU usage; slower presets improve sharpness at higher CPU cost."
 	case .Tip_Sw_Threads:          return pt ? "Número de threads de CPU usadas para codificar. Auto ajusta conforme seu processador." : "Number of CPU threads used for encoding. Auto scales to your processor."
 	case .Encoder_Preanalysis:     return pt ? "Pré-análise" : "Pre-analysis"
 	case .Encoder_Lookahead:       return "Look-ahead"
 	case .Amf_Speed:               return pt ? "Velocidade" : "Speed"
 	case .Amf_Balanced:            return pt ? "Equilibrado" : "Balanced"
 	case .Amf_Quality:             return pt ? "Qualidade" : "Quality"
+	case .Amf_Rc_Vbr_Latency:      return pt ? "VBR Latência" : "VBR Latency"
+	case .Amf_Rc_Vbr_Peak:         return pt ? "VBR Pico" : "VBR Peak"
+	case .Nvenc_P1_Fastest:        return pt ? "P1 (Mais rápido)" : "P1 (Fastest)"
+	case .Nvenc_P4_Balanced:       return pt ? "P4 (Equilibrado)" : "P4 (Balanced)"
+	case .Nvenc_P7_Best:           return pt ? "P7 (Melhor)" : "P7 (Best)"
+	case .Sw_Ultrafast:            return pt ? "Ultrarrápido" : "Ultrafast"
+	case .Sw_Superfast:            return pt ? "Super-rápido" : "Superfast"
+	case .Enc_Veryfast:            return pt ? "Muito rápido" : "Veryfast"
+	case .Enc_Faster:              return pt ? "Mais rápido" : "Faster"
+	case .Enc_Fast:                return pt ? "Rápido" : "Fast"
+	case .Enc_Medium:              return pt ? "Médio" : "Medium"
 	case .Settings:                return pt ? "Configurações" : "Settings"
 	case .Tab_Profile:             return pt ? "Perfil" : "Profile"
 	case .Tab_Appearance:          return pt ? "Aparência" : "Appearance"
@@ -457,7 +479,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Firewall_Status_Upper:   return pt ? "FIREWALL DO WINDOWS (UDP)" : "WINDOWS FIREWALL (UDP)"
 	case .Firewall_Check:          return pt ? "Verificar" : "Check"
 	case .Firewall_Configure:      return pt ? "Configurar firewall" : "Configure firewall"
-	case .Firewall_Ok:             return pt ? "Permitido (Domain/Private/Public)" : "Allowed (Domain/Private/Public)"
+	case .Firewall_Ok:             return pt ? "Permitido (Domínio/Privado/Público)" : "Allowed (Domain/Private/Public)"
 	case .Firewall_Missing:        return pt ? "Regra UDP ausente ou bloqueada" : "UDP rule missing or blocked"
 	case .Firewall_Unknown:        return pt ? "Não verificado" : "Not checked"
 	case .Check_Updates:           return pt ? "Verificar atualizações" : "Check for updates"
@@ -596,7 +618,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Continue:               return pt ? "Continuar" : "Continue"
 	case .Choose_Image:           return pt ? "Escolher imagem" : "Choose image"
 	case .Remove:                 return pt ? "Remover" : "Remove"
-	case .Firewall_Title:         return "Windows Firewall"
+	case .Firewall_Title:         return pt ? "Firewall do Windows" : "Windows Firewall"
 	case .Firewall_Prompt_Desc:   return pt ? "Permita conexões UDP recebidas para que amigos enviem vídeo e áudio para este aplicativo. O Windows solicitará permissão de administrador." : "Allow incoming UDP connections so friends can send video and audio to this app. Windows will ask for administrator permission."
 	case .Firewall_Checking_Desc: return pt ? "Verificando regras do Firewall do Windows..." : "Checking Windows Firewall rules..."
 	case .Firewall_Applying_Desc: return pt ? "Aguardando configuração do Firewall do Windows..." : "Waiting for Windows Firewall setup..."
