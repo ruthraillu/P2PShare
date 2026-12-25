@@ -42,7 +42,7 @@ section_label :: proc(ctx: ^Context, title: string, font_id: u16 = FONT_ID_TEXT)
 	})
 }
 
-button :: proc(ctx: ^Context, id_label: string, variant: Button_Variant = .Secondary, icon_rune: rune = 0, icon_fallback: string = "", selected: bool = false) -> Signal {
+button :: proc(ctx: ^Context, id_label: string, variant: Button_Variant = .Secondary, icon_rune: rune = 0, icon_fallback: string = "", selected: bool = false, full_width: bool = false) -> Signal {
 	key, display := key_from_string(id_label)
 	sig := signal_from_key(ctx, key)
 	if ctx.inspect_mode { inspect_tag_box(ctx, key, "Button") }
@@ -67,8 +67,8 @@ button :: proc(ctx: ^Context, id_label: string, variant: Button_Variant = .Secon
 		border_col = p.primary_btn_border
 	case .Secondary, .Icon_Label:
 		if in_grp {
-			bg_base    = selected ? p.bg_3 : color_alpha(p.bg_3, 0.0)
-			bg_hover   = selected ? p.bg_control_hover : p.bg_3
+			bg_base    = selected ? p.selection_bg : color_alpha(p.bg_control_hover, 0.0)
+			bg_hover   = p.bg_control_hover
 			bg_act     = p.bg_control_active
 			text_col   = p.text_primary
 			border_col = {}
@@ -80,8 +80,8 @@ button :: proc(ctx: ^Context, id_label: string, variant: Button_Variant = .Secon
 			border_col = color_lerp(p.secondary_btn_border, p.border_hover, hot_t)
 		}
 	case .Ghost:
-		bg_base    = selected ? p.bg_3 : color_alpha(p.bg_3, 0.0)
-		bg_hover   = selected ? p.bg_control_hover : p.bg_3
+		bg_base    = selected ? p.selection_bg : color_alpha(p.bg_control_hover, 0.0)
+		bg_hover   = p.bg_control_hover
 		bg_act     = p.bg_control_active
 		if in_grp || selected {
 			text_col = p.text_primary
@@ -109,27 +109,22 @@ button :: proc(ctx: ^Context, id_label: string, variant: Button_Variant = .Secon
 	bg = color_lerp(bg, bg_act, act_t)
 
 	if disabled {
-		bg = color_alpha(p.bg_3, 0.45)
-		text_col = p.text_muted
+		bg = (in_grp || variant == .Ghost) ? {} : color_alpha(p.bg_3, 0.45)
+		text_col = color_alpha(p.text_muted, 0.40)
 		border_col = color_alpha(p.border_subtle, 0.45)
 	}
 
 	top_c := bg
 	bot_c := bg
-	if !disabled && variant != .Ghost && !in_grp {
-		if p.is_dark && !(variant == .Primary && p.primary_btn_bg.r > 0.85) {
-			hi := m.top_highlight_alpha * (1.0 + hot_t * 0.5) * (1.0 - act_t)
-			top_c = color_lerp(bg, {1, 1, 1, bg.a}, hi)
-		}
-		if act_t > 0.01 {
-			top_c = color_lerp(top_c, {0, 0, 0, bg.a}, act_t * 0.16)
-			bot_c = color_lerp(bot_c, {1, 1, 1, bg.a}, act_t * 0.04)
-		}
+	has_grad := !disabled && variant != .Ghost && !in_grp && act_t > 0.01
+	if has_grad {
+		top_c = color_lerp(top_c, {0, 0, 0, bg.a}, act_t * 0.16)
+		bot_c = color_lerp(bot_c, {1, 1, 1, bg.a}, act_t * 0.04)
 	}
 
 	extra := alloc_extra(ctx, Draw_Extra{
 		kind         = .Rect_Decor,
-		has_gradient = true,
+		has_gradient = has_grad,
 		top_color    = top_c,
 		bot_color    = bot_c,
 		has_focus    = !in_grp && foc_t > 0.05 && !disabled,
@@ -153,7 +148,7 @@ button :: proc(ctx: ^Context, id_label: string, variant: Button_Variant = .Secon
 	} : clay.CornerRadiusAll(btn_rad)
 	if clay.UI(clay_id(key))({
 		layout = {
-			sizing          = {width = clay.SizingFit(), height = in_grp ? clay.SizingGrow() : clay.SizingFixed(m.control_h)},
+			sizing          = {width = full_width ? clay.SizingGrow() : clay.SizingFit(), height = in_grp ? clay.SizingGrow() : clay.SizingFixed(m.control_h)},
 			padding         = {left = pad_l, right = pad_r, top = 0, bottom = 0},
 			childGap        = u16(max(math.round(6 * m.scale), 4)),
 			childAlignment  = {x = .Center, y = .Center},
@@ -165,7 +160,7 @@ button :: proc(ctx: ^Context, id_label: string, variant: Button_Variant = .Secon
 		userData        = extra,
 	}) {
 		if (variant == .Icon_Label || icon_rune != 0) && (icon_rune != 0 || len(icon_fallback) > 0) {
-			ic := variant == .Primary ? text_col : color_lerp(p.text_secondary, text_col, hot_t)
+			ic := (variant == .Primary || disabled) ? text_col : color_lerp(p.text_secondary, text_col, hot_t)
 			icon(ctx, icon_rune, m.font_size_md, ic, icon_fallback)
 		}
 		if len(display) > 0 {
@@ -233,7 +228,7 @@ button_group :: proc(ctx: ^Context, id: string) -> bool {
 			childAlignment  = {y = .Center},
 			layoutDirection = .LeftToRight,
 		},
-		backgroundColor = {},
+		backgroundColor = p.secondary_btn_bg,
 		cornerRadius    = clay.CornerRadiusAll(grp_rad),
 		border          = {color = brd_col, width = clay.BorderOutside(bw)},
 	})
@@ -257,14 +252,110 @@ _button_group_end :: proc(ctx: ^Context, id: string, opened: bool) {
 	}
 }
 
-segmented_control :: proc(ctx: ^Context, id: string, labels: []string, selected: ^int) -> (changed: bool) {
+@(private)
+_segmented_control_cell :: proc(
+	ctx: ^Context,
+	id: string,
+	labels: []string,
+	idx: int,
+	selected: ^int,
+	nav_handled: ^bool,
+	cols: int,
+	is_grid: bool,
+	full_width: bool,
+	has_pill: bool,
+	inner_rad: f32,
+	item_pad: u16,
+	m: UI_Metrics,
+	p: UI_Palette,
+) -> (changed: bool) {
+	lbl := labels[idx]
+	tk, _ := key_from_string(id, u32(idx + 1))
+	sig := signal_from_key(ctx, tk)
+	tb := get_box(ctx, tk)
+	is_sel := idx == selected^
+	if (clicked(sig) || (.Keyboard_Pressed in sig.flags)) && !is_sel {
+		selected^ = idx
+		changed = true
+	}
+	if !nav_handled^ && ctx.focused_key == tk {
+		for i := 0; i < ctx.input.key_event_count; i += 1 {
+			ev := ctx.input.key_events[i]
+			target := -1
+			if ev.key == sdl3.K_LEFT {
+				target = (idx - 1 + len(labels)) % len(labels)
+			} else if ev.key == sdl3.K_RIGHT {
+				target = (idx + 1) % len(labels)
+			} else if is_grid && ev.key == sdl3.K_UP && idx - cols >= 0 {
+				target = idx - cols
+			} else if is_grid && ev.key == sdl3.K_DOWN && idx + cols < len(labels) {
+				target = idx + cols
+			}
+			if target >= 0 && target != idx {
+				nk, _ := key_from_string(id, u32(target + 1))
+				ctx.focused_key = nk
+				nav_handled^ = true
+				break
+			}
+		}
+	}
+
+	hot_t := tb != nil ? tb.hot_t : 0
+	foc_t := tb != nil ? tb.focus_t : 0
+	tc := is_sel ? p.text_primary : color_lerp(p.text_muted, p.text_primary, hot_t)
+
+	tab_extra := foc_t > 0.05 ? alloc_extra(ctx, Draw_Extra{
+		kind        = .Rect_Decor,
+		has_focus   = true,
+		focus_color = color_alpha(p.focus_ring, foc_t),
+		focus_thick = m.focus_ring,
+	}) : nil
+
+	fallback_bg := (is_sel && !has_pill) ? p.tab_pill_bg : [4]f32{}
+	fallback_brd := (is_sel && !has_pill) ? clay.BorderElementConfig{color = p.tab_pill_border, width = clay.BorderOutside(u16(m.border_width))} : clay.BorderElementConfig{}
+	disp_lbl := lbl
+	overflowed := false
+	if (is_grid || full_width) && tb != nil && rect_width(tb.rect) > 1 {
+		avail_w := max(rect_width(tb.rect) - f32(item_pad) * 2, 12)
+		disp_lbl = truncate_text_ellipsis(ctx, lbl, avail_w, m.font_size_md)
+		overflowed = disp_lbl != lbl
+	}
+	if clay.UI(clay_id(tk))({
+		layout = {
+			sizing         = {width = (full_width || is_grid) ? clay.SizingGrow() : clay.SizingFit(), height = clay.SizingGrow()},
+			padding        = {left = item_pad, right = item_pad},
+			childAlignment = {x = .Center, y = .Center},
+		},
+		backgroundColor = fallback_bg,
+		cornerRadius    = clay.CornerRadiusAll(inner_rad),
+		border          = fallback_brd,
+		userData        = tab_extra,
+	}) {
+		clay.TextDynamic(disp_lbl, clay.TextElementConfig{
+			textColor = tc,
+			fontSize  = m.font_size_md,
+			wrapMode  = .None,
+		})
+	}
+	if overflowed {
+		tooltip(ctx, tk, lbl)
+	}
+	return changed
+}
+
+segmented_control :: proc(ctx: ^Context, id: string, labels: []string, selected: ^int, full_width: bool = false, columns: int = 0) -> (changed: bool) {
+	if len(labels) == 0 { return false }
 	bar_key, _ := key_from_string(id)
 	bar_box := get_box(ctx, bar_key)
 	if ctx.inspect_mode { inspect_tag_box(ctx, bar_key, "Segmented Control") }
 	m := metrics(ctx)
 	p := palette(ctx)
 
+	is_grid := columns > 0
+	cols := is_grid ? max(columns, 1) : len(labels)
 	pad := u16(max(math.round(3 * m.scale), 2))
+	gap := u16(max(math.round(2 * m.scale), 1))
+	cell_h := max(m.control_h + 2 - f32(pad) * 2, math.round(24 * m.scale))
 	pill_rad := min(m.radius_pill, (m.control_h + 2) * 0.5)
 	inner_rad := ctx.shape == .Square ? f32(0) : max(pill_rad - f32(pad), 2)
 
@@ -273,22 +364,37 @@ segmented_control :: proc(ctx: ^Context, id: string, labels: []string, selected:
 	tab_box := get_box(ctx, tab_key, false)
 
 	pill_x: f32 = 0
+	pill_y: f32 = 0
 	pill_w: f32 = 0
+	pill_h: f32 = 0
 	if bar_box != nil && rect_width(bar_box.rect) > 1 && tab_box != nil && rect_width(tab_box.rect) > 1 {
 		target_x := tab_box.rect.x0 - bar_box.rect.x0
+		target_y := tab_box.rect.y0 - bar_box.rect.y0
 		target_w := rect_width(tab_box.rect)
+		target_h := rect_height(tab_box.rect)
 		if !bar_box.anim_init {
 			bar_box.anim_x = target_x
+			bar_box.anim_y = target_y
 			bar_box.anim_w = target_w
+			bar_box.anim_h = target_h
 			bar_box.anim_init = true
 		} else {
 			anim_towards(ctx, &bar_box.anim_x, target_x, 22.0, 0.25)
 			anim_towards(ctx, &bar_box.anim_w, target_w, 22.0, 0.25)
+			if is_grid {
+				anim_towards(ctx, &bar_box.anim_y, target_y, 22.0, 0.25)
+				anim_towards(ctx, &bar_box.anim_h, target_h, 22.0, 0.25)
+			} else {
+				bar_box.anim_y = target_y
+				bar_box.anim_h = target_h
+			}
 		}
 		pill_x = bar_box.anim_x
+		pill_y = bar_box.anim_y
 		pill_w = bar_box.anim_w
+		pill_h = bar_box.anim_h
 	}
-	has_pill := pill_w > 2
+	has_pill := pill_w > 2 && (!is_grid || pill_h > 2)
 	if !has_pill {
 		ctx.is_animating = true
 	}
@@ -297,63 +403,70 @@ segmented_control :: proc(ctx: ^Context, id: string, labels: []string, selected:
 		kind        = .Rect_Decor,
 		has_pill    = has_pill,
 		pill_x      = pill_x,
+		pill_y      = is_grid ? pill_y : 0,
 		pill_w      = pill_w,
+		pill_h      = is_grid ? pill_h : 0,
 		pill_color  = p.tab_pill_bg,
 		pill_border = p.tab_pill_border,
 		pill_radii  = {inner_rad, inner_rad, inner_rad, inner_rad},
 	})
 
-	if clay.UI(clay_id(bar_key))({
-		layout = {
-			sizing          = {width = clay.SizingFit(), height = clay.SizingFixed(m.control_h + 2)},
-			padding         = {left = pad, right = pad, top = pad, bottom = pad},
-			childGap        = u16(max(math.round(2 * m.scale), 1)),
-			childAlignment  = {y = .Center},
-			layoutDirection = .LeftToRight,
-		},
-		backgroundColor = p.bg_input,
-		cornerRadius    = clay.CornerRadiusAll(pill_rad),
-		border          = {color = p.border_subtle, width = clay.BorderOutside(u16(m.border_width))},
-		userData        = extra,
-	}) {
-		for lbl, idx in labels {
-			tk, _ := key_from_string(id, u32(idx + 1))
-			sig := signal_from_key(ctx, tk)
-			tb := get_box(ctx, tk)
-			is_sel := idx == selected^
-			if clicked(sig) && !is_sel {
-				selected^ = idx
-				changed = true
+	item_pad := u16(max(math.round((is_grid ? 8 : 11) * m.scale), 6))
+	nav_handled := false
+	if is_grid {
+		rows := (len(labels) + cols - 1) / cols
+		if clay.UI(clay_id(bar_key))({
+			layout = {
+				sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+				padding         = {left = pad, right = pad, top = pad, bottom = pad},
+				childGap        = gap,
+				layoutDirection = .TopToBottom,
+			},
+			backgroundColor = p.bg_input,
+			cornerRadius    = clay.CornerRadiusAll(pill_rad),
+			border          = {color = p.border_subtle, width = clay.BorderOutside(u16(m.border_width))},
+			userData        = extra,
+		}) {
+			for r := 0; r < rows; r += 1 {
+				if clay.UI()({
+					layout = {
+						sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(cell_h)},
+						childGap        = gap,
+						childAlignment  = {y = .Center},
+						layoutDirection = .LeftToRight,
+					},
+				}) {
+					for c := 0; c < cols; c += 1 {
+						idx := r * cols + c
+						if idx >= len(labels) {
+							if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingGrow()}}}) {}
+							continue
+						}
+						if _segmented_control_cell(ctx, id, labels, idx, selected, &nav_handled, cols, true, full_width, has_pill, inner_rad, item_pad, m, p) {
+							changed = true
+						}
+					}
+				}
 			}
-			hot_t := tb != nil ? tb.hot_t : 0
-			foc_t := tb != nil ? tb.focus_t : 0
-			tc := is_sel ? p.text_primary : color_lerp(p.text_muted, p.text_primary, hot_t)
-
-			tab_extra := foc_t > 0.05 ? alloc_extra(ctx, Draw_Extra{
-				kind        = .Rect_Decor,
-				has_focus   = true,
-				focus_color = color_alpha(p.focus_ring, foc_t),
-				focus_thick = m.focus_ring,
-			}) : nil
-
-			item_pad := u16(max(math.round(11 * m.scale), 7))
-			fallback_bg := (is_sel && !has_pill) ? p.tab_pill_bg : [4]f32{}
-			fallback_brd := (is_sel && !has_pill) ? clay.BorderElementConfig{color = p.tab_pill_border, width = clay.BorderOutside(u16(m.border_width))} : clay.BorderElementConfig{}
-			if clay.UI(clay_id(tk))({
-				layout = {
-					sizing         = {width = clay.SizingFit(), height = clay.SizingGrow()},
-					padding        = {left = item_pad, right = item_pad},
-					childAlignment = {x = .Center, y = .Center},
-				},
-				backgroundColor = fallback_bg,
-				cornerRadius    = clay.CornerRadiusAll(inner_rad),
-				border          = fallback_brd,
-				userData        = tab_extra,
-			}) {
-				clay.TextDynamic(lbl, clay.TextElementConfig{
-					textColor = tc,
-					fontSize  = m.font_size_md,
-				})
+		}
+	} else {
+		if clay.UI(clay_id(bar_key))({
+			layout = {
+				sizing          = {width = full_width ? clay.SizingGrow() : clay.SizingFit(), height = clay.SizingFixed(m.control_h + 2)},
+				padding         = {left = pad, right = pad, top = pad, bottom = pad},
+				childGap        = gap,
+				childAlignment  = {y = .Center},
+				layoutDirection = .LeftToRight,
+			},
+			backgroundColor = p.bg_input,
+			cornerRadius    = clay.CornerRadiusAll(pill_rad),
+			border          = {color = p.border_subtle, width = clay.BorderOutside(u16(m.border_width))},
+			userData        = extra,
+		}) {
+			for idx in 0 ..< len(labels) {
+				if _segmented_control_cell(ctx, id, labels, idx, selected, &nav_handled, cols, false, full_width, has_pill, inner_rad, item_pad, m, p) {
+					changed = true
+				}
 			}
 		}
 	}
@@ -662,7 +775,7 @@ truncate_text_ellipsis :: proc(ctx: ^Context, text: string, max_w: f32, font_siz
 	return frame_fmt(ctx, "%s%s", text[:best_end], ell)
 }
 
-select :: proc(ctx: ^Context, id: string, options: []string, selected: ^int, open_key: ^Key) -> (changed: bool) {
+select :: proc(ctx: ^Context, id: string, options: []string, selected: ^int, open_key: ^Key, full_width: bool = false) -> (changed: bool) {
 	key, _ := key_from_string(id)
 	sig := signal_from_key(ctx, key)
 	if ctx.inspect_mode { inspect_tag_box(ctx, key, "Select") }
@@ -710,12 +823,13 @@ select :: proc(ctx: ^Context, id: string, options: []string, selected: ^int, ope
 	min_trig_w := math.round(190 * m.scale)
 	max_trig_w := max(math.round(340 * m.scale), min_trig_w)
 	trig_w := clamp(math.ceil(max_opt_w + pad_l + pad_r + gap + chev_sz + 4 * m.scale), min_trig_w, max_trig_w)
+	eff_trig_w := (full_width && b != nil && rect_width(b.rect) > 1) ? rect_width(b.rect) : trig_w
 
 	sel_text := options[clamp(selected^, 0, len(options) - 1)]
-	disp_sel := truncate_text_ellipsis(ctx, sel_text, trig_w - pad_l - pad_r - gap - chev_sz, m.font_size_md)
+	disp_sel := truncate_text_ellipsis(ctx, sel_text, eff_trig_w - pad_l - pad_r - gap - chev_sz, m.font_size_md)
 	if clay.UI(clay_id(key))({
 		layout = {
-			sizing          = {width = clay.SizingFixed(trig_w), height = clay.SizingFixed(m.control_h)},
+			sizing          = {width = full_width ? clay.SizingGrow() : clay.SizingFixed(trig_w), height = clay.SizingFixed(m.control_h)},
 			padding         = {left = u16(pad_l), right = u16(pad_r)},
 			childGap        = u16(gap),
 			childAlignment  = {y = .Center},
@@ -777,8 +891,9 @@ select :: proc(ctx: ^Context, id: string, options: []string, selected: ^int, ope
 		row_hpad := max(math.round(8 * m.scale), 6.0)
 		row_h := math.round(32 * m.scale)
 		chk_w := f32(m.font_size_sm) + gap
-		base_w := max(trig_w, b != nil && rect_width(b.rect) > 1 ? rect_width(b.rect) : trig_w)
-		menu_w := clamp(math.ceil(max_opt_w + (row_hpad + menu_pad) * 2 + chk_w + 6 * m.scale), base_w, max(math.round(360 * m.scale), base_w))
+		measured_w := b != nil && rect_width(b.rect) > 1 ? rect_width(b.rect) : trig_w
+		base_w := full_width ? measured_w : max(trig_w, measured_w)
+		menu_w := full_width ? base_w : clamp(math.ceil(max_opt_w + (row_hpad + menu_pad) * 2 + chk_w + 6 * m.scale), base_w, max(math.round(360 * m.scale), base_w))
 
 		est_h := f32(len(options)) * row_h + f32(max(len(options) - 1, 0)) * row_gap + menu_pad * 2 + 2
 		menu_h := menu_box != nil && rect_height(menu_box.rect) > 1 ? rect_height(menu_box.rect) : est_h
@@ -1578,6 +1693,10 @@ path_bar :: proc(
 	p := palette(ctx)
 	w_sz := opts.width > 0 ? clay.SizingFixed(math.round(opts.width * m.scale)) : clay.SizingGrow()
 
+	if state.editing && !state.just_started && ctx.focused_key != edit_key {
+		state.editing = false
+	}
+
 	if state.editing {
 		first := state.just_started
 		if first {
@@ -1599,13 +1718,16 @@ path_bar :: proc(
 				res.submitted = frame_fmt(ctx, "%s", line_edit_str(&state.edit))
 				state.editing = false
 				if ctx.text_edit_key == edit_key { ctx.text_edit_key = 0 }
+				ctx.is_animating = true
 			} else if !first && ctx.focused_key != edit_key {
 				state.editing = false
+				ctx.is_animating = true
 			} else if !first {
 				for i := 0; i < ctx.input.key_event_count; i += 1 {
 					if ctx.input.key_events[i].key == sdl3.K_ESCAPE {
 						state.editing = false
 						if ctx.text_edit_key == edit_key { ctx.text_edit_key = 0 }
+						ctx.is_animating = true
 						break
 					}
 				}
@@ -2052,14 +2174,45 @@ shortcut_recorder :: proc(
 	return changed
 }
 
-slider :: proc(ctx: ^Context, id: string, label: string, val: ^f32, min_v, max_v: f32, unit: string = "", decimals: int = -1) -> (changed: bool) {
+slider :: proc(ctx: ^Context, id: string, label: string, val: ^f32, min_v, max_v: f32, unit: string = "", decimals: int = -1, wheel_step: f32 = 0, show_header: bool = true) -> (changed: bool) {
 	key, _ := key_from_string(id)
+	wrap_key: Key
+	wrap_sig: Signal
+	wrap_box: ^Box_State
+	if show_header {
+		wrap_key, _ = key_from_string("##sl_wrap", u32(key))
+		wrap_sig = signal_from_key(ctx, wrap_key, false, false, false, false)
+		wrap_box = get_box(ctx, wrap_key)
+	}
 	sig := signal_from_key(ctx, key)
 	if ctx.inspect_mode { inspect_tag_box(ctx, key, "Slider") }
 	b := get_box(ctx, key)
 	m := metrics(ctx)
 	p := palette(ctx)
 	disabled := is_disabled(ctx)
+
+	eff_dec := decimals
+	if eff_dec < 0 {
+		span := math.abs(max_v - min_v)
+		has_frac := math.abs(min_v - math.round(min_v)) > 1e-4 || math.abs(max_v - math.round(max_v)) > 1e-4
+		if span <= 2.0 {
+			eff_dec = 2
+		} else if span <= 10.0 || has_frac {
+			eff_dec = 1
+		} else {
+			eff_dec = 0
+		}
+	}
+
+	base_step := wheel_step > 0 ? wheel_step : (eff_dec == 0 ? max(math.round((max_v - min_v) * 0.02), 1.0) : (max_v - min_v) * 0.02)
+
+	if !disabled {
+		if show_header && wrap_box != nil && rect_width(wrap_box.clipped_rect) > 1 {
+			register_wheel_capture_rect(ctx, wrap_box.clipped_rect)
+		} else if b != nil && rect_width(b.clipped_rect) > 1 {
+			register_wheel_capture_rect(ctx, b.clipped_rect)
+		}
+	}
 
 	drag_pad := math.round(7.0 * m.scale)
 	if !disabled && (pressed(sig) || dragging(sig)) && rect_width(sig.rect) > drag_pad * 2 {
@@ -2071,10 +2224,25 @@ slider :: proc(ctx: ^Context, id: string, label: string, val: ^f32, min_v, max_v
 		}
 	}
 
+	over_slider := (.Mouse_Over in sig.flags) || (show_header && (.Mouse_Over in wrap_sig.flags))
+	if !disabled && over_slider {
+		wy := sig.scroll_delta.y != 0 ? sig.scroll_delta.y : (show_header ? wrap_sig.scroll_delta.y : 0)
+		if wy != 0 {
+			mod_state := sdl3.GetModState()
+			coarse := (.LSHIFT in mod_state) || (.RSHIFT in mod_state)
+			step := base_step * (coarse ? 5.0 : 1.0)
+			nv := clamp(val^ + wy * step, min_v, max_v)
+			if math.abs(nv - val^) > 0.0001 {
+				val^ = nv
+				changed = true
+			}
+		}
+	}
+
 	if !disabled && ctx.focused_key == key {
 		for i := 0; i < ctx.input.key_event_count; i += 1 {
 			ev := ctx.input.key_events[i]
-			step := (max_v - min_v) * ((.LSHIFT in ev.mod || .RSHIFT in ev.mod) ? 0.10 : 0.02)
+			step := base_step * ((.LSHIFT in ev.mod || .RSHIFT in ev.mod) ? 5.0 : 1.0)
 			if ev.key == sdl3.K_LEFT {
 				val^ = clamp(val^ - step, min_v, max_v)
 				changed = true
@@ -2101,17 +2269,12 @@ slider :: proc(ctx: ^Context, id: string, label: string, val: ^f32, min_v, max_v
 		focused = !disabled && ctx.focused_key == key,
 	})
 
-	eff_dec := decimals
-	if eff_dec < 0 {
-		span := math.abs(max_v - min_v)
-		has_frac := math.abs(min_v - math.round(min_v)) > 1e-4 || math.abs(max_v - math.round(max_v)) > 1e-4
-		if span <= 2.0 {
-			eff_dec = 2
-		} else if span <= 10.0 || has_frac {
-			eff_dec = 1
-		} else {
-			eff_dec = 0
-		}
+	if !show_header {
+		if clay.UI(clay_id(key))({
+			layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(24 * m.scale))}},
+			custom = {customData = extra},
+		}) {}
+		return changed
 	}
 
 	val_str: string
@@ -2123,7 +2286,7 @@ slider :: proc(ctx: ^Context, id: string, label: string, val: ^f32, min_v, max_v
 	case 4: val_str = frame_fmt(ctx, "%.4f%s", val^, unit)
 	}
 
-	if clay.UI()({
+	if clay.UI(clay_id(wrap_key))({
 		layout = {
 			sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
 			childGap        = u16(max(math.round(4 * m.scale), 2)),
@@ -2133,6 +2296,7 @@ slider :: proc(ctx: ^Context, id: string, label: string, val: ^f32, min_v, max_v
 		if clay.UI()({
 			layout = {
 				sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+				childAlignment  = {y = .Center},
 				layoutDirection = .LeftToRight,
 			},
 		}) {
@@ -2144,7 +2308,7 @@ slider :: proc(ctx: ^Context, id: string, label: string, val: ^f32, min_v, max_v
 			clay.TextDynamic(val_str, clay.TextElementConfig{
 				textColor = disabled ? p.text_muted : p.text_primary,
 				fontId    = FONT_ID_MONO,
-				fontSize  = m.font_size_sm,
+				fontSize  = m.font_size_md,
 			})
 		}
 		if clay.UI(clay_id(key))({
@@ -2255,6 +2419,30 @@ word_right :: proc(s: string, pos: int) -> int {
 	for i < len(s) && !is_word_byte(s[i]) { i += 1 }
 	for i < len(s) && is_word_byte(s[i])  { i += 1 }
 	return i
+}
+
+@(private)
+word_bounds_at :: proc(s: string, pos: int) -> (start, end: int) {
+	n := len(s)
+	if n == 0 { return 0, 0 }
+	p := clamp(pos, 0, n)
+	idx := p < n ? p : n - 1
+	if p > 0 && p < n && !is_word_byte(s[p]) && is_word_byte(s[p - 1]) {
+		idx = p - 1
+	}
+	start = idx
+	end = idx + 1
+	if is_word_byte(s[idx]) {
+		for start > 0 && is_word_byte(s[start - 1]) { start -= 1 }
+		for end < n && is_word_byte(s[end])         { end += 1 }
+	} else if s[idx] == ' ' || s[idx] == '\t' {
+		for start > 0 && (s[start - 1] == ' ' || s[start - 1] == '\t') { start -= 1 }
+		for end < n && (s[end] == ' ' || s[end] == '\t')               { end += 1 }
+	} else {
+		for start > 0 && !is_word_byte(s[start - 1]) && s[start - 1] != ' ' && s[start - 1] != '\t' { start -= 1 }
+		for end < n && !is_word_byte(s[end]) && s[end] != ' ' && s[end] != '\t'                     { end += 1 }
+	}
+	return start, end
 }
 
 line_edit_delete_range :: proc(s: ^Line_Edit_State, a, b: int) {
@@ -2476,9 +2664,11 @@ _line_edit_field :: proc(
 	if pressed(sig) && !over_action {
 		ctx.focused_key = key
 		ctx.text_edit_key = key
+		ctx.caret_blink_t0 = ctx.now_s
 		push_nav(ctx, .Text_Edit, key)
 	} else if ctx.focused_key == key && ctx.text_edit_key != key {
 		ctx.text_edit_key = key
+		ctx.caret_blink_t0 = ctx.now_s
 	}
 
 	has_icon := opts.leading_icon != 0 && font_atlas_has_glyph(ctx.font, opts.leading_icon, FONT_ID_ICON)
@@ -2512,13 +2702,19 @@ _line_edit_field :: proc(
 			state.cursor = state.len
 		} else if double_clicked(sig) && !over_action {
 			pos := hit_text_pos(ctx, txt, masked, m.font_size_md, ctx.input.pointer_pos.x - inner_x0 + state.scroll_x, font_id)
-			state.mark = masked ? 0 : word_left(txt, pos)
-			state.cursor = masked ? state.len : word_right(txt, pos)
+			if masked {
+				state.mark = 0
+				state.cursor = state.len
+			} else {
+				ws, we := word_bounds_at(txt, pos)
+				state.mark = ws
+				state.cursor = we
+			}
 		} else if pressed(sig) && !over_action {
 			pos := hit_text_pos(ctx, txt, masked, m.font_size_md, ctx.input.pointer_pos.x - inner_x0 + state.scroll_x, font_id)
 			state.cursor = pos
 			state.mark = pos
-		} else if dragging(sig) {
+		} else if dragging(sig) && ctx.drag_click_count <= 1 {
 			pos := hit_text_pos(ctx, txt, masked, m.font_size_md, ctx.input.pointer_pos.x - inner_x0 + state.scroll_x, font_id)
 			state.cursor = pos
 		}
@@ -3640,7 +3836,7 @@ Tab_Item :: struct {
 	icon:  rune,
 }
 
-tabs :: proc(ctx: ^Context, id: string, items: []Tab_Item, selected: ^int, variant: Tabs_Variant = .Underline) -> (changed: bool) {
+tabs :: proc(ctx: ^Context, id: string, items: []Tab_Item, selected: ^int, variant: Tabs_Variant = .Underline, full_width: bool = false) -> (changed: bool) {
 	if len(items) == 0 { return false }
 	bar_key, _ := key_from_string(id)
 	bar_box := get_box(ctx, bar_key)
@@ -3697,7 +3893,7 @@ tabs :: proc(ctx: ^Context, id: string, items: []Tab_Item, selected: ^int, varia
 
 	if clay.UI(clay_id(bar_key))({
 		layout = {
-			sizing          = {width = is_underline ? clay.SizingGrow() : clay.SizingFit(), height = clay.SizingFixed(m.control_h + 2)},
+			sizing          = {width = (is_underline || full_width) ? clay.SizingGrow() : clay.SizingFit(), height = clay.SizingFixed(m.control_h + 2)},
 			padding         = {left = pad, right = pad, top = pad, bottom = pad},
 			childGap        = u16(max(math.round((is_underline ? 4 : 2) * m.scale), 2)),
 			childAlignment  = {y = .Center},
@@ -3760,7 +3956,7 @@ tabs :: proc(ctx: ^Context, id: string, items: []Tab_Item, selected: ^int, varia
 			}
 			if clay.UI(clay_id(tk))({
 				layout = {
-					sizing          = {width = clay.SizingFit(), height = clay.SizingGrow()},
+					sizing          = {width = full_width ? clay.SizingGrow() : clay.SizingFit(), height = clay.SizingGrow()},
 					padding         = {left = item_pad, right = item_pad},
 					childGap        = u16(max(math.round(6 * m.scale), 4)),
 					childAlignment  = {x = .Center, y = .Center},
@@ -3778,6 +3974,335 @@ tabs :: proc(ctx: ^Context, id: string, items: []Tab_Item, selected: ^int, varia
 					textColor = tc,
 					fontSize  = m.font_size_md,
 				})
+			}
+		}
+	}
+	return changed
+}
+
+Choice_Card_Item :: struct {
+	label:     string,
+	subtitle:  string,
+	icon_rune: rune,
+	disabled:  bool,
+}
+
+Choice_Cards_Style :: enum {
+	Cards,     // Individual bordered cards with gaps
+	Segmented, // Unified recessed track with sliding active highlight
+}
+
+@(private)
+_choice_cards_next_enabled :: proc(items: []Choice_Card_Item, start_idx: int, step: int, wrap: bool) -> int {
+	n := len(items)
+	if n == 0 { return -1 }
+	idx := start_idx + step
+	if wrap {
+		for _ in 0 ..< n {
+			w := ((idx % n) + n) % n
+			if !items[w].disabled { return w }
+			idx += step
+		}
+		return -1
+	}
+	for idx >= 0 && idx < n {
+		if !items[idx].disabled { return idx }
+		idx += step
+	}
+	return -1
+}
+
+choice_cards :: proc(
+	ctx: ^Context,
+	id: string,
+	items: []Choice_Card_Item,
+	selected: ^int,
+	columns: int = 3,
+	compact: bool = false,
+	style: Choice_Cards_Style = .Cards,
+) -> (changed: bool) {
+	if len(items) == 0 { return false }
+	key, _ := key_from_string(id)
+	bar_box := get_box(ctx, key)
+	if ctx.inspect_mode { inspect_tag_box(ctx, key, "Choice Cards") }
+	m := metrics(ctx)
+	p := palette(ctx)
+	disabled := is_disabled(ctx)
+
+	is_seg := style == .Segmented
+	cols := max(columns, 1)
+	rows := (len(items) + cols - 1) / cols
+	pad := u16(max(math.round(3 * m.scale), 2))
+	gap := is_seg ? u16(max(math.round(2 * m.scale), 1)) : u16(max(math.round((compact ? 6 : 8) * m.scale), 4))
+	pad_x := math.round((compact ? (is_seg ? 8 : 10) : 12) * m.scale)
+	pad_y := compact ? f32(0) : max(math.round((is_seg ? 6 : 8) * m.scale), 4.0)
+	has_any_sub := false
+	if !compact {
+		for it in items {
+			if len(it.subtitle) > 0 {
+				has_any_sub = true
+				break
+			}
+		}
+	}
+	card_h := is_seg \
+		? (compact ? max(m.control_h + 2 - f32(pad) * 2, math.round(24 * m.scale)) : (has_any_sub ? math.round(50 * m.scale) : max(m.control_h, math.round(34 * m.scale)))) \
+		: (compact ? m.control_h : (has_any_sub ? math.round(54 * m.scale) : max(m.control_h + math.round(6 * m.scale), math.round(40 * m.scale))))
+	outer_rad := min(m.radius_md, (m.control_h + 2) * 0.5)
+	inner_rad := ctx.shape == .Square ? f32(0) : max(outer_rad - f32(pad), 2)
+	card_rad := min(m.radius_md, card_h * 0.5)
+	bw := u16(max(math.round(m.border_width), 1))
+	icon_gap := max(math.round(6 * m.scale), 4.0)
+	icon_sz := compact ? m.font_size_sm : m.font_size_md
+
+	pill_x: f32 = 0
+	pill_y: f32 = 0
+	pill_w: f32 = 0
+	pill_h: f32 = 0
+	has_pill := false
+	var_bar_extra: ^Draw_Extra = nil
+	if is_seg {
+		sel_idx := clamp(selected^, 0, len(items) - 1)
+		sel_ck, _ := key_from_string("##cc_item", u32(key) * 67 + u32(sel_idx))
+		sel_box := get_box(ctx, sel_ck, false)
+		if bar_box != nil && rect_width(bar_box.rect) > 1 && sel_box != nil && rect_width(sel_box.rect) > 1 {
+			target_x := sel_box.rect.x0 - bar_box.rect.x0
+			target_y := sel_box.rect.y0 - bar_box.rect.y0
+			target_w := rect_width(sel_box.rect)
+			target_h := rect_height(sel_box.rect)
+			if !bar_box.anim_init {
+				bar_box.anim_x = target_x
+				bar_box.anim_y = target_y
+				bar_box.anim_w = target_w
+				bar_box.anim_h = target_h
+				bar_box.anim_init = true
+			} else {
+				anim_towards(ctx, &bar_box.anim_x, target_x, 22.0, 0.25)
+				anim_towards(ctx, &bar_box.anim_y, target_y, 22.0, 0.25)
+				anim_towards(ctx, &bar_box.anim_w, target_w, 22.0, 0.25)
+				anim_towards(ctx, &bar_box.anim_h, target_h, 22.0, 0.25)
+			}
+			pill_x = bar_box.anim_x
+			pill_y = bar_box.anim_y
+			pill_w = bar_box.anim_w
+			pill_h = bar_box.anim_h
+		}
+		has_pill = pill_w > 2 && pill_h > 2
+		if !has_pill {
+			ctx.is_animating = true
+		}
+		var_bar_extra = alloc_extra(ctx, Draw_Extra{
+			kind        = .Rect_Decor,
+			has_pill    = has_pill,
+			pill_x      = pill_x,
+			pill_y      = pill_y,
+			pill_w      = pill_w,
+			pill_h      = pill_h,
+			pill_color  = p.tab_pill_bg,
+			pill_border = p.tab_pill_border,
+			pill_radii  = {inner_rad, inner_rad, inner_rad, inner_rad},
+		})
+	} else if bar_box != nil {
+		bar_box.anim_init = false
+	}
+
+	if clay.UI(clay_id(key))({
+		layout = {
+			sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+			padding         = is_seg ? clay.Padding{left = pad, right = pad, top = pad, bottom = pad} : clay.Padding{},
+			childGap        = gap,
+			layoutDirection = .TopToBottom,
+		},
+		backgroundColor = is_seg ? p.bg_input : [4]f32{},
+		cornerRadius    = is_seg ? clay.CornerRadiusAll(outer_rad) : clay.CornerRadius{},
+		border          = is_seg ? clay.BorderElementConfig{color = p.border_subtle, width = clay.BorderOutside(bw)} : clay.BorderElementConfig{},
+		userData        = var_bar_extra,
+	}) {
+		cc_nav_handled := false
+		for r := 0; r < rows; r += 1 {
+			if clay.UI()({
+				layout = {
+					sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+					childGap        = gap,
+					layoutDirection = .LeftToRight,
+				},
+			}) {
+				for c := 0; c < cols; c += 1 {
+					idx := r * cols + c
+					if idx >= len(items) {
+						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFixed(card_h)}}}) {}
+						continue
+					}
+
+					item := items[idx]
+					ck, _ := key_from_string("##cc_item", u32(key) * 67 + u32(idx))
+					item_disabled := disabled || item.disabled
+					sig := signal_from_key(ctx, ck, focusable = !item_disabled, clickable = !item_disabled)
+					cb := get_box(ctx, ck)
+					is_sel := idx == selected^
+
+					if !item_disabled && (clicked(sig) || (.Keyboard_Pressed in sig.flags)) {
+						if !is_sel {
+							selected^ = idx
+							changed = true
+						}
+					}
+
+					if !item_disabled && !cc_nav_handled && ctx.focused_key == ck {
+						for i := 0; i < ctx.input.key_event_count; i += 1 {
+							ev := ctx.input.key_events[i]
+							target := -1
+							if ev.key == sdl3.K_LEFT {
+								target = _choice_cards_next_enabled(items, idx, -1, true)
+							} else if ev.key == sdl3.K_RIGHT {
+								target = _choice_cards_next_enabled(items, idx, 1, true)
+							} else if ev.key == sdl3.K_UP {
+								target = _choice_cards_next_enabled(items, idx, -cols, false)
+							} else if ev.key == sdl3.K_DOWN {
+								target = _choice_cards_next_enabled(items, idx, cols, false)
+							}
+							if target >= 0 && target != idx {
+								nk, _ := key_from_string("##cc_item", u32(key) * 67 + u32(target))
+								ctx.focused_key = nk
+								cc_nav_handled = true
+								break
+							}
+						}
+					}
+
+					hot_t := (!item_disabled && cb != nil) ? cb.hot_t : 0
+					act_t := (!item_disabled && cb != nil) ? cb.active_t : 0
+					foc_t := (!item_disabled && cb != nil) ? cb.focus_t : 0
+
+					bg: [4]f32 = {}
+					brd := clay.BorderElementConfig{}
+					text_col: [4]f32
+					sub_col: [4]f32
+					icon_col: [4]f32
+					extra: ^Draw_Extra = nil
+
+					if is_seg {
+						if is_sel && !has_pill {
+							bg = p.tab_pill_bg
+							brd = {color = p.tab_pill_border, width = clay.BorderOutside(bw)}
+						} else if !is_sel && !item_disabled {
+							if act_t > 0.01 {
+								bg = color_alpha(p.bg_control_active, act_t * 0.65)
+							} else if hot_t > 0.01 {
+								bg = color_alpha(p.bg_3, hot_t * 0.5)
+							}
+						}
+						text_col = is_sel ? p.text_primary : color_lerp(p.text_muted, p.text_primary, hot_t)
+						sub_col = is_sel ? p.text_secondary : p.text_muted
+						icon_col = is_sel ? p.text_primary : color_lerp(p.text_muted, p.text_primary, hot_t)
+						if item_disabled {
+							text_col = color_alpha(p.text_muted, 0.55)
+							sub_col = color_alpha(p.text_muted, 0.45)
+							icon_col = color_alpha(p.text_muted, 0.55)
+						}
+						extra = (foc_t > 0.05 && !item_disabled) ? alloc_extra(ctx, Draw_Extra{
+							kind        = .Rect_Decor,
+							has_focus   = true,
+							focus_color = color_alpha(p.focus_ring, foc_t),
+							focus_thick = m.focus_ring,
+						}) : nil
+					} else {
+						bg_base := is_sel ? p.secondary_btn_hover : p.secondary_btn_bg
+						bg = color_lerp(bg_base, p.secondary_btn_hover, hot_t)
+						bg = color_lerp(bg, p.secondary_btn_active, act_t)
+						border_col := is_sel ? p.border_hover : color_lerp(p.secondary_btn_border, p.border_hover, hot_t)
+						text_col = p.text_primary
+						sub_col = is_sel ? p.text_secondary : p.text_muted
+						icon_col = is_sel ? p.text_primary : color_lerp(p.text_secondary, p.text_primary, hot_t)
+						if item_disabled {
+							bg = color_alpha(p.bg_3, 0.45)
+							border_col = color_alpha(p.border_subtle, 0.45)
+							text_col = p.text_muted
+							sub_col = p.text_muted
+							icon_col = p.text_muted
+						}
+						brd = {color = border_col, width = clay.BorderOutside(bw)}
+						top_c := bg
+						bot_c := bg
+						has_grad := !item_disabled && act_t > 0.01
+						if has_grad {
+							top_c = color_lerp(top_c, {0, 0, 0, bg.a}, act_t * 0.16)
+							bot_c = color_lerp(bot_c, {1, 1, 1, bg.a}, act_t * 0.04)
+						}
+						extra = alloc_extra(ctx, Draw_Extra{
+							kind         = .Rect_Decor,
+							has_gradient = has_grad,
+							top_color    = top_c,
+							bot_color    = bot_c,
+							has_focus    = foc_t > 0.05 && !item_disabled,
+							focus_color  = color_alpha(p.focus_ring, foc_t),
+							focus_thick  = m.focus_ring,
+						})
+					}
+
+					has_icon := item.icon_rune != 0 && ctx.font != nil && font_atlas_has_glyph(ctx.font, item.icon_rune, FONT_ID_ICON)
+					avail_w: f32 = (cb != nil && rect_width(cb.rect) > 1) ? max(rect_width(cb.rect) - pad_x * 2, 16) : 0
+					lbl_avail_w := avail_w > 0 ? max(avail_w - (has_icon ? (f32(icon_sz) + icon_gap) : 0), 12) : 0
+					disp_lbl := lbl_avail_w > 0 ? truncate_text_ellipsis(ctx, item.label, lbl_avail_w, m.font_size_md) : item.label
+					overflowed := lbl_avail_w > 0 && disp_lbl != item.label
+
+					show_sub := !compact && len(item.subtitle) > 0
+					disp_sub := item.subtitle
+					if show_sub && avail_w > 0 {
+						disp_sub = truncate_text_ellipsis(ctx, item.subtitle, avail_w, m.font_size_xs)
+						if disp_sub != item.subtitle { overflowed = true }
+					}
+
+					if clay.UI(clay_id(ck))({
+						layout = {
+							sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(card_h)},
+							padding         = {left = u16(pad_x), right = u16(pad_x), top = u16(pad_y), bottom = u16(pad_y)},
+							childGap        = u16(max(math.round(2 * m.scale), 1)),
+							childAlignment  = {x = .Center, y = .Center},
+							layoutDirection = .TopToBottom,
+						},
+						backgroundColor = bg,
+						cornerRadius    = clay.CornerRadiusAll(is_seg ? inner_rad : card_rad),
+						border          = brd,
+						userData        = extra,
+					}) {
+						if has_icon {
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingFit(), height = clay.SizingFit()},
+									childGap        = u16(icon_gap),
+									childAlignment  = {x = .Center, y = .Center},
+									layoutDirection = .LeftToRight,
+								},
+							}) {
+								icon(ctx, item.icon_rune, icon_sz, icon_col)
+								clay.TextDynamic(disp_lbl, clay.TextElementConfig{
+									textColor = text_col,
+									fontSize  = m.font_size_md,
+									wrapMode  = .None,
+								})
+							}
+						} else {
+							clay.TextDynamic(disp_lbl, clay.TextElementConfig{
+								textColor = text_col,
+								fontSize  = m.font_size_md,
+								wrapMode  = .None,
+							})
+						}
+						if show_sub {
+							clay.TextDynamic(disp_sub, clay.TextElementConfig{
+								textColor = sub_col,
+								fontSize  = m.font_size_xs,
+								wrapMode  = .None,
+							})
+						}
+					}
+
+					if overflowed {
+						tip := show_sub ? frame_fmt(ctx, "%s — %s", item.label, item.subtitle) : item.label
+						tooltip(ctx, ck, tip)
+					}
+				}
 			}
 		}
 	}
@@ -4119,8 +4644,8 @@ icon_button :: proc(ctx: ^Context, id: string, icon_rune: rune, variant: Button_
 	bg := color_lerp(bg_base, bg_hover, hot_t)
 	bg = color_lerp(bg, bg_act, act_t)
 	if disabled {
-		bg = color_alpha(p.bg_3, 0.45)
-		text_col = p.text_muted
+		bg = (in_grp || variant == .Ghost) ? {} : color_alpha(p.bg_3, 0.45)
+		text_col = color_alpha(p.text_muted, 0.40)
 		border_col = color_alpha(p.border_subtle, 0.45)
 	}
 
@@ -4153,7 +4678,7 @@ icon_button :: proc(ctx: ^Context, id: string, icon_rune: rune, variant: Button_
 		border          = {color = border_col, width = clay.BorderOutside(bw)},
 		userData        = extra,
 	}) {
-		ic := variant == .Primary ? text_col : color_lerp(p.text_secondary, text_col, hot_t)
+		ic := (variant == .Primary || disabled) ? text_col : color_lerp(p.text_secondary, text_col, hot_t)
 		icon(ctx, icon_rune, icon_sz, ic, fallback)
 	}
 	return sig
@@ -4340,8 +4865,8 @@ hold_button :: proc(
 	bg := color_lerp(bg_base, bg_hover, hot_t)
 	bg = color_lerp(bg, bg_act, act_t * 0.5)
 	if disabled {
-		bg = color_alpha(p.bg_3, 0.45)
-		text_col = p.text_muted
+		bg = (in_grp || variant == .Ghost) ? {} : color_alpha(p.bg_3, 0.45)
+		text_col = color_alpha(p.text_muted, 0.40)
 		border_col = color_alpha(p.border_subtle, 0.45)
 	}
 
@@ -4382,7 +4907,7 @@ hold_button :: proc(
 		userData        = extra,
 	}) {
 		if icon_rune != 0 || len(icon_fallback) > 0 {
-			ic := (variant == .Primary || variant == .Destructive) ? text_col : color_lerp(p.text_secondary, text_col, hot_t)
+			ic := (variant == .Primary || variant == .Destructive || disabled) ? text_col : color_lerp(p.text_secondary, text_col, hot_t)
 			icon(ctx, icon_rune, m.font_size_md, ic, icon_fallback)
 		}
 		if len(display) > 0 {
@@ -4418,6 +4943,9 @@ number_field :: proc(ctx: ^Context, id: string, value: ^f64, min_v, max_v: f64, 
 		ctx.active_key == dec_key || ctx.active_key == inc_key
 	sig := signal_from_key(ctx, key, focusable = true, clickable = !over_btn)
 	b := get_box(ctx, key)
+	if !disabled && b != nil {
+		register_wheel_capture_rect(ctx, b.clipped_rect)
+	}
 
 	mod_state := sdl3.GetModState()
 	click_mul: f64 = ((.LSHIFT in mod_state) || (.RSHIFT in mod_state)) ? 10.0 : 1.0
@@ -6262,7 +6790,7 @@ title_bar :: proc(
 		ctx.want_hand = false
 	}
 	drag_box := get_box(ctx, drag_key, false)
-	if drag_box != nil && rect_width(drag_box.rect) > 1 {
+	if drag_box != nil && rect_width(drag_box.rect) > 1 && (auto_hide || rect_width(ctx.title_bar_drag_rect) <= 1) {
 		ctx.title_bar_drag_rect = drag_box.rect
 	}
 	if double_clicked(drag_sig) {
@@ -6715,6 +7243,43 @@ format_channel_num :: proc(ctx: ^Context, val: f32, decimals: int) -> string {
 }
 
 @(private)
+color_history_reset :: proc(ctx: ^Context, owner: Key, initial_hex: u32) {
+	ctx.color_history[0] = initial_hex & 0xFFFFFF
+	ctx.color_history_count = 1
+	ctx.color_history_idx = 0
+	ctx.color_history_owner = owner
+	ctx.color_drag_pushed = false
+}
+
+@(private)
+color_history_push :: proc(ctx: ^Context, new_hex: u32, coalesce: bool = false) {
+	h := new_hex & 0xFFFFFF
+	if ctx.color_history_count <= 0 {
+		ctx.color_history[0] = h
+		ctx.color_history_count = 1
+		ctx.color_history_idx = 0
+		return
+	}
+	if ctx.color_history[ctx.color_history_idx] == h {
+		return
+	}
+	if coalesce && ctx.color_history_idx > 0 {
+		ctx.color_history[ctx.color_history_idx] = h
+		ctx.color_history_count = ctx.color_history_idx + 1
+		return
+	}
+	ctx.color_history_count = ctx.color_history_idx + 1
+	if ctx.color_history_count >= COLOR_HISTORY_CAP {
+		mem.copy(&ctx.color_history[0], &ctx.color_history[1], (COLOR_HISTORY_CAP - 1) * size_of(u32))
+		ctx.color_history_count = COLOR_HISTORY_CAP - 1
+		ctx.color_history_idx = ctx.color_history_count - 1
+	}
+	ctx.color_history[ctx.color_history_count] = h
+	ctx.color_history_idx = ctx.color_history_count
+	ctx.color_history_count += 1
+}
+
+@(private)
 sync_color_picker_edits :: proc(ctx: ^Context, owner: Key, cur_hex: u32, mode: int, ch: [3]f32, skip_edit: Key = 0) {
 	specs := color_mode_specs(mode)
 	hex_key, _ := key_from_string(frame_fmt(ctx, "##cp_hex_%d", u32(owner)))
@@ -6772,6 +7337,58 @@ color_picker_body :: proc(
 	mode := clamp(state_ctx.color_slider_mode, 0, 4)
 	specs := color_mode_specs(mode)
 	ch := state_ctx.color_channels
+
+	if state_ctx.color_history_owner != key || state_ctx.color_history_count <= 0 {
+		color_history_reset(state_ctx, key, cur_hex^)
+	}
+
+	// Handle Ctrl+Z (Undo) and Ctrl+Y / Ctrl+Shift+Z (Redo) anywhere inside the open color picker
+	for i := 0; i < ui_ctx.input.key_event_count; i += 1 {
+		ev := &ui_ctx.input.key_events[i]
+		ctrl := (.LCTRL in ev.mod) || (.RCTRL in ev.mod)
+		shift := (.LSHIFT in ev.mod) || (.RSHIFT in ev.mod)
+		if !ctrl || (ev.key != sdl3.K_Z && ev.key != sdl3.K_Y) {
+			continue
+		}
+		is_redo := ev.key == sdl3.K_Y || shift
+		ev.key = 0
+		restored_ok := false
+		restored_hex := cur_hex^
+		if is_redo {
+			if state_ctx.color_history_idx + 1 < state_ctx.color_history_count {
+				state_ctx.color_history_idx += 1
+				restored_hex = state_ctx.color_history[state_ctx.color_history_idx]
+				restored_ok = true
+			}
+		} else {
+			if state_ctx.color_history_idx > 0 {
+				state_ctx.color_history_idx -= 1
+				restored_hex = state_ctx.color_history[state_ctx.color_history_idx]
+				restored_ok = true
+			}
+		}
+		if restored_ok {
+			hex_color^ = restored_hex
+			cur_hex^ = restored_hex
+			changed^ = true
+			if trig_box != nil {
+				nh, ns, nv := hex_to_hsv(restored_hex)
+				if ns < 0.001 && trig_box.hsv_init {
+					nh = trig_box.hsv.x
+				}
+				trig_box.hsv = {nh, ns, nv}
+				trig_box.hsv_hex = restored_hex
+				trig_box.hsv_init = true
+			}
+			fallback_h := trig_box != nil ? trig_box.hsv.x : 0
+			ch = hex_to_mode_channels(restored_hex, mode, fallback_h)
+			state_ctx.color_channels = ch
+			state_ctx.color_channels_mode = mode
+			state_ctx.color_channels_hex = restored_hex
+			state_ctx.color_hex_owner = key
+			sync_color_picker_edits(state_ctx, key, restored_hex, mode, ch)
+		}
+	}
 
 	// Header row: color-space selector + screen eyedropper + popup always-on-top pin
 	mode_labels := [5]string{"OKLCH", "HWB", "HSL", "HSV", "RGB"}
@@ -6847,12 +7464,17 @@ color_picker_body :: proc(
 		mode: int,
 		ch: ^[3]f32,
 		skip_edit: Key = 0,
+		coalesce_history: bool = false,
+		preserve_hex: bool = false,
 	) {
-		new_hex := mode_channels_to_hex(mode, ch^)
-		if new_hex != cur_hex^ {
-			hex_color^ = new_hex
-			cur_hex^ = new_hex
-			changed^ = true
+		if !preserve_hex {
+			new_hex := mode_channels_to_hex(mode, ch^)
+			if new_hex != cur_hex^ {
+				hex_color^ = new_hex
+				cur_hex^ = new_hex
+				changed^ = true
+				color_history_push(state_ctx, new_hex, coalesce_history)
+			}
 		}
 		state_ctx.color_channels = ch^
 		state_ctx.color_channels_mode = mode
@@ -6888,6 +7510,7 @@ color_picker_body :: proc(
 			pos := pressed(bar_sig) ? input_press_pos(ui_ctx, 0) : ui_ctx.input.pointer_pos
 			nv: f32
 			if pressed(bar_sig) {
+				state_ctx.color_drag_pushed = false
 				nv = sp.min_v + clamp((pos.x - (bar_sig.rect.x0 + bar_pad_x)) / iw, 0, 1) * span
 				ui_ctx.drag_start_val = nv
 			} else if shift_held {
@@ -6898,7 +7521,11 @@ color_picker_body :: proc(
 				ui_ctx.drag_start_val = nv
 			}
 			ch[i] = nv
-			apply_channel_change(state_ctx, key, trig_box, hex_color, cur_hex, changed, mode, &ch)
+			prev_h := cur_hex^
+			apply_channel_change(state_ctx, key, trig_box, hex_color, cur_hex, changed, mode, &ch, 0, state_ctx.color_drag_pushed)
+			if cur_hex^ != prev_h {
+				state_ctx.color_drag_pushed = true
+			}
 		} else if (.Mouse_Over in bar_sig.flags) && bar_sig.scroll_delta.y != 0 {
 			step := sp.step * (shift_held ? 10.0 : 1.0)
 			dir: f32 = bar_sig.scroll_delta.y > 0 ? 1.0 : -1.0
@@ -6982,9 +7609,10 @@ color_picker_body :: proc(
 					hex_color^ = parsed
 					cur_hex^ = parsed
 					changed^ = true
+					color_history_push(state_ctx, parsed)
 					fallback_h := trig_box != nil ? trig_box.hsv.x : 0
 					ch = hex_to_mode_channels(cur_hex^, mode, fallback_h)
-					apply_channel_change(state_ctx, key, trig_box, hex_color, cur_hex, changed, mode, &ch, hex_key)
+					apply_channel_change(state_ctx, key, trig_box, hex_color, cur_hex, changed, mode, &ch, hex_key, false, true)
 				} else if .Commit in hex_sig.flags {
 					line_edit_set(&state_ctx.color_hex_edit, frame_fmt(ui_ctx, "#%06X", cur_hex^))
 				}
@@ -7118,15 +7746,18 @@ color_picker_body :: proc(
 				fmt_ed_key, _ := key_from_string(fmt_ed_id)
 				active_fmt_idx := slider_mode_to_fmt(mode)
 				fmt_sig := line_edit(ui_ctx, fmt_ed_id, &state_ctx.color_fmt_edit, "oklch(...)", 0, FONT_ID_MONO)
-				if parsed, ok := parse_color_input(line_edit_str(&state_ctx.color_fmt_edit), active_fmt_idx); ok && parsed != cur_hex^ {
-					hex_color^ = parsed
-					cur_hex^ = parsed
-					changed^ = true
-					fallback_h := trig_box != nil ? trig_box.hsv.x : 0
-					ch = hex_to_mode_channels(cur_hex^, mode, fallback_h)
-					apply_channel_change(state_ctx, key, trig_box, hex_color, cur_hex, changed, mode, &ch, fmt_ed_key)
-				} else if .Commit in fmt_sig.flags {
-					line_edit_set(&state_ctx.color_fmt_edit, format_mode_channels(ui_ctx, mode, ch))
+				if ui_ctx.text_edit_key == fmt_ed_key {
+					if parsed, ok := parse_color_input(line_edit_str(&state_ctx.color_fmt_edit), active_fmt_idx); ok && parsed != cur_hex^ {
+						hex_color^ = parsed
+						cur_hex^ = parsed
+						changed^ = true
+						color_history_push(state_ctx, parsed)
+						fallback_h := trig_box != nil ? trig_box.hsv.x : 0
+						ch = hex_to_mode_channels(cur_hex^, mode, fallback_h)
+						apply_channel_change(state_ctx, key, trig_box, hex_color, cur_hex, changed, mode, &ch, fmt_ed_key, false, true)
+					} else if .Commit in fmt_sig.flags {
+						line_edit_set(&state_ctx.color_fmt_edit, format_mode_channels(ui_ctx, mode, ch))
+					}
 				}
 				_ = copy_button(ui_ctx, frame_fmt(ui_ctx, "##cp_copy_fmt_%d", u32(key)), format_mode_channels(ui_ctx, mode, ch), .Secondary)
 			}
@@ -7202,6 +7833,7 @@ color_picker :: proc(
 
 	if open^ && (!was_open || ctx.color_hex_owner != key) {
 		ctx.color_hex_owner = key
+		color_history_reset(ctx, key, cur_hex)
 		if ctx.color_format != 0 {
 			ctx.color_slider_mode = fmt_to_slider_mode(ctx.color_format, ctx.color_slider_mode)
 		}
@@ -7256,6 +7888,7 @@ color_picker :: proc(
 						hex_color^ = picked
 						cur_hex = picked
 						changed = true
+						color_history_push(ctx, picked)
 					}
 					picked_str := frame_fmt(ctx, "#%06X", picked)
 					_ = sdl3.SetClipboardText(strings.clone_to_cstring(picked_str, context.temp_allocator))
@@ -8824,15 +9457,16 @@ text_area :: proc(
 			state.has_pref_x = false
 		} else if double_clicked(sig) {
 			pos := _text_area_hit_test(ctx.font, txt, lines, ctx.input.pointer_pos.x - inner_x0, ctx.input.pointer_pos.y - inner_y0 + state.scroll_y, line_h, m.font_size_md, font_id)
-			state.mark = word_left(txt, pos)
-			state.cursor = word_right(txt, pos)
+			ws, we := word_bounds_at(txt, pos)
+			state.mark = ws
+			state.cursor = we
 			state.has_pref_x = false
 		} else if pressed(sig) {
 			pos := _text_area_hit_test(ctx.font, txt, lines, ctx.input.pointer_pos.x - inner_x0, ctx.input.pointer_pos.y - inner_y0 + state.scroll_y, line_h, m.font_size_md, font_id)
 			state.cursor = pos
 			state.mark = pos
 			state.has_pref_x = false
-		} else if dragging(sig) {
+		} else if dragging(sig) && ctx.drag_click_count <= 1 {
 			pos := _text_area_hit_test(ctx.font, txt, lines, ctx.input.pointer_pos.x - inner_x0, ctx.input.pointer_pos.y - inner_y0 + state.scroll_y, line_h, m.font_size_md, font_id)
 			state.cursor = pos
 			state.has_pref_x = false
@@ -9150,7 +9784,7 @@ table :: proc(
 	sb_key, _ := key_from_string("##tbl_sb", u32(key))
 
 	tbl_sig := signal_from_key(ctx, key, true, false, false, false)
-	body_sig := signal_from_key(ctx, body_key, false)
+	body_sig := signal_from_key(ctx, body_key, false, false, false, false)
 	sb_sig := signal_from_key(ctx, sb_key, false)
 	if ctx.inspect_mode { inspect_tag_box(ctx, key, "Table") }
 
@@ -9780,21 +10414,29 @@ inline_edit :: proc(
 	p := palette(ctx)
 	fsz := font_size > 0 ? font_size : m.font_size_md
 
+	if editing^ && ctx.focused_key != edit_key && ctx.text_edit_key != edit_key {
+		editing^ = false
+		committed = true
+	}
+
 	if editing^ {
 		esig, _ := _line_edit_field(ctx, edit_id, state, Line_Edit_Options{placeholder = placeholder, font_id = font_id})
 		if ctx.focused_key != edit_key && ctx.text_edit_key != edit_key {
 			editing^ = false
 			committed = true
+			ctx.is_animating = true
 		} else if .Commit in esig.flags {
 			editing^ = false
 			ctx.text_edit_key = 0
 			committed = true
+			ctx.is_animating = true
 		} else {
 			for i := 0; i < ctx.input.key_event_count; i += 1 {
 				if ctx.input.key_events[i].key == sdl3.K_ESCAPE {
 					editing^ = false
 					ctx.text_edit_key = 0
 					cancelled = true
+					ctx.is_animating = true
 					break
 				}
 			}
@@ -10430,6 +11072,9 @@ filter_chips :: proc(
 				changed = true
 			}
 			rad := ctx.shape == .Square ? f32(0) : chip_h * 0.5
+			bg := active ? color_lerp(p.selection_bg, p.bg_control_hover, chot) : color_lerp(p.secondary_btn_bg, p.bg_control_hover, chot)
+			brd := active ? p.selection_border : color_lerp(p.secondary_btn_border, p.border_hover, chot)
+			fg := active ? p.text_primary : color_lerp(p.text_secondary, p.text_primary, chot)
 			if clay.UI(clay_id(ck))({
 				layout = {
 					sizing          = {width = clay.SizingFit(), height = clay.SizingFixed(chip_h)},
@@ -10438,15 +11083,15 @@ filter_chips :: proc(
 					childAlignment  = {x = .Center, y = .Center},
 					layoutDirection = .LeftToRight,
 				},
-				backgroundColor = active ? p.control_active_bg : color_lerp(p.bg_2, p.bg_control_hover, chot),
+				backgroundColor = bg,
 				cornerRadius    = clay.CornerRadiusAll(rad),
-				border          = active ? clay.BorderElementConfig{} : clay.BorderElementConfig{color = color_lerp(p.border_default, p.border_hover, chot), width = clay.BorderOutside(bw)},
+				border          = {color = brd, width = clay.BorderOutside(bw)},
 			}) {
 				if active {
-					icon(ctx, ICON_CHECK, u16(max(math.round(12 * m.scale), 10)), p.control_active_fg)
+					icon(ctx, ICON_CHECK, u16(max(math.round(12 * m.scale), 10)), fg)
 				}
 				clay.TextDynamic(labels[i], clay.TextElementConfig{
-					textColor = active ? p.control_active_fg : color_lerp(p.text_secondary, p.text_primary, chot),
+					textColor = fg,
 					fontSize  = m.font_size_xs,
 					wrapMode  = .None,
 				})
@@ -10736,7 +11381,10 @@ otp_input :: proc(
 				if len(txt) > 0 {
 					clay.TextDynamic(txt, clay.TextElementConfig{textColor = p.text_primary, fontId = FONT_ID_MONO, fontSize = u16(max(math.round(18 * m.scale), 14)), wrapMode = .None})
 				} else if is_cur {
-					clay.Text("|", clay.TextElementConfig{textColor = p.accent, fontId = FONT_ID_MONO, fontSize = m.font_size_md, wrapMode = .None})
+					ctx.is_animating = true
+					if caret_blink_visible(ctx) {
+						clay.Text("|", clay.TextElementConfig{textColor = p.accent, fontId = FONT_ID_MONO, fontSize = m.font_size_md, wrapMode = .None})
+					}
 				}
 			}
 		}
@@ -12294,10 +12942,10 @@ split_button :: proc(
 	bw := max(u16(m.border_width), 1)
 	is_pri := variant == .Primary
 	is_des := variant == .Destructive
-	base_bg := is_pri ? p.control_active_bg : (is_des ? (ctx.semantic_outline ? p.bg_2 : color_alpha(p.danger, 0.14)) : p.bg_3)
-	base_fg := is_pri ? p.control_active_fg : (is_des ? p.danger : p.text_primary)
-	brd_col := is_pri ? p.control_active_bg : (is_des ? color_alpha(p.danger, 0.55) : p.border_default)
-	div_col := is_pri ? color_alpha(p.control_active_fg, 0.25) : brd_col
+	base_bg := is_pri ? p.primary_btn_bg : (is_des ? (ctx.semantic_outline ? p.secondary_btn_bg : color_alpha(p.danger, 0.14)) : p.secondary_btn_bg)
+	base_fg := is_pri ? p.primary_btn_fg : (is_des ? p.danger : p.text_primary)
+	brd_col := is_pri ? p.primary_btn_border : (is_des ? color_alpha(p.danger, 0.55) : p.secondary_btn_border)
+	div_col := is_pri ? color_alpha(p.primary_btn_fg, 0.25) : brd_col
 
 	msig := signal_from_key(ctx, main_key)
 	dsig := signal_from_key(ctx, drop_key)
@@ -12495,9 +13143,9 @@ reactions :: proc(
 				clicked_idx = i
 			}
 			rad := ctx.shape == .Square ? f32(0) : pill_h * 0.5
-			bg := item.active ? p.selection_bg : color_lerp(p.bg_2, p.bg_control_hover, rhot)
-			brd := item.active ? p.accent : color_lerp(p.border_subtle, p.border_hover, rhot)
-			fg := item.active ? p.text_primary : p.text_secondary
+			bg := item.active ? color_lerp(p.selection_bg, p.bg_control_hover, rhot) : color_lerp(p.secondary_btn_bg, p.bg_control_hover, rhot)
+			brd := item.active ? p.selection_border : color_lerp(p.secondary_btn_border, p.border_hover, rhot)
+			fg := item.active ? p.text_primary : color_lerp(p.text_secondary, p.text_primary, rhot)
 			if clay.UI(clay_id(rk))({
 				layout = {
 					sizing          = {width = clay.SizingFit(), height = clay.SizingFixed(pill_h)},

@@ -9,13 +9,14 @@ import "core:unicode/utf8"
 import sdl3 "vendor:sdl3"
 import "clay"
 
-BOX_CACHE_CAP   :: 512
-DRAW_EXTRA_CAP  :: 512
+BOX_CACHE_CAP   :: 1024
+DRAW_EXTRA_CAP  :: 1024
 INST_BATCH_CAP  :: 512
 FOCUS_ORDER_CAP :: 128
 NAV_STACK_CAP   :: 8
 STYLE_STACK_CAP :: 16
 FRAME_STR_CAP   :: 16384
+COLOR_HISTORY_CAP :: 64
 
 Rect :: struct {
 	x0, y0, x1, y1: f32,
@@ -81,7 +82,9 @@ Box_State :: struct {
 	scroll_x:           f32,
 	scroll_target_x:    f32,
 	anim_x:             f32,
+	anim_y:             f32,
 	anim_w:             f32,
+	anim_h:             f32,
 	anim_init:          bool,
 	timer_until:        f64,
 	is_overlay:         bool,
@@ -269,7 +272,9 @@ Draw_Extra :: struct {
 	has_hold_fill:  bool,
 	pill_underline: bool,
 	pill_x:         f32,
+	pill_y:         f32,
 	pill_w:         f32,
+	pill_h:         f32,
 	pill_color:     [4]f32,
 	pill_border:    [4]f32,
 	pill_radii:     [4]f32,
@@ -342,8 +347,12 @@ Context :: struct {
 	next_hot_key:     Key,
 	active_key:       Key,
 	active_button:    int,
+	drag_click_count: int,
 	focused_key:      Key,
 	text_edit_key:    Key,
+	prev_text_edit_key: Key,
+	press_claimed_this_frame: bool,
+	caret_blink_t0:   f64,
 	press_history:    [3]Press_History_Entry,
 
 	has_blacklist:         bool,
@@ -371,6 +380,11 @@ Context :: struct {
 	color_channels:        [3]f32,
 	color_channels_mode:   int,
 	color_channels_hex:    u32,
+	color_history:         [COLOR_HISTORY_CAP]u32,
+	color_history_count:   int,
+	color_history_idx:     int,
+	color_history_owner:   Key,
+	color_drag_pushed:     bool,
 	color_grad_stops:      [3][13][4]f32,
 	color_eyedropper_owner:        Key,
 	color_eyedropper_preview:      u32,
@@ -673,7 +687,12 @@ update_window_metrics :: proc(ctx: ^Context, window: ^sdl3.Window) {
 	ctx.window = window
 	lw, lh, pw, ph: i32
 	_ = sdl3.GetWindowSize(window, &lw, &lh)
-	_ = sdl3.GetWindowSizeInPixels(window, &pw, &ph)
+	if cw, ch, ok := window_client_size(window); ok {
+		pw = cw
+		ph = ch
+	} else {
+		_ = sdl3.GetWindowSizeInPixels(window, &pw, &ph)
+	}
 	ds := sdl3.GetWindowDisplayScale(window)
 	ctx.input.display_scale = ds > 0.1 ? ds : 1.0
 	if lw > 0 && pw > 0 {
@@ -1203,6 +1222,7 @@ begin_frame :: proc(ctx: ^Context, w, h, dt: f32, now_s: f64) {
 	ctx.frame_f32_used = 0
 	ctx.focus_count = 0
 	ctx.next_hot_key = 0
+	ctx.press_claimed_this_frame = false
 	ctx.next_has_blacklist = false
 	ctx.next_blacklist_rect = {}
 	ctx.next_blacklist_count = 0
@@ -1224,11 +1244,24 @@ begin_frame :: proc(ctx: ^Context, w, h, dt: f32, now_s: f64) {
 	if ctx.active_key != 0 && ctx.active_button >= 0 && !ctx.input.mouse_down[ctx.active_button] && !ctx.input.mouse_released[ctx.active_button] {
 		ctx.active_key = 0
 		ctx.active_button = -1
+		ctx.drag_click_count = 0
+	}
+
+	if ctx.text_edit_key != ctx.prev_text_edit_key ||
+	   (ctx.text_edit_key != 0 && (ctx.input.key_event_count > 0 || ctx.input.text_len > 0 || ctx.input.mouse_pressed[0])) {
+		ctx.caret_blink_t0 = ctx.now_s
+		ctx.prev_text_edit_key = ctx.text_edit_key
 	}
 
 	clay.SetCurrentContext(ctx.clay_ctx)
 	clay.SetLayoutDimensions({ctx.window_w, ctx.window_h})
 	clay.BeginLayout()
+}
+
+caret_blink_visible :: proc(ctx: ^Context) -> bool {
+	if ctx == nil { return true }
+	elapsed := max(ctx.now_s - ctx.caret_blink_t0, 0.0)
+	return (int(math.floor(elapsed / 0.53)) & 1) == 0
 }
 
 register_blacklist_rect :: proc(ctx: ^Context, r: Rect, min_depth: int = 1) {
@@ -1383,6 +1416,10 @@ handle_tab_navigation :: proc(ctx: ^Context) {
 }
 
 anim_towards :: proc(ctx: ^Context, cur: ^f32, target: f32, speed: f32, eps: f32 = 0.004) {
+	if ctx.in_live_resize {
+		cur^ = target
+		return
+	}
 	diff := target - cur^
 	if math.abs(diff) <= eps {
 		cur^ = target
@@ -1448,12 +1485,16 @@ signal_from_key :: proc(ctx: ^Context, key: Key, focusable: bool = true, is_togg
 		rrelease_over := has_hit && rect_contains(hit_rect, rrelease_pos) && !point_in_blacklist(ctx, rrelease_pos, cur_depth)
 
 		if ctx.input.mouse_pressed[0] && (ctx.active_key == 0 || ctx.active_key == key) && press_over {
+			ctx.press_claimed_this_frame = true
 			ctx.active_key = key
 			ctx.active_button = 0
 			ctx.drag_start_mouse = press_pos
 			sig.flags += {.Left_Pressed}
 			if focusable {
 				ctx.focused_key = key
+				if ctx.text_edit_key != key {
+					ctx.text_edit_key = 0
+				}
 			}
 
 			is_double := ctx.press_history[0].key == key &&
@@ -1468,9 +1509,13 @@ signal_from_key :: proc(ctx: ^Context, key: Key, focusable: bool = true, is_togg
 			ctx.press_history[0] = Press_History_Entry{key = key, time_s = ctx.now_s, pos = press_pos}
 
 			if is_triple {
+				ctx.drag_click_count = 3
 				sig.flags += {.Left_Triple_Clicked}
 			} else if is_double {
+				ctx.drag_click_count = 2
 				sig.flags += {.Left_Double_Clicked}
+			} else {
+				ctx.drag_click_count = 1
 			}
 		}
 
@@ -1485,10 +1530,12 @@ signal_from_key :: proc(ctx: ^Context, key: Key, focusable: bool = true, is_togg
 				}
 				ctx.active_key = 0
 				ctx.active_button = -1
+				ctx.drag_click_count = 0
 			}
 		}
 
 		if ctx.input.mouse_pressed[2] && (ctx.active_key == 0 || ctx.active_key == key) && rpress_over {
+			ctx.press_claimed_this_frame = true
 			ctx.active_key = key
 			ctx.active_button = 2
 			sig.flags += {.Right_Pressed}
@@ -1564,11 +1611,7 @@ end_frame_and_render :: proc(ctx: ^Context, vsync: bool = true) {
 			agent_ipc_before_present(ctx)
 		}
 		t_render_end := sdl3.GetPerformanceCounter()
-		effective_vsync := vsync && !ctx.in_live_resize
-		ctx.backend->end_frame(effective_vsync)
-		if ctx.in_live_resize {
-			backend_wait_gpu_idle(ctx.backend)
-		}
+		ctx.backend->end_frame(vsync)
 		t_present_end := sdl3.GetPerformanceCounter()
 		if freq > 0 && ctx.frame_start_ticks > 0 {
 			ctx.last_build_ms = f32(f64(t_layout_start - ctx.frame_start_ticks) * 1000.0 / freq)
@@ -1589,6 +1632,13 @@ end_frame_and_render :: proc(ctx: ^Context, vsync: bool = true) {
 	ctx.wheel_capture_count = ctx.next_wheel_capture_count
 	for i := 0; i < ctx.next_wheel_capture_count; i += 1 {
 		ctx.wheel_capture_rects[i] = ctx.next_wheel_capture_rects[i]
+	}
+	if (ctx.input.mouse_pressed[0] || ctx.input.mouse_pressed[2]) && !ctx.press_claimed_this_frame {
+		if ctx.focused_key != 0 || ctx.text_edit_key != 0 {
+			ctx.focused_key = 0
+			ctx.text_edit_key = 0
+			ctx.is_animating = true
+		}
 	}
 	handle_tab_navigation(ctx)
 
@@ -1732,7 +1782,7 @@ emit_text :: proc(
 		g := font_atlas_get_glyph(ctx.font, r, m.size_px, font_id)
 		if g.w > 0 && g.h > 0 {
 			gx0 := math.round(pen_x + g.off_x)
-			gy0 := font_id == FONT_ID_ICON ? math.round(y + (m.line_height - g.h) * 0.5) : math.round(baseline_y + g.off_y)
+			gy0 := math.round(baseline_y + g.off_y)
 			push_inst(ctx, renderer, Rect2D_Inst{
 				dst          = {gx0, gy0, gx0 + g.w, gy0 + g.h},
 				src          = {g.src_x0, g.src_y0, g.src_x1, g.src_y1},
@@ -1874,8 +1924,13 @@ render_clay_commands :: proc(ctx: ^Context, cmds: ^clay.ClayArray(clay.RenderCom
 						pr = Rect{px, r.y1 - uh, px + extra.pill_w, r.y1}
 						emit_solid_rect(ctx, renderer, pr, extra.pill_color, extra.pill_color, extra.pill_color, extra.pill_color, extra.pill_radii)
 					} else {
-						pill_pad := math.round(3 * metrics(ctx).scale)
-						pr = Rect{px, r.y0 + pill_pad, px + extra.pill_w, r.y1 - pill_pad}
+						if extra.pill_h > 2 {
+							py := r.y0 + extra.pill_y
+							pr = Rect{px, py, px + extra.pill_w, py + extra.pill_h}
+						} else {
+							pill_pad := math.round(3 * metrics(ctx).scale)
+							pr = Rect{px, r.y0 + pill_pad, px + extra.pill_w, r.y1 - pill_pad}
+						}
 						emit_solid_rect(ctx, renderer, pr, extra.pill_color, extra.pill_color, extra.pill_color, extra.pill_color, extra.pill_radii)
 						if extra.pill_border.a > 0.001 {
 							emit_solid_rect(ctx, renderer, pr, extra.pill_border, extra.pill_border, extra.pill_border, extra.pill_border, extra.pill_radii, 1.0)
@@ -2328,15 +2383,18 @@ render_custom_extra :: proc(ctx: ^Context, renderer: ^Renderer_Backend, r: Rect,
 		}
 
 		if e.focused && disp_cursor == disp_mark {
-			cw := max(math.round(1.5 * s), 1.0)
-			cx := clamp(
-				math.round(text_x + font_atlas_measure_prefix_width(ctx.font, disp_text, disp_cursor, e.font_size, e.font_id) - cw * 0.5),
-				r.x0,
-				max(r.x1 - cw, r.x0),
-			)
-			pad_c := math.round(4 * s)
-			cr := Rect{cx, r.y0 + pad_c, cx + cw, r.y1 - pad_c}
-			emit_solid_rect(ctx, renderer, cr, e.color_d, e.color_d, e.color_d, e.color_d)
+			ctx.is_animating = true
+			if caret_blink_visible(ctx) {
+				cw := max(math.round(1.5 * s), 1.0)
+				cx := clamp(
+					math.round(text_x + font_atlas_measure_prefix_width(ctx.font, disp_text, disp_cursor, e.font_size, e.font_id) - cw * 0.5),
+					r.x0,
+					max(r.x1 - cw, r.x0),
+				)
+				pad_c := math.round(4 * s)
+				cr := Rect{cx, r.y0 + pad_c, cx + cw, r.y1 - pad_c}
+				emit_solid_rect(ctx, renderer, cr, e.color_d, e.color_d, e.color_d, e.color_d)
+			}
 		}
 
 		flush_instances(ctx, renderer)
@@ -2416,13 +2474,16 @@ render_custom_extra :: proc(ctx: ^Context, renderer: ^Renderer_Backend, r: Rect,
 		}
 
 		if e.focused && e.cursor == e.mark && len(lines) > 0 {
-			cur_li, cur_px := text_area_cursor_pos(ctx.font, e.text, lines, e.cursor, e.font_size, e.font_id)
-			if cur_li >= first_l && cur_li <= last_l {
-				cw := max(math.round(1.5 * s), 1.0)
-				cx := clamp(math.round(text_x + cur_px - cw * 0.5), r.x0, max(r.x1 - cw, r.x0))
-				ly := r.y0 + f32(cur_li) * line_h - scroll_y
-				pad_c := max(math.round(2 * s), 1)
-				emit_solid_rect(ctx, renderer, {cx, ly + pad_c, cx + cw, ly + line_h - pad_c}, e.color_d, e.color_d, e.color_d, e.color_d)
+			ctx.is_animating = true
+			if caret_blink_visible(ctx) {
+				cur_li, cur_px := text_area_cursor_pos(ctx.font, e.text, lines, e.cursor, e.font_size, e.font_id)
+				if cur_li >= first_l && cur_li <= last_l {
+					cw := max(math.round(1.5 * s), 1.0)
+					cx := clamp(math.round(text_x + cur_px - cw * 0.5), r.x0, max(r.x1 - cw, r.x0))
+					ly := r.y0 + f32(cur_li) * line_h - scroll_y
+					pad_c := max(math.round(2 * s), 1)
+					emit_solid_rect(ctx, renderer, {cx, ly + pad_c, cx + cw, ly + line_h - pad_c}, e.color_d, e.color_d, e.color_d, e.color_d)
+				}
 			}
 		}
 

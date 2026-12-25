@@ -69,9 +69,3 @@ backend_destroy_texture :: proc(b: ^Renderer_Backend, handle: Texture_Handle) {
 		d3d11_destroy_texture(b, handle)
 	}
 }
-
-backend_wait_gpu_idle :: proc(b: ^Renderer_Backend) {
-	when ODIN_OS == .Windows {
-		d3d11_wait_gpu_idle(b)
-	}
-}

@@ -34,7 +34,6 @@ D3D11_State :: struct {
 	ctx:          ^d3d11.IDeviceContext,
 	swapchain:          ^dxgi.ISwapChain1,
 	swapchain_flags:    dxgi.SWAP_CHAIN,
-	frame_waitable:     win.HANDLE,
 	hwnd:               win.HWND,
 	pace_timer:         win.HANDLE,
 	last_present_ticks: u64,
@@ -66,7 +65,6 @@ D3D11_State :: struct {
 	staging_tex:  ^d3d11.ITexture2D,
 	staging_w:    i32,
 	staging_h:    i32,
-	sync_query:   ^d3d11.IQuery,
 }
 
 @(private)
@@ -154,18 +152,10 @@ d3d11_load_or_compile_shader :: proc(rel_path, parent_path: string, entry, targe
 }
 
 @(private)
-d3d11_create_sync_query :: proc(s: ^D3D11_State) {
-	if s == nil || s.device == nil || s.sync_query != nil { return }
-	qdesc := d3d11.QUERY_DESC{Query = .EVENT}
-	_ = s.device->CreateQuery(&qdesc, &s.sync_query)
-}
-
-@(private)
 d3d11_create_pipeline :: proc(s: ^D3D11_State) -> bool {
 	if !d3d11_create_rtv(s) {
 		return false
 	}
-	d3d11_create_sync_query(s)
 
 	vs_bc, vs_owned, vs_ok := d3d11_load_or_compile_shader("shaders/rect_sdf_vs.dxbc", "../shaders/rect_sdf_vs.dxbc", "vs_main", "vs_5_0")
 	if !vs_ok { return false }
@@ -480,8 +470,6 @@ d3d11_init :: proc(b: ^Renderer_Backend, window: ^sdl3.Window, width, height: i3
 	}
 	defer factory->Release()
 
-	// Blt-model DISCARD presents into the HWND redirection surface so DWM synchronizes
-	// geometry and backbuffer pixels atomically during live resize (avoids FLIP lag/gaps).
 	sc_desc := dxgi.SWAP_CHAIN_DESC1{
 		Width       = u32(s.width),
 		Height      = u32(s.height),
@@ -489,8 +477,8 @@ d3d11_init :: proc(b: ^Renderer_Backend, window: ^sdl3.Window, width, height: i3
 		SampleDesc  = {Count = 1, Quality = 0},
 		BufferUsage = {.RENDER_TARGET_OUTPUT},
 		BufferCount = 2,
-		Scaling     = .STRETCH,
-		SwapEffect  = .DISCARD,
+		Scaling     = .NONE,
+		SwapEffect  = .FLIP_DISCARD,
 		AlphaMode   = .UNSPECIFIED,
 	}
 	hr = factory->CreateSwapChainForHwnd((^dxgi.IUnknown)(s.device), hwnd, &sc_desc, nil, nil, &s.swapchain)
@@ -498,6 +486,7 @@ d3d11_init :: proc(b: ^Renderer_Backend, window: ^sdl3.Window, width, height: i3
 		fmt.eprintln("CreateSwapChainForHwnd failed")
 		return false
 	}
+	_ = factory->MakeWindowAssociation(hwnd, {.NO_ALT_ENTER})
 	s.swapchain_flags = sc_desc.Flags
 
 	dxgi_device1: ^dxgi.IDevice1
@@ -581,15 +570,15 @@ d3d11_init_shared_window :: proc(parent: ^Renderer_Backend, window: ^sdl3.Window
 		SampleDesc  = {Count = 1, Quality = 0},
 		BufferUsage = {.RENDER_TARGET_OUTPUT},
 		BufferCount = 2,
-		Scaling     = .STRETCH,
-		SwapEffect  = .DISCARD,
+		Scaling     = .NONE,
+		SwapEffect  = .FLIP_DISCARD,
 		AlphaMode   = .UNSPECIFIED,
 	}
 	if factory->CreateSwapChainForHwnd((^dxgi.IUnknown)(s.device), hwnd, &sc_desc, nil, nil, &s.swapchain) < 0 || s.swapchain == nil {
 		d3d11_shutdown(&b)
 		return {}, false
 	}
-	d3d11_create_sync_query(s)
+	_ = factory->MakeWindowAssociation(hwnd, {.NO_ALT_ENTER})
 	if !d3d11_create_rtv(s) || !d3d11_create_inst_vb(s, 256) {
 		d3d11_shutdown(&b)
 		return {}, false
@@ -631,10 +620,6 @@ d3d11_shutdown :: proc(b: ^Renderer_Backend) {
 	if s.cb != nil { s.cb->Release() }
 	if s.vb != nil { s.vb->Release() }
 	if s.staging_tex != nil { s.staging_tex->Release() }
-	if s.sync_query != nil {
-		s.sync_query->Release()
-		s.sync_query = nil
-	}
 	if s.rtv != nil { s.rtv->Release() }
 	if s.owns_swapchain && s.swapchain != nil {
 		s.swapchain->Release()
@@ -643,10 +628,6 @@ d3d11_shutdown :: proc(b: ^Renderer_Backend) {
 		if s.pace_timer != nil {
 			win.CloseHandle(s.pace_timer)
 			s.pace_timer = nil
-		}
-		if s.frame_waitable != nil {
-			win.CloseHandle(s.frame_waitable)
-			s.frame_waitable = nil
 		}
 		if s.ctx != nil { s.ctx->Release() }
 		if s.device != nil { s.device->Release() }
@@ -670,7 +651,11 @@ d3d11_resize :: proc(b: ^Renderer_Backend, width, height: i32) {
 	if hr >= 0 {
 		s.width = width
 		s.height = height
-		d3d11_create_rtv(s)
+		if d3d11_create_rtv(s) {
+			clear := [4]f32{0, 0, 0, 0}
+			s.ctx->ClearRenderTargetView(s.rtv, &clear)
+			s.ctx->Flush()
+		}
 	}
 }
 
@@ -758,10 +743,6 @@ d3d11_write_globals :: proc(s: ^D3D11_State, tex_w, tex_h: f32) {
 d3d11_begin_frame :: proc(b: ^Renderer_Backend, clear_linear: [4]f32) {
 	s := (^D3D11_State)(b.impl)
 	if s == nil || s.rtv == nil { return }
-
-	if s.owns_device && s.frame_waitable != nil {
-		_ = win.WaitForSingleObjectEx(s.frame_waitable, 1000, true)
-	}
 
 	clear := clear_linear
 	s.ctx->OMSetRenderTargets(1, &s.rtv, nil)
@@ -967,30 +948,6 @@ d3d11_end_frame :: proc(b: ^Renderer_Backend, vsync: bool) {
 		}
 	}
 	s.last_wake_ticks = sdl3.GetPerformanceCounter()
-}
-
-// Waits for the GPU to finish blt-model Present into the HWND redirection surface (5 ms cap).
-d3d11_wait_gpu_idle :: proc(b: ^Renderer_Backend) {
-	if b == nil || b.impl == nil { return }
-	s := (^D3D11_State)(b.impl)
-	if s.ctx == nil || s.sync_query == nil { return }
-	s.ctx->End((^d3d11.IAsynchronous)(s.sync_query))
-	s.ctx->Flush()
-
-	freq := sdl3.GetPerformanceFrequency()
-	start := sdl3.GetPerformanceCounter()
-	timeout_ticks := freq > 0 ? (freq * 5) / 1000 : 0
-	done: d3d11.BOOL = false
-	for {
-		hr := s.ctx->GetData((^d3d11.IAsynchronous)(s.sync_query), &done, size_of(done), 0)
-		if hr == 0 || hr != 1 {
-			break
-		}
-		if timeout_ticks > 0 && sdl3.GetPerformanceCounter() - start >= timeout_ticks {
-			break
-		}
-		_ = win.SwitchToThread()
-	}
 }
 
 d3d11_read_backbuffer :: proc(b: ^Renderer_Backend, out_rgba: ^[dynamic]u8, width, height: ^i32) -> bool {

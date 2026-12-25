@@ -475,34 +475,26 @@ Live_Resize_Proc :: #type proc(userdata: rawptr, dt: f32, now_s: f64)
 
 // Must remain at a stable address until uninstall_live_resize returns.
 Live_Resize_Hook :: struct {
-	hwnd:               win.HWND,
-	orig_wndproc:       win.WNDPROC,
-	installed:          bool,
-	in_size_move:       bool,
-	window:             ^sdl3.Window,
-	wid:                sdl3.WindowID,
-	ctx:                ^Context,
-	on_redraw:          Live_Resize_Proc,
-	userdata:           rawptr,
-	event_ctx:          runtime.Context,
-	main_tid:           int,
-	in_render:          bool,
-	skip_next_expose:   bool,
-	expose_frame_index: u64,
-	last_watch_ticks:   u64,
-	watch_installed:    bool,
+	hwnd:             win.HWND,
+	orig_wndproc:     win.WNDPROC,
+	installed:        bool,
+	in_size_move:     bool,
+	window:           ^sdl3.Window,
+	ctx:              ^Context,
+	on_redraw:        Live_Resize_Proc,
+	userdata:         rawptr,
+	event_ctx:        runtime.Context,
+	main_tid:         int,
+	in_render:        bool,
+	last_watch_ticks: u64,
 }
 
 @(private)
-WVR_ALIGNTOP :: win.LRESULT(0x0010)
+WM_NCUAHDRAWCAPTION :: win.UINT(0x00AE)
 @(private)
-WVR_ALIGNLEFT :: win.LRESULT(0x0020)
+WM_NCUAHDRAWFRAME :: win.UINT(0x00AF)
 @(private)
-WVR_ALIGNBOTTOM :: win.LRESULT(0x0040)
-@(private)
-WVR_ALIGNRIGHT :: win.LRESULT(0x0080)
-@(private)
-WVR_REDRAW :: win.LRESULT(0x0300)
+SIZE_MINIMIZED :: win.WPARAM(1)
 
 @(private)
 NCCALCSIZE_PARAMS :: struct {
@@ -514,7 +506,44 @@ NCCALCSIZE_PARAMS :: struct {
 MAX_LIVE_RESIZE_HOOKS :: 16
 
 @(private)
+Custom_Window_Entry :: struct {
+	hwnd:                win.HWND,
+	window:              ^sdl3.Window,
+	custom_border:       bool,
+	composition_enabled: bool,
+	owned_hwnd:          bool,
+}
+
+@(private)
+g_custom_window_class_ok: bool
+@(private)
+g_creating_custom_border: bool
+@(private)
+g_custom_windows: [MAX_LIVE_RESIZE_HOOKS]Custom_Window_Entry
+@(private)
 g_live_resize_hooks: [MAX_LIVE_RESIZE_HOOKS]^Live_Resize_Hook
+
+@(private)
+find_custom_window_by_hwnd :: proc "system" (hwnd: win.HWND) -> ^Custom_Window_Entry {
+	if hwnd == nil { return nil }
+	for i := 0; i < MAX_LIVE_RESIZE_HOOKS; i += 1 {
+		if g_custom_windows[i].hwnd == hwnd {
+			return &g_custom_windows[i]
+		}
+	}
+	return nil
+}
+
+@(private)
+find_custom_window_by_sdl :: proc(window: ^sdl3.Window) -> ^Custom_Window_Entry {
+	if window == nil { return nil }
+	for i := 0; i < MAX_LIVE_RESIZE_HOOKS; i += 1 {
+		if g_custom_windows[i].window == window {
+			return &g_custom_windows[i]
+		}
+	}
+	return nil
+}
 
 @(private)
 find_live_resize_hook :: proc "system" (hwnd: win.HWND) -> ^Live_Resize_Hook {
@@ -524,6 +553,319 @@ find_live_resize_hook :: proc "system" (hwnd: win.HWND) -> ^Live_Resize_Hook {
 		}
 	}
 	return nil
+}
+
+@(private)
+apply_dwm_custom_frame :: proc "system" (hwnd: win.HWND, entry: ^Custom_Window_Entry) {
+	enabled: win.BOOL = false
+	_ = win.DwmIsCompositionEnabled(&enabled)
+	if entry != nil {
+		entry.composition_enabled = bool(enabled)
+	}
+	if bool(enabled) {
+		margins := win.MARGINS{0, 0, 1, 0}
+		_ = win.DwmExtendFrameIntoClientArea(hwnd, &margins)
+		policy := win.DWORD(win.DWMNCRENDERINGPOLICY.DWMNCRP_ENABLED)
+		_ = win.DwmSetWindowAttribute(
+			hwnd,
+			win.DWORD(win.DWMWINDOWATTRIBUTE.DWMWA_NCRENDERING_POLICY),
+			&policy,
+			size_of(policy),
+		)
+	}
+}
+
+// Mirrors raddebugger's Win32 custom-border message handling for WS_EX_NOREDIRECTIONBITMAP windows.
+@(private)
+handle_custom_border_msg :: proc "system" (
+	hwnd: win.HWND,
+	msg: win.UINT,
+	wparam: win.WPARAM,
+	lparam: win.LPARAM,
+	ctx: ^Context,
+) -> (res: win.LRESULT, handled: bool) {
+	entry := find_custom_window_by_hwnd(hwnd)
+	is_custom := g_creating_custom_border || (entry != nil && entry.custom_border)
+	if !is_custom {
+		return 0, false
+	}
+
+	switch msg {
+	case win.WM_ERASEBKGND:
+		return 1, true
+
+	case win.WM_NCPAINT:
+		if g_creating_custom_border || (entry != nil && !entry.composition_enabled) {
+			return 0, true
+		}
+		return 0, false
+
+	case win.WM_DWMCOMPOSITIONCHANGED:
+		apply_dwm_custom_frame(hwnd, entry)
+		return 0, true
+
+	case WM_NCUAHDRAWCAPTION, WM_NCUAHDRAWFRAME:
+		return 0, true
+
+	case win.WM_NCACTIVATE:
+		return win.DefWindowProcW(hwnd, msg, wparam, -1), true
+
+	case win.WM_NCCALCSIZE:
+		window_style := u32(win.GetWindowLongPtrW(hwnd, win.GWL_STYLE))
+		is_fullscreen := (window_style & u32(win.WS_OVERLAPPEDWINDOW)) == 0
+		if !is_fullscreen && lparam != 0 {
+			rect: ^win.RECT
+			if wparam == 0 {
+				rect = (^win.RECT)(uintptr(lparam))
+			} else {
+				rect = &((^NCCALCSIZE_PARAMS)(uintptr(lparam)).rgrc[0])
+			}
+			if bool(win.IsZoomed(hwnd)) {
+				mon := win.MonitorFromWindow(hwnd, .MONITOR_DEFAULTTONEAREST)
+				mi := win.MONITORINFO{cbSize = size_of(win.MONITORINFO)}
+				if mon != nil && bool(win.GetMonitorInfoW(mon, &mi)) {
+					rect^ = mi.rcWork
+					// Leave 1px at the bottom when the taskbar is auto-hidden so hover still reveals it.
+					if mi.rcWork == mi.rcMonitor {
+						rect.bottom -= 1
+					}
+				} else {
+					dpi := win.GetDpiForWindow(hwnd)
+					if dpi == 0 { dpi = 96 }
+					frame_x := win.GetSystemMetricsForDpi(win.SM_CXFRAME, dpi)
+					frame_y := win.GetSystemMetricsForDpi(win.SM_CYFRAME, dpi)
+					padding := win.GetSystemMetricsForDpi(win.SM_CXPADDEDBORDER, dpi)
+					rect.left   += frame_x + padding
+					rect.right  -= frame_x + padding
+					rect.top    += frame_y + padding
+					rect.bottom -= frame_y + padding + 1
+				}
+			} else {
+				dpi := win.GetDpiForWindow(hwnd)
+				if dpi == 0 { dpi = 96 }
+				frame_x := win.GetSystemMetricsForDpi(win.SM_CXFRAME, dpi)
+				frame_y := win.GetSystemMetricsForDpi(win.SM_CYFRAME, dpi)
+				padding := win.GetSystemMetricsForDpi(win.SM_CXPADDEDBORDER, dpi)
+				rect.right  -= frame_x + padding
+				rect.left   += frame_x + padding
+				rect.bottom -= frame_y + padding
+			}
+		}
+		return 0, true
+
+	case win.WM_NCHITTEST:
+		window_style := u32(win.GetWindowLongPtrW(hwnd, win.GWL_STYLE))
+		is_fullscreen := (window_style & u32(win.WS_OVERLAPPEDWINDOW)) == 0
+		if is_fullscreen {
+			return 0, false
+		}
+		maximized := bool(win.IsZoomed(hwnd))
+		if !maximized {
+			def_res := win.DefWindowProcW(hwnd, msg, wparam, lparam)
+			switch def_res {
+			case win.HTNOWHERE, win.HTRIGHT, win.HTLEFT, win.HTTOPLEFT,
+			     win.HTTOPRIGHT, win.HTBOTTOMRIGHT, win.HTBOTTOM, win.HTBOTTOMLEFT:
+				return def_res, true
+			}
+		}
+
+		pt := win.POINT{
+			x = i32(i16(lparam & 0xFFFF)),
+			y = i32(i16((lparam >> 16) & 0xFFFF)),
+		}
+		_ = win.ScreenToClient(hwnd, &pt)
+
+		if !maximized {
+			dpi := win.GetDpiForWindow(hwnd)
+			if dpi == 0 { dpi = 96 }
+			frame_x := win.GetSystemMetricsForDpi(win.SM_CXFRAME, dpi)
+			frame_y := win.GetSystemMetricsForDpi(win.SM_CYFRAME, dpi)
+			if pt.y >= 0 && pt.y < frame_y {
+				rc: win.RECT
+				if bool(win.GetClientRect(hwnd, &rc)) {
+					if pt.x < frame_x { return win.HTTOPLEFT, true }
+					if pt.x >= (rc.right - rc.left) - frame_x { return win.HTTOPRIGHT, true }
+				}
+				return win.HTTOP, true
+			}
+		}
+		if ctx != nil {
+			drag := ctx.title_bar_drag_rect
+			if drag.x1 - drag.x0 > 1.0 &&
+			   f32(pt.x) >= drag.x0 && f32(pt.x) < drag.x1 &&
+			   f32(pt.y) >= drag.y0 && f32(pt.y) < drag.y1 {
+				return win.HTCAPTION, true
+			}
+		}
+		return win.HTCLIENT, true
+	}
+
+	return 0, false
+}
+
+@(private)
+custom_window_base_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> win.LRESULT {
+	if res, handled := handle_custom_border_msg(hwnd, msg, wparam, lparam, nil); handled {
+		return res
+	}
+	return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+@(private)
+ensure_custom_window_class :: proc() -> bool {
+	if g_custom_window_class_ok { return true }
+	hinst := win.HINSTANCE(win.GetModuleHandleW(nil))
+	cls_name := win.utf8_to_wstring("CustomUI_Window")
+	wc := win.WNDCLASSEXW{
+		cbSize        = size_of(win.WNDCLASSEXW),
+		style         = win.CS_HREDRAW | win.CS_VREDRAW,
+		lpfnWndProc   = custom_window_base_wndproc,
+		hInstance     = hinst,
+		hCursor       = win.LoadCursorW(nil, win.LPCWSTR(win._IDC_ARROW)),
+		lpszClassName = cls_name,
+	}
+	if win.RegisterClassExW(&wc) == 0 {
+		existing: win.WNDCLASSEXW
+		existing.cbSize = size_of(win.WNDCLASSEXW)
+		if !bool(win.GetClassInfoExW(hinst, cls_name, &existing)) {
+			return false
+		}
+	}
+	g_custom_window_class_ok = true
+	return true
+}
+
+// Creates a Win32 HWND with WS_EX_NOREDIRECTIONBITMAP (when custom_border=true) and wraps it in SDL3.
+create_window :: proc(title: string, width, height: i32, flags: sdl3.WindowFlags = {}, custom_border: bool = true) -> ^sdl3.Window {
+	if !custom_border {
+		c_buf: [256]u8
+		n := min(len(title), len(c_buf) - 1)
+		copy(c_buf[:n], title[:n])
+		c_buf[n] = 0
+		return sdl3.CreateWindow(cstring(&c_buf[0]), width, height, flags)
+	}
+
+	if !ensure_custom_window_class() {
+		return nil
+	}
+
+	slot := -1
+	for i := 0; i < MAX_LIVE_RESIZE_HOOKS; i += 1 {
+		if g_custom_windows[i].hwnd == nil {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 {
+		return nil
+	}
+
+	hinst := win.HINSTANCE(win.GetModuleHandleW(nil))
+	title_w := win.utf8_to_wstring(title, context.temp_allocator)
+	cls_w := win.utf8_to_wstring("CustomUI_Window", context.temp_allocator)
+
+	style := win.WS_OVERLAPPEDWINDOW | win.WS_SIZEBOX
+	if !(.RESIZABLE in flags) {
+		style &= ~(win.WS_THICKFRAME | win.WS_MAXIMIZEBOX | win.WS_SIZEBOX)
+	}
+	ex_style := win.WS_EX_APPWINDOW | win.WS_EX_NOREDIRECTIONBITMAP
+	if .ALWAYS_ON_TOP in flags {
+		ex_style |= win.WS_EX_TOPMOST
+	}
+	if .NOT_FOCUSABLE in flags {
+		ex_style |= win.WS_EX_NOACTIVATE
+	}
+
+	g_creating_custom_border = true
+	hwnd := win.CreateWindowExW(
+		ex_style,
+		cls_w,
+		title_w,
+		style,
+		win.CW_USEDEFAULT,
+		win.CW_USEDEFAULT,
+		max(width, 1),
+		max(height, 1),
+		nil,
+		nil,
+		hinst,
+		nil,
+	)
+	g_creating_custom_border = false
+	if hwnd == nil {
+		return nil
+	}
+
+	g_custom_windows[slot] = Custom_Window_Entry{
+		hwnd          = hwnd,
+		custom_border = true,
+		owned_hwnd    = true,
+	}
+	apply_dwm_custom_frame(hwnd, &g_custom_windows[slot])
+
+	props := sdl3.CreateProperties()
+	defer sdl3.DestroyProperties(props)
+	_ = sdl3.SetPointerProperty(props, sdl3.PROP_WINDOW_CREATE_WIN32_HWND_POINTER, rawptr(hwnd))
+	if .HIGH_PIXEL_DENSITY in flags {
+		_ = sdl3.SetBooleanProperty(props, sdl3.PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true)
+	}
+	window := sdl3.CreateWindowWithProperties(props)
+	if window == nil {
+		g_custom_windows[slot] = {}
+		_ = win.DestroyWindow(hwnd)
+		return nil
+	}
+	g_custom_windows[slot].window = window
+
+	// Re-apply frame bounds after SDL3 attaches so WM_NCCALCSIZE takes effect cleanly.
+	_ = win.SetWindowPos(
+		hwnd,
+		nil,
+		0, 0, 0, 0,
+		win.SWP_FRAMECHANGED | win.SWP_NOMOVE | win.SWP_NOSIZE | win.SWP_NOZORDER | win.SWP_NOACTIVATE,
+	)
+	if !(.HIDDEN in flags) {
+		_ = sdl3.ShowWindow(window)
+	}
+	return window
+}
+
+destroy_window :: proc(window: ^sdl3.Window) {
+	if window == nil { return }
+	entry := find_custom_window_by_sdl(window)
+	owned_hwnd: win.HWND
+	if entry != nil {
+		if entry.owned_hwnd {
+			owned_hwnd = entry.hwnd
+		}
+		entry^ = {}
+	}
+	sdl3.DestroyWindow(window)
+	if owned_hwnd != nil && bool(win.IsWindow(owned_hwnd)) {
+		_ = win.DestroyWindow(owned_hwnd)
+	}
+}
+
+@(private)
+window_client_size :: proc(window: ^sdl3.Window) -> (w, h: i32, ok: bool) {
+	if window == nil { return 0, 0, false }
+	props := sdl3.GetWindowProperties(window)
+	hwnd := win.HWND(sdl3.GetPointerProperty(props, sdl3.PROP_WINDOW_WIN32_HWND_POINTER, nil))
+	if hwnd != nil {
+		rc: win.RECT
+		if bool(win.GetClientRect(hwnd, &rc)) {
+			cw := rc.right - rc.left
+			ch := rc.bottom - rc.top
+			if cw > 0 && ch > 0 {
+				return cw, ch, true
+			}
+		}
+	}
+	pw, ph: i32
+	if sdl3.GetWindowSizeInPixels(window, &pw, &ph) && pw > 0 && ph > 0 {
+		return pw, ph, true
+	}
+	return 0, 0, false
 }
 
 @(private)
@@ -544,112 +886,24 @@ uninstall_live_resize_wndproc :: proc "system" (hook: ^Live_Resize_Hook) {
 }
 
 @(private)
-live_resize_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> win.LRESULT {
-	hook := find_live_resize_hook(hwnd)
-	if hook == nil {
-		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+live_resize_do_redraw :: proc(hook: ^Live_Resize_Hook) {
+	if hook == nil || hook.in_render || hook.ctx == nil || hook.window == nil || hook.on_redraw == nil {
+		return
 	}
-	orig := hook.orig_wndproc
-
-	if msg == win.WM_ERASEBKGND {
-		return 1
-	}
-
-	if msg == win.WM_ENTERSIZEMOVE {
-		hook.in_size_move = true
-		return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-	}
-
-	if msg == win.WM_EXITSIZEMOVE {
-		hook.in_size_move = false
-		return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-	}
-
-	if msg == win.WM_WINDOWPOSCHANGING && lparam != 0 {
-		res := win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-		// Phase-lock live resize transactions immediately after a DWM vblank so win32k
-		// never updates HWND.top right before composition scans out the old surface.
-		if hook.in_size_move && !bool(win.IsIconic(hwnd)) {
-			wp := (^win.WINDOWPOS)(uintptr(lparam))
-			if (wp.flags & win.SWP_NOSIZE) == 0 {
-				cur_r: win.RECT
-				if bool(win.GetWindowRect(hwnd, &cur_r)) {
-					cur_w := cur_r.right - cur_r.left
-					cur_h := cur_r.bottom - cur_r.top
-					if wp.cx != cur_w || wp.cy != cur_h {
-						_ = win.DwmFlush()
-					}
-				}
-			}
-		}
-		return res
-	}
-
-	if msg == win.WM_NCCALCSIZE && wparam != 0 && lparam != 0 {
-		res := win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-		if res == 0 {
-			p := (^NCCALCSIZE_PARAMS)(uintptr(lparam))
-			new_w := p.rgrc[0].right - p.rgrc[0].left
-			new_h := p.rgrc[0].bottom - p.rgrc[0].top
-			old_w := p.rgrc[2].right - p.rgrc[2].left
-			old_h := p.rgrc[2].bottom - p.rgrc[2].top
-			if new_w != old_w || new_h != old_h {
-				top_moved := p.rgrc[0].top != p.rgrc[2].top && p.rgrc[0].bottom == p.rgrc[2].bottom
-				left_moved := p.rgrc[0].left != p.rgrc[2].left && p.rgrc[0].right == p.rgrc[2].right
-				if top_moved || left_moved {
-					return (top_moved ? WVR_ALIGNBOTTOM : WVR_ALIGNTOP) | (left_moved ? WVR_ALIGNRIGHT : WVR_ALIGNLEFT)
-				}
-				return WVR_REDRAW
-			}
-		}
-		return res
-	}
-
-	if msg == win.WM_NCDESTROY {
-		uninstall_live_resize_wndproc(hook)
-		return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-	}
-
-	return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-}
-
-@(private)
-live_resize_event_watch :: proc "c" (userdata: rawptr, event: ^sdl3.Event) -> bool {
-	if userdata == nil || event == nil { return true }
-	hook := (^Live_Resize_Hook)(userdata)
-	if !hook.watch_installed || hook.in_render || hook.ctx == nil || hook.window == nil || hook.on_redraw == nil {
-		return true
-	}
-	et := event.type
-	if et != .WINDOW_RESIZED && et != .WINDOW_PIXEL_SIZE_CHANGED && et != .WINDOW_EXPOSED {
-		return true
-	}
-	if event.window.windowID != hook.wid {
-		return true
-	}
-	context = hook.event_ctx
 	if sync.current_thread_id() != hook.main_tid {
-		return true
+		return
 	}
 	if hook.ctx.in_live_resize {
-		return true
+		return
 	}
-
-	pw, ph: i32
-	if !sdl3.GetWindowSizeInPixels(hook.window, &pw, &ph) || pw <= 0 || ph <= 0 {
-		return true
+	rc: win.RECT
+	if !bool(win.GetClientRect(hook.hwnd, &rc)) {
+		return
 	}
-
-	cur_w := i32(hook.ctx.window_w)
-	cur_h := i32(hook.ctx.window_h)
-	if et == .WINDOW_EXPOSED {
-		if hook.skip_next_expose && hook.ctx.frame_index == hook.expose_frame_index && pw == cur_w && ph == cur_h {
-			hook.skip_next_expose = false
-			return true
-		}
-		hook.skip_next_expose = false
-	} else if pw == cur_w && ph == cur_h {
-		return true
+	cw := rc.right - rc.left
+	ch := rc.bottom - rc.top
+	if cw <= 0 || ch <= 0 {
+		return
 	}
 
 	freq := f64(sdl3.GetPerformanceFrequency())
@@ -670,16 +924,70 @@ live_resize_event_watch :: proc "c" (userdata: rawptr, event: ^sdl3.Event) -> bo
 
 	update_window_metrics(hook.ctx, hook.window)
 	hook.on_redraw(hook.userdata, dt, now_s)
-	if et != .WINDOW_EXPOSED {
-		hook.skip_next_expose = true
-		hook.expose_frame_index = hook.ctx.frame_index
+}
+
+@(private)
+live_resize_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> win.LRESULT {
+	hook := find_live_resize_hook(hwnd)
+	if hook == nil {
+		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
 	}
-	return true
+	orig := hook.orig_wndproc
+
+	if msg == win.WM_ERASEBKGND {
+		return 1
+	}
+
+	if res, handled := handle_custom_border_msg(hwnd, msg, wparam, lparam, hook.ctx); handled {
+		return res
+	}
+
+	if msg == win.WM_ENTERSIZEMOVE {
+		hook.in_size_move = true
+		return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+	}
+
+	if msg == win.WM_EXITSIZEMOVE {
+		hook.in_size_move = false
+		return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+	}
+
+	if msg == win.WM_SIZE || msg == win.WM_PAINT {
+		if msg == win.WM_SIZE {
+			// Let SDL3 update its cached window metrics before we paint the resized frame.
+			_ = win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+			if wparam == SIZE_MINIMIZED {
+				return 0
+			}
+		}
+		if !hook.in_render && !bool(win.IsIconic(hwnd)) {
+			context = hook.event_ctx
+			ps: win.PAINTSTRUCT
+			_ = win.BeginPaint(hwnd, &ps)
+			live_resize_do_redraw(hook)
+			_ = win.EndPaint(hwnd, &ps)
+			_ = win.DwmFlush()
+			return 0
+		}
+		if msg == win.WM_PAINT {
+			ps: win.PAINTSTRUCT
+			_ = win.BeginPaint(hwnd, &ps)
+			_ = win.EndPaint(hwnd, &ps)
+		}
+		return 0
+	}
+
+	if msg == win.WM_NCDESTROY {
+		uninstall_live_resize_wndproc(hook)
+		return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+	}
+
+	return win.CallWindowProcW(orig, hwnd, msg, wparam, lparam)
 }
 
 install_live_resize :: proc(hook: ^Live_Resize_Hook, window: ^sdl3.Window, ctx: ^Context, on_redraw: Live_Resize_Proc, userdata: rawptr) -> bool {
 	if hook == nil || window == nil || ctx == nil || on_redraw == nil { return false }
-	if hook.installed || hook.watch_installed {
+	if hook.installed {
 		uninstall_live_resize(hook)
 	}
 
@@ -699,7 +1007,6 @@ install_live_resize :: proc(hook: ^Live_Resize_Hook, window: ^sdl3.Window, ctx: 
 	hook^ = Live_Resize_Hook{
 		hwnd      = hwnd,
 		window    = window,
-		wid       = sdl3.GetWindowID(window),
 		ctx       = ctx,
 		on_redraw = on_redraw,
 		userdata  = userdata,
@@ -716,27 +1023,15 @@ install_live_resize :: proc(hook: ^Live_Resize_Hook, window: ^sdl3.Window, ctx: 
 	}
 	hook.orig_wndproc = win.WNDPROC(rawptr(uintptr(prev)))
 	hook.installed = true
-
-	if !sdl3.AddEventWatch(live_resize_event_watch, hook) {
-		uninstall_live_resize(hook)
-		return false
-	}
-	hook.watch_installed = true
 	return true
 }
 
 uninstall_live_resize :: proc(hook: ^Live_Resize_Hook) {
 	if hook == nil { return }
-	if hook.watch_installed {
-		hook.watch_installed = false
-		sdl3.RemoveEventWatch(live_resize_event_watch, hook)
-	}
 	uninstall_live_resize_wndproc(hook)
 	hook.window = nil
-	hook.wid = 0
 	hook.ctx = nil
 	hook.on_redraw = nil
 	hook.userdata = nil
 	hook.in_render = false
-	hook.skip_next_expose = false
 }
