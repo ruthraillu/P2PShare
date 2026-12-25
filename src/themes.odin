@@ -994,123 +994,86 @@ render_appearance_settings :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 	// 1. Built-in Presets & Saved Themes Library
 	ui.section_label(ctx, config.tr(lang, .Preset_Themes_Upper))
 	if ui.card(ctx) {
-		if ui.settings_row(ctx, config.tr(lang, .Builtin_Presets), config.tr(lang, .Builtin_Presets_Hint)) {
-			if clay.UI()({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, childGap = u16(m.gap), childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##th_dark", config.tr(lang, .Theme_Dark)), .Secondary)) {
-					apply_showcase_dark_theme(app_s, ctx, true)
-				}
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##th_light", config.tr(lang, .Theme_Light)), .Secondary)) {
-					apply_builtin_theme_seed(app_s, ctx, ui.THEME_CUI_LIGHT, "Light")
-				}
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##th_hc", config.tr(lang, .Theme_High_Contrast)), .Secondary)) {
-					apply_builtin_theme_seed(app_s, ctx, ui.THEME_HIGH_CONTRAST, "High Contrast")
-				}
-				if app_s.theme_override_mask != {} {
-					if ui.clicked(ui.button(ctx, fmt.tprintf("%s##reset_theme_swatches", config.tr(lang, .Reset_Swatches)), .Ghost)) {
-						app_s.theme_override_mask = {}
-						apply_custom_theme(app_s, ctx)
-						persist_config_now(app_s)
-					}
-				}
-			}
-		}
-
-		ui.hairline(ctx)
-		if ui.settings_row(ctx, config.tr(lang, .Save_Current_Theme), config.tr(lang, .Save_Current_Theme_Hint)) {
-			if clay.UI()({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, childGap = u16(m.gap), childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
-				if clay.UI()({layout = {sizing = {width = clay.SizingFixed(math.round(180 * m.scale)), height = clay.SizingFit()}}}) {
-					nsig := ui.line_edit(ctx, "##custom_theme_name", &app_s.theme_name_input, config.tr(lang, .Theme_Name_Placeholder))
-					if .Commit in nsig.flags {
-						_ = save_theme_to_library(app_s, ctx)
-					}
-				}
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##save_lib_theme", config.tr(lang, .Save_Theme_Btn)), .Primary)) {
-					_ = save_theme_to_library(app_s, ctx)
-				}
-			}
-		}
-
-		ui.hairline(ctx)
-		active_theme_label := config.tr(lang, .None_Label)
+		theme_opts := make([dynamic]string, 0, 3 + len(app_s.saved_themes), context.temp_allocator)
+		append(&theme_opts, config.tr(lang, .Theme_Dark))
+		append(&theme_opts, config.tr(lang, .Theme_Light))
+		append(&theme_opts, config.tr(lang, .Theme_High_Contrast))
+		sel_theme := 0
 		if len(app_s.cfg.theme.active_theme) > 0 {
-			active_theme_label = app_s.cfg.theme.active_theme
-			for entry in app_s.saved_themes {
+			for entry, idx in app_s.saved_themes {
 				if entry.file_name == app_s.cfg.theme.active_theme {
-					active_theme_label = entry.name
+					sel_theme = 3 + idx
 					break
 				}
 			}
+		} else if app_s.theme_base_hex == ui.THEME_CUI_LIGHT.base_hex {
+			sel_theme = 1
+		} else if app_s.theme_base_hex == ui.THEME_HIGH_CONTRAST.base_hex && app_s.theme_contrast >= 0.99 {
+			sel_theme = 2
 		}
-		saved_acc_title := ui.frame_fmt(ctx, "%s##acc_saved_themes", fmt.tprintf(config.tr(lang, .Saved_Themes_Fmt), len(app_s.saved_themes), active_theme_label))
-		if ui.accordion(ctx, saved_acc_title, &app_s.saved_themes_open) {
-			if len(app_s.saved_themes) == 0 {
-				clay.TextDynamic(config.tr(lang, .No_Saved_Themes), clay.TextElementConfig{
-					textColor = p.text_muted,
-					fontSize  = m.font_size_sm,
-				})
-			} else {
-				load_file := ""
-				delete_file := ""
-				hpad := u16(max(math.round(10 * m.scale), 6))
-				vpad := u16(max(math.round(6 * m.scale), 4))
-				for entry, idx in app_s.saved_themes {
-					is_active := app_s.cfg.theme.active_theme == entry.file_name
-					row_key, _ := ui.key_from_string(ui.frame_fmt(ctx, "##load_th_row_%d", idx))
-					row_sig := ui.signal_from_key(ctx, row_key)
-					row_bg := [4]f32{0, 0, 0, 0}
-					row_brd := [4]f32{0, 0, 0, 0}
-					if is_active {
-						row_bg = p.selection_bg
-						row_brd = p.selection_border
-					} else if ui.hovering(row_sig) {
-						row_bg = p.bg_control_hover
-					}
+		for entry in app_s.saved_themes {
+			append(&theme_opts, entry.name)
+		}
 
-					if clay.UI()({
-						layout = {
-							sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
-							childGap        = u16(max(math.round(6 * m.scale), 4)),
-							childAlignment  = {y = .Center},
-							layoutDirection = .LeftToRight,
-						},
-					}) {
-						if clay.UI(ui.clay_id(row_key))({
-							layout = {
-								sizing          = {width = clay.SizingGrow(), height = clay.SizingFit({min = m.row_h})},
-								padding         = {left = hpad, right = hpad, top = vpad, bottom = vpad},
-								childGap        = u16(m.gap),
-								childAlignment  = {y = .Center},
-								layoutDirection = .LeftToRight,
-							},
-							backgroundColor = row_bg,
-							cornerRadius    = clay.CornerRadiusAll(m.radius_md),
-							border          = is_active ? {color = row_brd, width = clay.BorderOutside(u16(m.border_width))} : {},
-						}) {
-							if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 2, layoutDirection = .TopToBottom}}) {
-								clay.TextDynamic(entry.name, clay.TextElementConfig{textColor = is_active ? p.selection_fg : p.text_primary, fontSize = m.font_size_md})
-								clay.TextDynamic(entry.file_name, clay.TextElementConfig{textColor = p.text_muted, fontSize = m.font_size_sm})
+		if ui.settings_row(ctx, config.tr(lang, .Cmd_Cat_Theme), "") {
+			if clay.UI()({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, childGap = u16(max(math.round(6 * m.scale), 4)), childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+				has_ovr := app_s.theme_override_mask != {}
+				ui.push_disabled(ctx, !has_ovr)
+				rst_sig := ui.icon_button(ctx, "##reset_theme_swatches", ui.ICON_REFRESH_CW, .Ghost, m.control_h)
+				ui.pop_disabled(ctx)
+				if has_ovr && ui.hovering(rst_sig) { ui.tooltip(ctx, rst_sig.key, config.tr(lang, .Reset_Swatches)) }
+				if has_ovr && ui.clicked(rst_sig) {
+					app_s.theme_override_mask = {}
+					apply_custom_theme(app_s, ctx)
+					persist_config_now(app_s)
+				}
+				if clay.UI()({layout = {sizing = {width = clay.SizingFixed(math.round(190 * m.scale))}}}) {
+					if ui.select(ctx, "##th_preset_sel", theme_opts[:], &sel_theme, &app_s.open_select_key, full_width = true) {
+						switch sel_theme {
+						case 0: apply_showcase_dark_theme(app_s, ctx, true)
+						case 1: apply_builtin_theme_seed(app_s, ctx, ui.THEME_CUI_LIGHT, "Light")
+						case 2: apply_builtin_theme_seed(app_s, ctx, ui.THEME_HIGH_CONTRAST, "High Contrast")
+						case:
+							si := sel_theme - 3
+							if si >= 0 && si < len(app_s.saved_themes) {
+								_ = load_saved_theme_by_file(app_s, ctx, app_s.saved_themes[si].file_name, true)
 							}
-							if is_active {
-								ui.icon(ctx, ui.ICON_CHECK, m.font_size_md, p.selection_badge, "*")
-							}
-						}
-						if ui.clicked(row_sig) {
-							load_file = strings.clone(entry.file_name, context.temp_allocator)
-						}
-
-						del_sig := ui.icon_button(ctx, fmt.tprintf("##del_th_%d", idx), ui.ICON_TRASH_2, .Ghost)
-						if ui.hovering(del_sig) {
-							ui.tooltip(ctx, del_sig.key, config.tr(lang, .Delete_Saved_Theme))
-						}
-						if ui.clicked(del_sig) {
-							delete_file = strings.clone(entry.file_name, context.temp_allocator)
 						}
 					}
 				}
-				if len(load_file) > 0 {
-					_ = load_saved_theme_by_file(app_s, ctx, load_file, true)
-				} else if len(delete_file) > 0 {
-					_ = delete_saved_theme(app_s, delete_file)
+				can_del := sel_theme >= 3 && (sel_theme - 3) < len(app_s.saved_themes)
+				if ui.button_group(ctx, "##th_preset_grp") {
+					add_sig := ui.icon_button(ctx, "##th_preset_add", ui.ICON_PLUS, app_s.theme_creating ? .Primary : .Secondary, m.control_h)
+					if ui.hovering(add_sig) { ui.tooltip(ctx, add_sig.key, config.tr(lang, .Save_Current_Theme)) }
+					if ui.clicked(add_sig) { app_s.theme_creating = !app_s.theme_creating }
+
+					ui.push_disabled(ctx, !can_del)
+					del_sig := ui.icon_button(ctx, "##th_preset_del", ui.ICON_TRASH_2, .Secondary, m.control_h)
+					ui.pop_disabled(ctx)
+					if can_del && ui.hovering(del_sig) { ui.tooltip(ctx, del_sig.key, config.tr(lang, .Delete_Saved_Theme)) }
+					if can_del && ui.clicked(del_sig) {
+						del_file := strings.clone(app_s.saved_themes[sel_theme - 3].file_name, context.temp_allocator)
+						_ = delete_saved_theme(app_s, del_file)
+					}
+				}
+			}
+		}
+
+		if app_s.theme_creating {
+			ui.hairline(ctx)
+			if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = u16(m.gap), childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+				if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}}}) {
+					nsig := ui.line_edit(ctx, "##custom_theme_name", &app_s.theme_name_input, config.tr(lang, .Theme_Name_Placeholder))
+					if .Commit in nsig.flags {
+						if save_theme_to_library(app_s, ctx) {
+							app_s.theme_creating = false
+						}
+					}
+				}
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##save_lib_theme", config.tr(lang, .Save)), .Secondary, ui.ICON_DOWNLOAD)) {
+					if save_theme_to_library(app_s, ctx) {
+						app_s.theme_creating = false
+					}
 				}
 			}
 		}
@@ -1167,10 +1130,10 @@ render_appearance_settings :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if ui.segmented_control(ctx, "##shape_seg", shape_labels, &app_s.theme_shape_idx) {
 				preset := current_shape_preset(app_s)
 				ui.set_shape(ctx, preset)
-				ui.set_surface_style(ctx, preset == .Square ? .Flush : .Surface)
+				ui.set_surface_style(ctx, .Flush)
 				for dw in app_s.detached {
 					ui.set_shape(&dw.ctx, preset)
-					ui.set_surface_style(&dw.ctx, preset == .Square ? .Flush : .Surface)
+					ui.set_surface_style(&dw.ctx, .Flush)
 				}
 				delete(app_s.cfg.theme.corner_style)
 				app_s.cfg.theme.corner_style = strings.clone(shape_idx_to_str(app_s.theme_shape_idx))
@@ -1372,7 +1335,7 @@ render_command_palette :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		app_s.settings_tab = 2
 		open_settings_dialog(app_s)
 	case .Settings_Diagnostics:
-		app_s.settings_tab = 3
+		app_s.settings_tab = 4
 		open_settings_dialog(app_s)
 	case .Toggle_Compact:
 		app_s.cfg.theme.compact = !app_s.cfg.theme.compact

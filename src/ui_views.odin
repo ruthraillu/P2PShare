@@ -2554,7 +2554,7 @@ render_room_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##rm_cancel", config.tr(lang, .Cancel)), .Ghost)) {
 				app_s.active_dialog = .None
 			}
-			submit_join := (.Commit in rsig.flags) || ui.clicked(ui.button(ctx, fmt.tprintf("%s##rm_join", config.tr(lang, .Join_Room)), .Primary))
+			submit_join := (.Commit in rsig.flags) || ui.clicked(ui.button(ctx, fmt.tprintf("%s##rm_join", config.tr(lang, .Join_Btn)), .Secondary))
 			if submit_join {
 				r := strings.trim_space(ui.line_edit_str(&app_s.room_input))
 				u := app_s.cfg.username
@@ -3154,8 +3154,8 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					layoutDirection = .TopToBottom,
 				},
 			}) {
-				tab_titles := [4]config.Tr_Key{.Tab_Profile, .Tab_Appearance, .Tab_Share_Groups, .Tab_Diagnostics}
-				tab_icons := [4]rune{ui.ICON_USER, ui.ICON_PALETTE, ui.ICON_LAYERS, ui.ICON_TERMINAL}
+				tab_titles := [5]config.Tr_Key{.Tab_Profile, .Tab_Appearance, .Tab_Share_Groups, .Tab_System, .Tab_Diagnostics}
+				tab_icons := [5]rune{ui.ICON_USER, ui.ICON_PALETTE, ui.ICON_LAYERS, ui.ICON_SLIDERS_HORIZONTAL, ui.ICON_TERMINAL}
 				for tk, ti in tab_titles {
 					if ui.clicked(ui.sidebar_nav_item(ctx, fmt.tprintf("%s##stab_%d", config.tr(lang, tk), ti), tab_icons[ti], app_s.settings_tab == ti)) {
 						app_s.settings_tab = ti
@@ -3201,85 +3201,67 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					}) {
 					switch app_s.settings_tab {
 					case 0: // Profile
-						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 12, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
-							disp := len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : "You"
-							_ = ui.avatar(ctx, "##set_av_prev", app_s.avatar_tex, initials_for(disp), 56, app_s.avatar_uv)
-							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##set_chg_av", config.tr(lang, .Change_Avatar)), .Secondary)) {
-								open_avatar_file_picker(app_s, .Settings)
-							}
-							if app_s.avatar_tex != ui.TEXTURE_INVALID {
-								if ui.clicked(ui.button(ctx, fmt.tprintf("%s##set_crop_av", config.tr(lang, .Avatar_Crop_Title)), .Ghost)) {
-									app_s.crop_return_dialog = .Settings
-									app_s.active_dialog = .Crop
-								}
-								if ui.clicked(ui.button(ctx, fmt.tprintf("%s##set_rm_av", config.tr(lang, .Remove)), .Ghost)) {
-									remove_avatar(app_s)
-								}
-							}
-						}
-
-						ui.section_label(ctx, config.tr(lang, .Display_Name_Upper))
-						nsig := ui.line_edit(ctx, "##set_name", &app_s.profile_name_input, config.tr(lang, .Name_Placeholder))
-						if .Commit in nsig.flags {
-							nv := strings.trim_space(ui.line_edit_str(&app_s.profile_name_input))
-							if len(nv) > 0 {
-								delete(app_s.cfg.username)
-								app_s.cfg.username = strings.clone(nv)
-								ui.line_edit_set(&app_s.name_input, nv)
-								net.session_set_username(&app_s.session, nv)
-								observe_local_profile_name(app_s, nv)
-								persist_config_now(app_s)
-							}
-						}
-
-						ui.section_label(ctx, config.tr(lang, .Signaling_Server_Upper))
-						if ui.veil(ctx, "##set_srv_veil", &app_s.signaling_revealed, config.tr(lang, .Click_To_Reveal), true) {
-							ssig := ui.line_edit(ctx, "##set_srv", &app_s.server_input, config.tr(lang, .Server_Placeholder))
-							if .Commit in ssig.flags {
-								sv := strings.trim_space(ui.line_edit_str(&app_s.server_input))
-								if len(sv) > 0 {
-									delete(app_s.cfg.signaling_url)
-									app_s.cfg.signaling_url = strings.clone(sv)
-									net.session_set_signaling_url(&app_s.session, sv)
-									persist_config_now(app_s)
+						if ui.card(ctx) {
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+									padding         = clay.PaddingAll(u16(m.pad_x)),
+									childGap        = u16(max(math.round(6 * m.scale), 4)),
+									layoutDirection = .TopToBottom,
+								},
+							}) {
+								ui.section_label(ctx, config.tr(lang, .Display_Name_Upper))
+								nsig := ui.line_edit(ctx, "##set_name", &app_s.profile_name_input, config.tr(lang, .Name_Placeholder))
+								if .Commit in nsig.flags {
+									nv := strings.trim_space(ui.line_edit_str(&app_s.profile_name_input))
+									if len(nv) > 0 {
+										delete(app_s.cfg.username)
+										app_s.cfg.username = strings.clone(nv)
+										ui.line_edit_set(&app_s.name_input, nv)
+										net.session_set_username(&app_s.session, nv)
+										observe_local_profile_name(app_s, nv)
+										persist_config_now(app_s)
+									}
 								}
 							}
-						}
 
-						ui.section_label(ctx, config.tr(lang, .Language_Upper))
-						if ui.select(ctx, "##set_lang", []string{"English", "Português (Brasil)"}, &app_s.lang_idx, &app_s.open_select_key) {
-							app_s.cfg.language = app_s.lang_idx == 1 ? .Pt_Br : .English
-							persist_config_now(app_s)
-						}
+							ui.hairline(ctx)
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+									padding         = {left = u16(m.pad_x), right = u16(m.pad_x), top = u16(math.round(24 * m.scale)), bottom = u16(math.round(24 * m.scale))},
+									childGap        = u16(math.round(14 * m.scale)),
+									childAlignment  = {x = .Center},
+									layoutDirection = .TopToBottom,
+								},
+							}) {
+								disp := len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : "You"
+								_ = ui.avatar(ctx, "##set_av_prev", app_s.avatar_tex, initials_for(disp), math.round(128 * m.scale), app_s.avatar_uv)
+								has_av := app_s.avatar_tex != ui.TEXTURE_INVALID
+								if ui.button_group(ctx, "##set_av_grp") {
+									chg_sig := ui.icon_button(ctx, "##set_chg_av", ui.ICON_UPLOAD, .Secondary, m.control_h)
+									if ui.hovering(chg_sig) { ui.tooltip(ctx, chg_sig.key, config.tr(lang, .Change_Avatar)) }
+									if ui.clicked(chg_sig) {
+										open_avatar_file_picker(app_s, .Settings)
+									}
 
-						ui.section_label(ctx, config.tr(lang, .Process_Priority_Upper))
-						if ui.select(ctx, "##set_prio", []string{config.tr(lang, .Priority_Above_Normal), config.tr(lang, .Priority_Normal)}, &app_s.prio_idx, &app_s.open_select_key) {
-							app_s.cfg.process_priority = app_s.prio_idx == 0 ? .Above_Normal : .Normal
-							_ = platform.apply_process_priority(app_s.cfg.process_priority)
-							persist_config_now(app_s)
-						}
+									ui.push_disabled(ctx, !has_av)
+									crop_sig := ui.icon_button(ctx, "##set_crop_av", ui.ICON_IMAGE, .Secondary, m.control_h)
+									ui.pop_disabled(ctx)
+									if has_av && ui.hovering(crop_sig) { ui.tooltip(ctx, crop_sig.key, config.tr(lang, .Avatar_Crop_Title)) }
+									if has_av && ui.clicked(crop_sig) {
+										app_s.crop_return_dialog = .Settings
+										app_s.active_dialog = .Crop
+									}
 
-						ui.hairline(ctx, 0)
-						ui.section_label(ctx, config.tr(lang, .Firewall_Status_Upper))
-						fw_msg := config.tr(lang, .Firewall_Unknown)
-						fw_tone := ui.Tone.Neutral
-						if app_s.fw_status.checked {
-							fw_msg = app_s.fw_status.configured ? config.tr(lang, .Firewall_Ok) : config.tr(lang, .Firewall_Missing)
-							fw_tone = app_s.fw_status.configured ? .Success : .Warning
-						}
-						ui.badge(ctx, fw_msg, fw_tone)
-						if clay.UI()({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, childGap = 8, layoutDirection = .LeftToRight}}) {
-							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##fw_chk", config.tr(lang, .Firewall_Check)), .Secondary)) && !app_s.smoke_test {
-								start_firewall_check(app_s, false)
-							}
-							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##fw_cfg", config.tr(lang, .Firewall_Configure)), .Secondary)) && !app_s.smoke_test {
-								app_s.active_dialog = .None
-								app_s.fw_modal_open = true
-								if !app_s.fw_status.checked { start_firewall_check(app_s, false) }
-							}
-							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##set_upd", config.tr(lang, .Check_Updates)), .Ghost)) && !app_s.smoke_test {
-								ops.updater_check_async(&app_s.updater, false)
-								app_s.active_dialog = .Update
+									ui.push_disabled(ctx, !has_av)
+									rm_sig := ui.icon_button(ctx, "##set_rm_av", ui.ICON_TRASH_2, .Secondary, m.control_h)
+									ui.pop_disabled(ctx)
+									if has_av && ui.hovering(rm_sig) { ui.tooltip(ctx, rm_sig.key, config.tr(lang, .Remove)) }
+									if has_av && ui.clicked(rm_sig) {
+										remove_avatar(app_s)
+									}
+								}
 							}
 						}
 
@@ -3287,21 +3269,45 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						render_appearance_settings(app_s, ctx)
 
 					case 2: // Share Groups + Audio Exclusions
-						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, layoutDirection = .LeftToRight}}) {
-							if ui.clicked(ui.button(ctx, fmt.tprintf("%s##grp_new", config.tr(lang, .New_Group)), .Secondary)) {
-								def_grp := config.tr(lang, .Custom_Group_Default)
-								g := config.Share_Group{
-									name            = strings.clone(def_grp),
-									processes       = make([dynamic]string),
-									audio_processes = make([dynamic]string),
+						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = u16(max(math.round(6 * m.scale), 4)), childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+							has_groups := len(app_s.cfg.share_groups) > 0
+							if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
+								if has_groups {
+									grp_names := make([]string, len(app_s.cfg.share_groups), context.temp_allocator)
+									for g, gi in app_s.cfg.share_groups { grp_names[gi] = g.name }
+									if ui.select(ctx, "##grp_sel", grp_names, &app_s.selected_group_idx, &app_s.open_select_key, full_width = true) {
+										ui.line_edit_set(&app_s.group_name_input, app_s.cfg.share_groups[app_s.selected_group_idx].name)
+									}
+								} else {
+									empty_opts := [1]string{config.tr(lang, .None_Label)}
+									dummy_idx := 0
+									ui.push_disabled(ctx, true)
+									_ = ui.select(ctx, "##grp_sel_empty", empty_opts[:], &dummy_idx, &app_s.open_select_key, full_width = true)
+									ui.pop_disabled(ctx)
 								}
-								append(&app_s.cfg.share_groups, g)
-								app_s.selected_group_idx = len(app_s.cfg.share_groups) - 1
-								ui.line_edit_set(&app_s.group_name_input, def_grp)
-								persist_config_now(app_s)
 							}
-							if len(app_s.cfg.share_groups) > 0 {
-								if ui.clicked(ui.button(ctx, fmt.tprintf("%s##grp_del", config.tr(lang, .Delete_Group)), .Destructive)) {
+							if ui.button_group(ctx, "##grp_actions") {
+								new_sig := ui.icon_button(ctx, "##grp_new", ui.ICON_PLUS, .Secondary, m.control_h)
+								if ui.hovering(new_sig) { ui.tooltip(ctx, new_sig.key, config.tr(lang, .New_Group)) }
+								if ui.clicked(new_sig) {
+									def_grp := config.tr(lang, .Custom_Group_Default)
+									g := config.Share_Group{
+										name            = strings.clone(def_grp),
+										processes       = make([dynamic]string),
+										audio_processes = make([dynamic]string),
+									}
+									append(&app_s.cfg.share_groups, g)
+									app_s.selected_group_idx = len(app_s.cfg.share_groups) - 1
+									ui.line_edit_set(&app_s.group_name_input, def_grp)
+									persist_config_now(app_s)
+								}
+
+								can_del := len(app_s.cfg.share_groups) > 0
+								ui.push_disabled(ctx, !can_del)
+								del_sig := ui.icon_button(ctx, "##grp_del", ui.ICON_TRASH_2, .Secondary, m.control_h)
+								ui.pop_disabled(ctx)
+								if can_del && ui.hovering(del_sig) { ui.tooltip(ctx, del_sig.key, config.tr(lang, .Delete_Group)) }
+								if can_del && ui.clicked(del_sig) {
 									idx := clamp(app_s.selected_group_idx, 0, len(app_s.cfg.share_groups) - 1)
 									config.destroy_share_group(&app_s.cfg.share_groups[idx])
 									ordered_remove(&app_s.cfg.share_groups, idx)
@@ -3314,11 +3320,6 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							}
 						}
 						if len(app_s.cfg.share_groups) > 0 {
-							grp_names := make([]string, len(app_s.cfg.share_groups), context.temp_allocator)
-							for g, gi in app_s.cfg.share_groups { grp_names[gi] = g.name }
-							if ui.select(ctx, "##grp_sel", grp_names, &app_s.selected_group_idx, &app_s.open_select_key) {
-								ui.line_edit_set(&app_s.group_name_input, app_s.cfg.share_groups[app_s.selected_group_idx].name)
-							}
 							cur_g := &app_s.cfg.share_groups[app_s.selected_group_idx]
 							if ui.card(ctx) {
 								if clay.UI()({
@@ -3375,7 +3376,8 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 										},
 									}) {
 										le_sig := ui.line_edit(ctx, "##grp_procs_add", &app_s.grp_proc_input, config.tr(lang, .Procs_Placeholder))
-										add_sig := ui.button(ctx, fmt.tprintf("%s##grp_procs_add_btn", config.tr(lang, .Add_Label)), .Secondary, ui.ICON_PLUS, "+")
+										add_sig := ui.button(ctx, "##grp_procs_add_btn", .Secondary, ui.ICON_PLUS, "+")
+										if ui.hovering(add_sig) { ui.tooltip(ctx, add_sig.key, config.tr(lang, .Add_Label)) }
 										if (.Commit in le_sig.flags) || ui.clicked(add_sig) {
 											val := strings.trim_space(ui.line_edit_str(&app_s.grp_proc_input))
 											if len(val) > 0 {
@@ -3394,7 +3396,7 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 									if ui.hovering(lbl_sig) {
 										ui.tooltip(ctx, lbl_key, config.tr(lang, .Extra_Audio_Tooltip))
 									}
-									sub_a, rem_a := ui.tag_input(ctx, "##grp_aud_ti", cur_g.audio_processes[:], &app_s.grp_aud_input, "RiotClientServices.exe")
+									sub_a, rem_a := ui.tag_input(ctx, "##grp_aud_ti", cur_g.audio_processes[:], &app_s.grp_aud_input, "RiotClientServices.exe", "")
 									if sub_a {
 										val := strings.trim_space(ui.line_edit_str(&app_s.grp_aud_input))
 										if len(val) > 0 {
@@ -3412,23 +3414,129 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							}
 						}
 
-						ui.section_label(ctx, config.tr(lang, .Audio_Exclusions_Upper))
-						sub_ex, rem_ex := ui.tag_input(ctx, "##excl_tags", app_s.cfg.audio_exclusions.processes[:], &app_s.excl_tag_input, config.tr(lang, .Exclusions_Placeholder))
-						if sub_ex {
-							val := strings.trim_space(ui.line_edit_str(&app_s.excl_tag_input))
-							if len(val) > 0 {
-								append(&app_s.cfg.audio_exclusions.processes, strings.clone(val))
-								ui.line_edit_set(&app_s.excl_tag_input, "")
-								persist_config_now(app_s)
+						if ui.card(ctx) {
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+									padding         = clay.PaddingAll(u16(m.pad_x)),
+									childGap        = u16(m.gap),
+									layoutDirection = .TopToBottom,
+								},
+							}) {
+								ui.section_label(ctx, config.tr(lang, .Audio_Exclusions_Upper))
+								sub_ex, rem_ex := ui.tag_input(ctx, "##excl_tags", app_s.cfg.audio_exclusions.processes[:], &app_s.excl_tag_input, config.tr(lang, .Exclusions_Placeholder), "")
+								if sub_ex {
+									val := strings.trim_space(ui.line_edit_str(&app_s.excl_tag_input))
+									if len(val) > 0 {
+										append(&app_s.cfg.audio_exclusions.processes, strings.clone(val))
+										ui.line_edit_set(&app_s.excl_tag_input, "")
+										persist_config_now(app_s)
+									}
+								}
+								if rem_ex >= 0 && rem_ex < len(app_s.cfg.audio_exclusions.processes) {
+									delete(app_s.cfg.audio_exclusions.processes[rem_ex])
+									ordered_remove(&app_s.cfg.audio_exclusions.processes, rem_ex)
+									persist_config_now(app_s)
+								}
 							}
 						}
-						if rem_ex >= 0 && rem_ex < len(app_s.cfg.audio_exclusions.processes) {
-							delete(app_s.cfg.audio_exclusions.processes[rem_ex])
-							ordered_remove(&app_s.cfg.audio_exclusions.processes, rem_ex)
-							persist_config_now(app_s)
+
+					case 3: // System (Network + Application)
+						ui.section_label(ctx, config.tr(lang, .Network_Upper))
+						if ui.card(ctx) {
+							if clay.UI()({
+								layout = {
+									sizing          = {width = clay.SizingGrow(), height = clay.SizingFit()},
+									padding         = clay.PaddingAll(u16(m.pad_x)),
+									childGap        = u16(max(math.round(6 * m.scale), 4)),
+									layoutDirection = .TopToBottom,
+								},
+							}) {
+								ui.section_label(ctx, config.tr(lang, .Signaling_Server_Upper))
+								if ui.veil(ctx, "##set_srv_veil", &app_s.signaling_revealed, config.tr(lang, .Click_To_Reveal), true) {
+									ssig := ui.line_edit(ctx, "##set_srv", &app_s.server_input, config.tr(lang, .Server_Placeholder))
+									if .Commit in ssig.flags {
+										sv := strings.trim_space(ui.line_edit_str(&app_s.server_input))
+										if len(sv) > 0 {
+											delete(app_s.cfg.signaling_url)
+											app_s.cfg.signaling_url = strings.clone(sv)
+											net.session_set_signaling_url(&app_s.session, sv)
+											persist_config_now(app_s)
+										}
+									}
+								}
+							}
+
+							ui.hairline(ctx)
+							if ui.settings_row(ctx, config.tr(lang, .Firewall_Label), "") {
+								if clay.UI()({layout = {sizing = {width = clay.SizingFit(), height = clay.SizingFit()}, childGap = 8, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+									fw_msg := config.tr(lang, .Firewall_Unknown)
+									fw_icon := ui.ICON_SHIELD
+									fw_col := p.text_muted
+									if app_s.fw_status.checked {
+										if app_s.fw_status.configured {
+											fw_msg = config.tr(lang, .Firewall_Ok)
+											fw_icon = ui.ICON_CHECK
+											fw_col = p.text_secondary
+										} else {
+											fw_msg = config.tr(lang, .Firewall_Missing)
+											fw_icon = ui.ICON_TRIANGLE_ALERT
+											fw_col = p.danger
+										}
+									}
+									fw_ic_key, _ := ui.key_from_string("##fw_status_ic")
+									fw_ic_sig := ui.signal_from_key(ctx, fw_ic_key)
+									if clay.UI(ui.clay_id(fw_ic_key))({
+										layout = {
+											sizing         = {width = clay.SizingFixed(math.round(24 * m.scale)), height = clay.SizingFixed(m.control_h)},
+											childAlignment = {x = .Center, y = .Center},
+										},
+									}) {
+										ui.icon(ctx, fw_icon, m.font_size_md, fw_col)
+									}
+									if ui.hovering(fw_ic_sig) {
+										ui.tooltip(ctx, fw_ic_key, fw_msg)
+									}
+
+									if ui.clicked(ui.button(ctx, fmt.tprintf("%s##fw_cfg", config.tr(lang, .Configure_Short)), .Secondary)) && !app_s.smoke_test {
+										app_s.active_dialog = .None
+										app_s.fw_modal_open = true
+										if !app_s.fw_status.checked { start_firewall_check(app_s, false) }
+									}
+								}
+							}
 						}
 
-					case 3: // Diagnostics
+						ui.section_label(ctx, config.tr(lang, .App_Upper))
+						if ui.card(ctx) {
+							if ui.settings_row(ctx, config.tr(lang, .Language_Label), "") {
+								if clay.UI()({layout = {sizing = {width = clay.SizingFixed(math.round(240 * m.scale))}}}) {
+									if ui.select(ctx, "##set_lang", []string{"English", "Português (Brasil)"}, &app_s.lang_idx, &app_s.open_select_key, full_width = true) {
+										app_s.cfg.language = app_s.lang_idx == 1 ? .Pt_Br : .English
+										persist_config_now(app_s)
+									}
+								}
+							}
+							ui.hairline(ctx)
+							if ui.settings_row(ctx, config.tr(lang, .Process_Priority_Label), "") {
+								if clay.UI()({layout = {sizing = {width = clay.SizingFixed(math.round(240 * m.scale))}}}) {
+									if ui.select(ctx, "##set_prio", []string{config.tr(lang, .Priority_Above_Normal), config.tr(lang, .Priority_Normal)}, &app_s.prio_idx, &app_s.open_select_key, full_width = true) {
+										app_s.cfg.process_priority = app_s.prio_idx == 0 ? .Above_Normal : .Normal
+										_ = platform.apply_process_priority(app_s.cfg.process_priority)
+										persist_config_now(app_s)
+									}
+								}
+							}
+							ui.hairline(ctx)
+							if ui.settings_row(ctx, config.tr(lang, .Updates_Label), ui.frame_fmt(ctx, "v%s", ops.APP_VERSION)) {
+								if ui.clicked(ui.button(ctx, fmt.tprintf("%s##set_upd", config.tr(lang, .Firewall_Check)), .Secondary, ui.ICON_REFRESH_CW)) && !app_s.smoke_test {
+									ops.updater_check_async(&app_s.updater, false)
+									app_s.active_dialog = .Update
+								}
+							}
+						}
+
+					case 4: // Diagnostics
 						if .Commit in ui.checkbox(ctx, fmt.tprintf("%s##diag_rem", config.tr(lang, .Allow_Remote_Diag)), &app_s.cfg.allow_remote_diagnostics).flags {
 							persist_config_now(app_s)
 						}

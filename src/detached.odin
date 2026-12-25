@@ -101,7 +101,7 @@ open_detached_window :: proc(app_s: ^App_State, peer_id, peer_name: string) -> b
 	dw.ctx.color_hex_owner = 0
 	shape := current_shape_preset(app_s)
 	ui.set_shape(&dw.ctx, shape)
-	ui.set_surface_style(&dw.ctx, shape == .Square ? .Flush : .Surface)
+	ui.set_surface_style(&dw.ctx, .Flush)
 	ui.sync_window_theme(win_ptr, dw.ctx.base_palette, ui.is_flush(&dw.ctx), shape)
 	ui.update_window_metrics(&dw.ctx, win_ptr)
 	_ = ui.install_live_resize(&dw.live_resize_hook, win_ptr, &dw.ctx, on_detached_live_resize, dw)

@@ -224,7 +224,7 @@ App_State :: struct {
 	theme_palette_cache:  ui.UI_Palette,
 	theme_color_format:   int,
 	saved_themes:         [dynamic]Saved_Theme_Entry,
-	saved_themes_open:    bool,
+	theme_creating:       bool,
 	theme_group_open:     [Palette_Group]bool,
 	theme_dlg_mu:         sync.Mutex,
 	theme_dlg_kind:       int,
@@ -850,9 +850,9 @@ run_smoke_test :: proc(app_s: ^App_State, ctx: ^ui.Context) -> bool {
 		pump(app_s, ctx, &max_errors, &step)
 	}
 
-	// 4. Settings dialog across all 4 vertical sidebar tabs (Profile, Appearance, Share groups, Diagnostics)
+	// 4. Settings dialog across all 5 vertical sidebar tabs (Profile, Appearance, Share groups, System, Diagnostics)
 	app_s.active_dialog = .Settings
-	for tab := 0; tab < 4; tab += 1 {
+	for tab := 0; tab < 5; tab += 1 {
 		app_s.settings_tab = tab
 		pump(app_s, ctx, &max_errors, &step)
 	}
@@ -1264,7 +1264,7 @@ run_app :: proc(smoke: bool, preview_update: bool = false) -> bool {
 	init_themes_on_startup(&app_s, &ctx)
 	shape := current_shape_preset(&app_s)
 	ui.set_shape(&ctx, shape)
-	ui.set_surface_style(&ctx, shape == .Square ? .Flush : .Surface)
+	ui.set_surface_style(&ctx, .Flush)
 	ui.line_edit_set(&app_s.room_input, app_s.cfg.room_name)
 	ui.line_edit_set(&app_s.name_input, app_s.cfg.username)
 	ui.line_edit_set(&app_s.server_input, app_s.cfg.signaling_url)

@@ -30,6 +30,7 @@ Tr_Key :: enum {
 	Unmute_All,
 	Leave_Room,
 	Join_Room,
+	Join_Btn,
 	Grid_View,
 	Focus_View,
 	Solo_View,
@@ -104,7 +105,15 @@ Tr_Key :: enum {
 	Tab_Profile,
 	Tab_Appearance,
 	Tab_Share_Groups,
+	Tab_System,
 	Tab_Diagnostics,
+	Network_Upper,
+	App_Upper,
+	Language_Label,
+	Process_Priority_Label,
+	Firewall_Label,
+	Configure_Short,
+	Updates_Label,
 	// Profile Settings & Crop & Viewer
 	Change_Avatar,
 	Display_Name_Upper,
@@ -324,6 +333,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Unmute_All:              return pt ? "Ativar som" : "Unmute all"
 	case .Leave_Room:              return pt ? "Sair da sala" : "Leave room"
 	case .Join_Room:               return pt ? "Entrar na sala" : "Join room"
+	case .Join_Btn:                return pt ? "Entrar" : "Join"
 	case .Grid_View:               return pt ? "Grade" : "Grid"
 	case .Focus_View:              return pt ? "Foco" : "Focus"
 	case .Solo_View:               return pt ? "Solo" : "Solo"
@@ -395,7 +405,15 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Tab_Profile:             return pt ? "Perfil" : "Profile"
 	case .Tab_Appearance:          return pt ? "Aparência" : "Appearance"
 	case .Tab_Share_Groups:        return pt ? "Grupos" : "Share groups"
+	case .Tab_System:              return pt ? "Sistema" : "System"
 	case .Tab_Diagnostics:         return pt ? "Diagnóstico" : "Diagnostics"
+	case .Network_Upper:           return pt ? "REDE" : "NETWORK"
+	case .App_Upper:               return pt ? "APLICATIVO" : "APPLICATION"
+	case .Language_Label:          return pt ? "Idioma" : "Language"
+	case .Process_Priority_Label:  return pt ? "Prioridade do processo" : "Process priority"
+	case .Firewall_Label:          return pt ? "Firewall do Windows (UDP)" : "Windows Firewall (UDP)"
+	case .Configure_Short:         return pt ? "Configurar" : "Configure"
+	case .Updates_Label:           return pt ? "Atualizações" : "Updates"
 	case .Change_Avatar:           return pt ? "Trocar avatar" : "Change avatar"
 	case .Display_Name_Upper:      return pt ? "NOME DE EXIBIÇÃO" : "DISPLAY NAME"
 	case .Language_Upper:          return pt ? "IDIOMA" : "LANGUAGE"
