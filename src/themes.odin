@@ -1070,7 +1070,7 @@ render_appearance_settings :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						}
 					}
 				}
-				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##save_lib_theme", config.tr(lang, .Save)), .Secondary, ui.ICON_DOWNLOAD)) {
+				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##save_lib_theme", config.tr(lang, .Save)), .Secondary, ui.ICON_SAVE)) {
 					if save_theme_to_library(app_s, ctx) {
 						app_s.theme_creating = false
 					}
@@ -1143,7 +1143,7 @@ render_appearance_settings :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 
 		ui.hairline(ctx)
 		if ui.settings_row(ctx, config.tr(lang, .Layout_Density_Label), config.tr(lang, .Layout_Density_Hint)) {
-			if ui.clicked(ui.checkbox(ctx, fmt.tprintf("%s##theme_compact", config.tr(lang, .Compact_Label)), &app_s.cfg.theme.compact)) {
+			if ui.clicked(ui.toggle_switch(ctx, "##theme_compact", &app_s.cfg.theme.compact)) {
 				persist_config_now(app_s)
 			}
 		}

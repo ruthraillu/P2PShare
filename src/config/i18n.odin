@@ -84,6 +84,7 @@ Tr_Key :: enum {
 	Preset_Default,
 	Preset_Name_Placeholder,
 	Preset_New_Tip,
+	Preset_Update_Tip,
 	Preset_Delete_Tip,
 	Preset_Delete_Confirm_Title,
 	Preset_Delete_Confirm_Desc_Fmt,
@@ -401,6 +402,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Preset_Default:          return pt ? "Padrão" : "Default"
 	case .Preset_Name_Placeholder: return pt ? "Nome do preset..." : "Preset name..."
 	case .Preset_New_Tip:          return pt ? "Salvar como novo preset" : "Save as new preset"
+	case .Preset_Update_Tip:       return pt ? "Atualizar preset" : "Update preset"
 	case .Preset_Delete_Tip:       return pt ? "Excluir preset" : "Delete preset"
 	case .Preset_Delete_Confirm_Title:    return pt ? "Excluir preset?" : "Delete preset?"
 	case .Preset_Delete_Confirm_Desc_Fmt: return pt ? "Remover \"%s\" permanentemente?" : "Permanently remove \"%s\"?"
@@ -518,7 +520,7 @@ tr :: proc(lang: Language, key: Tr_Key) -> string {
 	case .Color_Format_Hint:       return pt ? "Define o formato nos seletores e leituras de cor" : "Controls all color pickers & readouts"
 	case .Base_Accent_Label:       return pt ? "Fundo / Destaque" : "Base / Accent"
 	case .Base_Accent_Hint:        return pt ? "Cor base da tela e cor de destaque dos controles" : "Canvas tint & active control accent"
-	case .Layout_Density_Label:    return pt ? "Densidade do layout" : "Layout Density"
+	case .Layout_Density_Label:    return pt ? "Layout compacto" : "Compact layout"
 	case .Layout_Density_Hint:     return pt ? "Linhas mais compactas e menor espaçamento vertical" : "Tighter row height and vertical padding"
 	case .Compact_Label:           return pt ? "Compacto" : "Compact"
 	case .Semantic_Outline_Label:  return pt ? "Modo contorno semântico" : "Semantic Outline Mode"

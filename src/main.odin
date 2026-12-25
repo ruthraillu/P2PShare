@@ -154,6 +154,7 @@ App_State :: struct {
 	picker_tab:          int,
 	share_right_tab:     int,
 	preset_creating:     bool,
+	active_preset_idx:   int,
 	preset_name_input:   ui.Line_Edit_State,
 	preset_del_confirm_open: bool,
 	preset_del_anchor_key:   ui.Key,

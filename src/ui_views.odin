@@ -361,6 +361,13 @@ open_share_dialog :: proc(app_s: ^App_State, settings_only: bool) {
 	app_s.open_select_key = 0
 	app_s.preset_creating = false
 	app_s.preset_del_confirm_open = false
+	app_s.active_preset_idx = -1
+	for sp, pi in app_s.cfg.stream_presets {
+		if config.stream_preset_matches(sp, app_s.cfg.stream) {
+			app_s.active_preset_idx = pi
+			break
+		}
+	}
 	ui.line_edit_set(&app_s.preset_name_input, "")
 	ui.line_edit_set(&app_s.source_search_input, "")
 	app_s.active_dialog = .Share
@@ -1173,17 +1180,20 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			}
 		}
 
-		// Bottom Room Selector + Self / Settings Footer (no duplicates with top bar)
+		// Bottom Room / Settings Footer (single compact row; no duplicate self avatar while in room)
 		ui.hairline(ctx, 0)
 		rm_name := len(app_s.cfg.room_name) > 0 ? app_s.cfg.room_name : "screen-lounge"
 		if expanded {
-			if app_s.snap.in_room {
-				if clay.UI()({
-					layout = {
-						sizing  = {width = clay.SizingGrow(), height = clay.SizingFit()},
-						padding = {left = 6, right = 6, top = 6, bottom = 4},
-					},
-				}) {
+			if clay.UI()({
+				layout = {
+					sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(40 * m.scale))},
+					padding         = {left = 6, right = 6},
+					childGap        = 2,
+					childAlignment  = {y = .Center},
+					layoutDirection = .LeftToRight,
+				},
+			}) {
+				if app_s.snap.in_room {
 					rs_key, _ := ui.key_from_string("##room_selector")
 					rs_sig := ui.signal_from_key(ctx, rs_key)
 					rs_bg := ui.hovering(rs_sig) ? p.bg_3 : [4]f32{0, 0, 0, 0}
@@ -1191,13 +1201,17 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						layout = {
 							sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(30 * m.scale))},
 							padding         = {left = 6, right = 6},
+							childGap        = 4,
 							childAlignment  = {y = .Center},
 							layoutDirection = .LeftToRight,
 						},
 						backgroundColor = rs_bg,
 						cornerRadius    = clay.CornerRadiusAll(m.radius_sm),
+						clip            = {horizontal = true},
 					}) {
-						clay.TextDynamic(fmt.tprintf("# %s", rm_name), clay.TextElementConfig{
+						avail_rm_w := max(ui.rect_width(rs_sig.rect) - math.round(30 * m.scale), 40)
+						rm_lbl := truncate_to_width(ctx, fmt.tprintf("# %s", rm_name), avail_rm_w, m.font_size_md, ui.FONT_ID_MONO)
+						clay.TextDynamic(rm_lbl, clay.TextElementConfig{
 							textColor = p.text_primary,
 							fontId    = ui.FONT_ID_MONO,
 							fontSize  = m.font_size_md,
@@ -1206,30 +1220,20 @@ render_rail :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
 						ui.icon(ctx, ui.ICON_PENCIL, 12, p.text_secondary)
 					}
+					if ui.hovering(rs_sig) {
+						ui.tooltip(ctx, rs_key, config.tr(lang, .Join_Room))
+					}
 					if ui.clicked(rs_sig) {
 						open_room_dialog(app_s)
 					}
+				} else {
+					if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
 				}
-			}
-
-			if clay.UI()({
-				layout = {
-					sizing          = {width = clay.SizingGrow(), height = clay.SizingFixed(math.round(42 * m.scale))},
-					padding         = {left = 8, right = 6, bottom = 4},
-					childGap        = 8,
-					childAlignment  = {y = .Center},
-					layoutDirection = .LeftToRight,
-				},
-			}) {
-				uname := len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : config.tr(lang, .You_Fallback)
-				_ = ui.avatar(ctx, "##self_footer_av", app_s.avatar_tex, initials_for(uname), math.round(28 * m.scale), app_s.avatar_uv)
-				clay.TextDynamic(uname, clay.TextElementConfig{
-					textColor = p.text_primary,
-					fontSize  = m.font_size_sm,
-					wrapMode  = .None,
-				})
-				if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
-				if ui.clicked(ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Ghost, 32)) {
+				set_sig := ui.icon_button(ctx, "##open_settings_gear", ui.ICON_SETTINGS, .Ghost, 30)
+				if ui.hovering(set_sig) {
+					ui.tooltip(ctx, set_sig.key, config.tr(lang, .Settings))
+				}
+				if ui.clicked(set_sig) {
 					open_settings_dialog(app_s)
 				}
 			}
@@ -1968,8 +1972,21 @@ render_main_stage :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 					layoutDirection = .TopToBottom,
 				},
 			}) {
+				uname := len(strings.trim_space(app_s.cfg.username)) > 0 ? app_s.cfg.username : config.tr(lang, .You_Fallback)
+				av_sig := ui.avatar(ctx, "##hero_self_av", app_s.avatar_tex, initials_for(uname), math.round(96 * m.scale), app_s.avatar_uv)
+				if ui.hovering(av_sig) {
+					ui.tooltip(ctx, av_sig.key, config.tr(lang, .Tab_Profile))
+				}
+				if ui.clicked(av_sig) {
+					app_s.settings_tab = 0
+					open_settings_dialog(app_s)
+				}
+				ui.heading(ctx, uname, .H2)
 				hero_status := len(app_s.snap.status) > 0 ? config.tr_session_status(lang, app_s.snap.status) : config.tr_session_status(lang, "Enter a room name to join")
-				ui.heading(ctx, hero_status, .H1)
+				clay.TextDynamic(hero_status, clay.TextElementConfig{
+					textColor = p.text_secondary,
+					fontSize  = m.font_size_sm,
+				})
 				if clay.UI()({layout = {sizing = {height = clay.SizingFixed(8)}}}) {}
 				if ui.clicked(ui.button(ctx, fmt.tprintf("%s##hero_join", config.tr(lang, .Join_A_Room)), .Secondary)) {
 					open_room_dialog(app_s)
@@ -2583,7 +2600,7 @@ render_room_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 				rsig = ui.line_edit(ctx, "##rm_name_ed", &app_s.room_input, config.tr(lang, .Room_Placeholder), ui.ICON_HASH)
 			}
 			if app_s.snap.in_room && len(app_s.snap.invite_link) > 0 {
-				copy_sig := ui.icon_button(ctx, "##rm_copy", ui.ICON_COPY, .Secondary, m.control_h)
+				copy_sig := ui.icon_button(ctx, "##rm_copy", ui.ICON_COPY, .Secondary)
 				if ui.hovering(copy_sig) {
 					ui.tooltip(ctx, copy_sig.key, config.tr(lang, .Copy_Invite))
 				}
@@ -2601,7 +2618,7 @@ render_room_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##rm_cancel", config.tr(lang, .Cancel)), .Ghost)) {
 				app_s.active_dialog = .None
 			}
-			submit_join := (.Commit in rsig.flags) || ui.clicked(ui.button(ctx, fmt.tprintf("%s##rm_join", config.tr(lang, .Join_Btn)), .Secondary))
+			submit_join := (.Commit in rsig.flags) || ui.clicked(ui.button(ctx, fmt.tprintf("%s##rm_join", config.tr(lang, .Join_Btn)), .Ghost))
 			if submit_join {
 				r := strings.trim_space(ui.line_edit_str(&app_s.room_input))
 				u := app_s.cfg.username
@@ -2820,16 +2837,27 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 								break
 							}
 						}
+						if matched_preset >= 0 {
+							app_s.active_preset_idx = matched_preset
+						} else if app_s.active_preset_idx >= len(app_s.cfg.stream_presets) {
+							app_s.active_preset_idx = -1
+						}
+						editing_custom := matched_preset < 0 && app_s.active_preset_idx > 0 && app_s.active_preset_idx < len(app_s.cfg.stream_presets)
+
 						preset_opts := make([dynamic]string, context.temp_allocator)
 						for sp, pi in app_s.cfg.stream_presets {
 							disp := (pi == 0 && sp.name == "Default") ? config.tr(lang, .Preset_Default) : sp.name
+							if editing_custom && pi == app_s.active_preset_idx {
+								disp = fmt.tprintf("%s *", disp)
+							}
 							append(&preset_opts, disp)
 						}
 						custom_idx := len(preset_opts)
-						if matched_preset < 0 {
+						if matched_preset < 0 && !editing_custom {
 							append(&preset_opts, config.tr(lang, .Preset_Custom))
 						}
-						sel_preset := matched_preset >= 0 ? matched_preset : custom_idx
+						sel_preset := matched_preset >= 0 ? matched_preset : (editing_custom ? app_s.active_preset_idx : custom_idx)
+						target_custom_idx := matched_preset > 0 ? matched_preset : (editing_custom ? app_s.active_preset_idx : -1)
 
 						if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 6, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
 							if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
@@ -2839,6 +2867,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 										if app_s.cfg.stream.encoder == .Auto && app_s.available_encoder_count > 0 {
 											app_s.cfg.stream.encoder = app_s.available_encoders[0]
 										}
+										app_s.active_preset_idx = sel_preset
 										app_s.preset_del_confirm_open = false
 										sync_ui_from_config(app_s)
 										apply_live_stream_settings(app_s)
@@ -2846,11 +2875,24 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 									}
 								}
 							}
-							can_delete_preset := matched_preset > 0 && matched_preset < len(app_s.cfg.stream_presets)
+							can_update_preset := editing_custom
+							can_delete_preset := target_custom_idx > 0 && target_custom_idx < len(app_s.cfg.stream_presets)
 							if !can_delete_preset && app_s.preset_del_confirm_open {
 								app_s.preset_del_confirm_open = false
 							}
 							if ui.button_group(ctx, "##sh_preset_actions") {
+								ui.push_disabled(ctx, !can_update_preset)
+								upd_psig := ui.icon_button(ctx, "##sh_preset_upd", ui.ICON_SAVE, .Secondary, m.control_h)
+								ui.pop_disabled(ctx)
+								if can_update_preset && ui.hovering(upd_psig) { ui.tooltip(ctx, upd_psig.key, config.tr(lang, .Preset_Update_Tip)) }
+								if can_update_preset && ui.clicked(upd_psig) {
+									sp := &app_s.cfg.stream_presets[app_s.active_preset_idx]
+									old_name := sp.name
+									sp^ = config.capture_stream_preset(old_name, app_s.cfg.stream)
+									delete(old_name)
+									persist_config_now(app_s)
+								}
+
 								add_psig := ui.icon_button(ctx, "##sh_preset_add", ui.ICON_PLUS, app_s.preset_creating ? .Primary : .Secondary, m.control_h)
 								if ui.hovering(add_psig) { ui.tooltip(ctx, add_psig.key, config.tr(lang, .Preset_New_Tip)) }
 								if ui.clicked(add_psig) {
@@ -2873,13 +2915,13 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 							}
 						}
 
-						if app_s.preset_del_confirm_open && matched_preset >= 0 && matched_preset < len(app_s.cfg.stream_presets) {
+						if app_s.preset_del_confirm_open && target_custom_idx > 0 && target_custom_idx < len(app_s.cfg.stream_presets) {
 							if ui.popover(ctx, "##sh_preset_del_pop", app_s.preset_del_anchor_key, &app_s.preset_del_confirm_open, 250, .Bottom, true, true) {
 								clay.TextDynamic(config.tr(lang, .Preset_Delete_Confirm_Title), clay.TextElementConfig{
 									textColor = p.text_primary,
 									fontSize  = m.font_size_md,
 								})
-								clay.TextDynamic(fmt.tprintf(config.tr(lang, .Preset_Delete_Confirm_Desc_Fmt), app_s.cfg.stream_presets[matched_preset].name), clay.TextElementConfig{
+								clay.TextDynamic(fmt.tprintf(config.tr(lang, .Preset_Delete_Confirm_Desc_Fmt), app_s.cfg.stream_presets[target_custom_idx].name), clay.TextElementConfig{
 									textColor = p.text_secondary,
 									fontSize  = m.font_size_sm,
 								})
@@ -2889,8 +2931,9 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 										app_s.preset_del_confirm_open = false
 									}
 									if ui.clicked(ui.button(ctx, fmt.tprintf("%s##sh_pdel_ok", config.tr(lang, .Delete_Action)), .Destructive)) {
-										config.destroy_stream_preset(&app_s.cfg.stream_presets[matched_preset])
-										ordered_remove(&app_s.cfg.stream_presets, matched_preset)
+										config.destroy_stream_preset(&app_s.cfg.stream_presets[target_custom_idx])
+										ordered_remove(&app_s.cfg.stream_presets, target_custom_idx)
+										app_s.active_preset_idx = -1
 										persist_config_now(app_s)
 										app_s.preset_del_confirm_open = false
 									}
@@ -2904,22 +2947,24 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 								if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {
 									p_sig = ui.line_edit(ctx, "##sh_preset_name", &app_s.preset_name_input, config.tr(lang, .Preset_Name_Placeholder))
 								}
-								save_p := (.Commit in p_sig.flags) || ui.clicked(ui.icon_button(ctx, "##sh_preset_ok", ui.ICON_CHECK, .Primary, m.control_h))
+								save_p := (.Commit in p_sig.flags) || ui.clicked(ui.icon_button(ctx, "##sh_preset_ok", ui.ICON_CHECK, .Secondary, m.control_h))
 								if save_p {
 									pname := strings.trim_space(ui.line_edit_str(&app_s.preset_name_input))
-									if len(pname) > 0 {
+									if len(pname) > 0 && !strings.equal_fold(pname, "Default") && !strings.equal_fold(pname, config.tr(lang, .Preset_Default)) {
 										updated_existing := false
-										for &sp in app_s.cfg.stream_presets {
-											if strings.equal_fold(sp.name, pname) {
+										for &sp, pi in app_s.cfg.stream_presets {
+											if pi > 0 && strings.equal_fold(sp.name, pname) {
 												old_name := sp.name
 												sp = config.capture_stream_preset(old_name, app_s.cfg.stream)
 												delete(old_name)
+												app_s.active_preset_idx = pi
 												updated_existing = true
 												break
 											}
 										}
 										if !updated_existing {
 											append(&app_s.cfg.stream_presets, config.capture_stream_preset(pname, app_s.cfg.stream))
+											app_s.active_preset_idx = len(app_s.cfg.stream_presets) - 1
 										}
 										persist_config_now(app_s)
 										app_s.preset_creating = false
@@ -3155,7 +3200,7 @@ render_share_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 			go_clicked := false
 			if ui.button_group(ctx, "##sh_footer_grp") {
 				ui.push_disabled(ctx, !settings_changed)
-				save_sig := ui.button(ctx, fmt.tprintf("%s##sh_save", config.tr(lang, .Save)), .Secondary, ui.ICON_DOWNLOAD)
+				save_sig := ui.button(ctx, fmt.tprintf("%s##sh_save", config.tr(lang, .Save)), .Secondary, ui.ICON_SAVE)
 				ui.pop_disabled(ctx)
 				save_clicked = settings_changed && ui.clicked(save_sig)
 
@@ -3239,21 +3284,6 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 						app_s.settings_scroll = {}
 						close_all_theme_pickers(app_s)
 					}
-				}
-				if clay.UI()({layout = {sizing = {height = clay.SizingGrow()}}}) {}
-				if clay.UI()({
-					layout = {
-						sizing  = {width = clay.SizingGrow(), height = clay.SizingFit()},
-						padding = {left = u16(max(math.round(10 * m.scale), 6)), right = u16(max(math.round(10 * m.scale), 6)), top = 6, bottom = 4},
-					},
-				}) {
-					clay.TextDynamic(
-						ui.frame_fmt(ctx, "P2PShare v%s", ops.APP_VERSION),
-						clay.TextElementConfig{
-							textColor = p.text_secondary,
-							fontSize  = m.font_size_sm,
-						},
-					)
 				}
 			}
 
@@ -3666,7 +3696,14 @@ render_settings_dialog :: proc(app_s: ^App_State, ctx: ^ui.Context) {
 		}
 
 		ui.hairline(ctx, 0)
-		if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, layoutDirection = .LeftToRight}}) {
+		if clay.UI()({layout = {sizing = {width = clay.SizingGrow(), height = clay.SizingFit()}, childGap = 8, childAlignment = {y = .Center}, layoutDirection = .LeftToRight}}) {
+			clay.TextDynamic(
+				ui.frame_fmt(ctx, "P2PShare v%s", ops.APP_VERSION),
+				clay.TextElementConfig{
+					textColor = p.text_muted,
+					fontSize  = m.font_size_sm,
+				},
+			)
 			if clay.UI()({layout = {sizing = {width = clay.SizingGrow()}}}) {}
 			if ui.clicked(ui.button(ctx, fmt.tprintf("%s##set_close", config.tr(lang, .Close)), .Secondary)) {
 				nv := strings.trim_space(ui.line_edit_str(&app_s.profile_name_input))
